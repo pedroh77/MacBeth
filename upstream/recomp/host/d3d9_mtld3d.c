@@ -72,6 +72,7 @@ static MtlD3DSetTemporalConfigFn g_host_set_temporal_config;
 static MtlD3DSetCameraProviderFn g_host_set_camera_provider;
 static MtlD3DGetSceneCasActiveFn g_host_get_scene_cas_active;
 static MtlD3DGetPresentTemporalInfoFn g_host_get_present_temporal_info;
+static int g_scene_camera_capture_needed;
 static uint64_t g_present_frames;
 
 static const char *game_tag(void) {
@@ -245,6 +246,7 @@ void *d3d9_mtld3d_get_present_depth(void) {
 }
 
 void d3d9_mtld3d_set_scene_color_capture(int enabled) {
+    __atomic_store_n(&g_scene_camera_capture_needed, enabled != 0, __ATOMIC_RELEASE);
     if (!g_dylib || !g_host_set_scene_color_capture) return;
     g_host_set_scene_color_capture(enabled != 0);
 }
@@ -891,7 +893,8 @@ static void M_Dev_Present(CPU *c) {
     void *host = unwrap_host(COM_THIS(c));
     if (!host) { RET(c, D3DERR_INVALIDCALL, 5); return; }
     uint32_t sr = ARG(c, 1), dr = ARG(c, 2);
-    macbeth_scene_camera_capture_present();
+    if (__atomic_load_n(&g_scene_camera_capture_needed, __ATOMIC_ACQUIRE))
+        macbeth_scene_camera_capture_present();
     typedef int32_t (*Fn)(void *, const void *, const void *, void *, const void *);
     int32_t hr = ((Fn)host_vtbl(host)[17])(host, sr ? MEM + sr : NULL, dr ? MEM + dr : NULL, NULL, NULL);
     after_present_hooks();
@@ -902,7 +905,8 @@ static void M_Dev_PresentEx(CPU *c) {
     void *host = unwrap_host(COM_THIS(c));
     if (!host) { RET(c, D3DERR_INVALIDCALL, 6); return; }
     uint32_t sr = ARG(c, 1), dr = ARG(c, 2), flags = ARG(c, 5);
-    macbeth_scene_camera_capture_present();
+    if (__atomic_load_n(&g_scene_camera_capture_needed, __ATOMIC_ACQUIRE))
+        macbeth_scene_camera_capture_present();
     typedef int32_t (*Fn)(void *, const void *, const void *, void *, const void *, uint32_t);
     int32_t hr = ((Fn)host_vtbl(host)[121])(host, sr ? MEM + sr : NULL, dr ? MEM + dr : NULL, NULL, NULL, flags);
     after_present_hooks();
@@ -913,7 +917,8 @@ static void M_Swap_Present(CPU *c) {
     void *host = unwrap_host(COM_THIS(c));
     if (!host) { RET(c, D3DERR_INVALIDCALL, 6); return; }
     uint32_t sr = ARG(c, 1), dr = ARG(c, 2), flags = ARG(c, 5);
-    macbeth_scene_camera_capture_present();
+    if (__atomic_load_n(&g_scene_camera_capture_needed, __ATOMIC_ACQUIRE))
+        macbeth_scene_camera_capture_present();
     typedef int32_t (*Fn)(void *, const void *, const void *, void *, const void *, uint32_t);
     int32_t hr = ((Fn)host_vtbl(host)[3])(host, sr ? MEM + sr : NULL, dr ? MEM + dr : NULL, NULL, NULL, flags);
     after_present_hooks();
@@ -936,7 +941,8 @@ static void M_Dev_Clear(CPU *c) {
     void *host = unwrap_host(COM_THIS(c));
     if (!host) { RET(c, D3DERR_INVALIDCALL, 7); return; }
     uint32_t count = ARG(c, 1), rects = ARG(c, 2), flags = ARG(c, 3), color = ARG(c, 4), zb = ARG(c, 5), stencil = ARG(c, 6);
-    macbeth_scene_camera_note_clear(flags);
+    if (__atomic_load_n(&g_scene_camera_capture_needed, __ATOMIC_ACQUIRE))
+        macbeth_scene_camera_note_clear(flags);
     float z = 0.0f; memcpy(&z, &zb, 4);
     typedef int32_t (*Fn)(void *, uint32_t, const void *, uint32_t, uint32_t, float, uint32_t);
     int32_t hr = ((Fn)host_vtbl(host)[43])(host, count, rects ? MEM + rects : NULL, flags, color, z, stencil);

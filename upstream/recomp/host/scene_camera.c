@@ -279,9 +279,11 @@ static uint32_t find_rtti_vtable(const GamePESections *s, const char *rtti_name)
 static GamePESections g_pe;
 static int g_rtti_inited;
 static uint32_t g_owner_vt;
+static uint32_t g_owner_vt_alt;
 static uint32_t g_nicam_vt;
 static uint32_t g_singleton_slot;
 static uint32_t g_scan_cooldown;
+static uint32_t g_scan_attempts;
 
 #if defined(FNV_GAME_FALLOUT3)
 
@@ -290,14 +292,20 @@ static uint32_t g_scan_cooldown;
 // BSSceneGraph::spCamera is at +0xAC; singleton VA is 0x01318E64 on 1.7.0.4 (auto-discovered on 1.7.0.3).
 static const NiCameraLayout kCamLayout = { 0x68u, 0x8cu, 0x9cu, 0xdcu, 0xf4u };
 #define OWNER_RTTI_NAME ".?AVBSSceneGraph@@"
+#define OWNER_RTTI_NAME_ALT ".?AVSceneGraph@@"
 #define KNOWN_SINGLETON_VA 0x01318E64u
 #define SCENE_GRAPH_CAM_OFF 0xACu
+
+static int owner_vt_matches(uint32_t vt) {
+    if (!g_owner_vt && !g_owner_vt_alt) return 1;
+    return (g_owner_vt && vt == g_owner_vt) || (g_owner_vt_alt && vt == g_owner_vt_alt);
+}
 
 static uint32_t extract_cam_from_owner(uint32_t sg) {
     if (!guest_ptr_ok(sg) || (sg & 3u) != 0u || sg > 0xFFF00000u - 0x200u) return 0;
     uint32_t vt = 0, cam = 0, cam_vt = 0;
     if (!safe_guest_u32(sg, &vt)) return 0;
-    if (g_owner_vt && vt != g_owner_vt) return 0;
+    if (!owner_vt_matches(vt)) return 0;
     if (!safe_guest_u32(sg + SCENE_GRAPH_CAM_OFF, &cam)) return 0;
     if (!guest_ptr_ok(cam) || (cam & 3u) != 0u || cam > 0xFFF00000u - 0x200u) return 0;
     if (!safe_guest_u32(cam, &cam_vt)) return 0;
@@ -365,13 +373,18 @@ static void ensure_rtti_inited(void) {
     g_rtti_inited = 1;
     if (parse_pe_sections(GAME_IMAGE_BASE, &g_pe)) {
         g_owner_vt = find_rtti_vtable(&g_pe, OWNER_RTTI_NAME);
+#ifdef OWNER_RTTI_NAME_ALT
+        g_owner_vt_alt = find_rtti_vtable(&g_pe, OWNER_RTTI_NAME_ALT);
+#endif
         g_nicam_vt = find_rtti_vtable(&g_pe, ".?AVNiCamera@@");
-        if (g_owner_vt || g_nicam_vt) {
-            fprintf(stderr, "[scene-camera] RTTI discovered: owner_vt=%#x nicam_vt=%#x\n",
-                    g_owner_vt, g_nicam_vt);
+        if (g_owner_vt || g_owner_vt_alt || g_nicam_vt) {
+            fprintf(stderr, "[scene-camera] RTTI discovered: owner_vt=%#x alt_vt=%#x nicam_vt=%#x\n",
+                    g_owner_vt, g_owner_vt_alt, g_nicam_vt);
         }
     }
 }
+
+#define MAX_DATA_SCAN_ATTEMPTS 6u
 
 static uint32_t resolve_scene_camera(void) {
     ensure_rtti_inited();
@@ -393,21 +406,35 @@ static uint32_t resolve_scene_camera(void) {
         }
     }
     // 2. Build-independent .data singleton discovery (e.g. Fallout 3 1.7.0.3 GOG/Steam or localized builds).
-    if (!g_singleton_slot && g_pe.valid && g_owner_vt && g_nicam_vt) {
+    // Bounded with exponential backoff so a mismatched build never stalls Present() indefinitely.
+    if (!g_singleton_slot && g_pe.valid && (g_owner_vt || g_owner_vt_alt) && g_nicam_vt &&
+        g_scan_attempts < MAX_DATA_SCAN_ATTEMPTS) {
         if (g_scan_cooldown > 0) {
             g_scan_cooldown--;
             return 0;
         }
-        g_scan_cooldown = 30;
+        g_scan_cooldown = 60u << g_scan_attempts;
+        g_scan_attempts++;
         uint32_t end = g_pe.data_va + g_pe.data_sz;
+        uint32_t text_end = g_pe.text_va + g_pe.text_sz;
+        uint32_t rdata_end = g_pe.rdata_va + g_pe.rdata_sz;
         for (uint32_t a = g_pe.data_va; a + 4u <= end; a += 4u) {
-            uint32_t cam = extract_cam_from_owner(G32(a));
+            uint32_t cand = G32(a);
+            // Heap-allocated scene graph / camera owners never live in .text or .rdata.
+            if (!guest_ptr_ok(cand) || (cand & 3u) != 0u) continue;
+            if ((cand >= g_pe.text_va && cand < text_end) ||
+                (cand >= g_pe.rdata_va && cand < rdata_end)) continue;
+            uint32_t cam = extract_cam_from_owner(cand);
             if (cam) {
                 g_singleton_slot = a;
                 fprintf(stderr, "[scene-camera] discovered singleton in .data at %#x (cam=%#x)\n",
                         g_singleton_slot, cam);
                 return cam;
             }
+        }
+        if (g_scan_attempts >= MAX_DATA_SCAN_ATTEMPTS) {
+            fprintf(stderr, "[scene-camera] singleton not found after %u scans; disabling .data scan\n",
+                    g_scan_attempts);
         }
     }
     return 0;
