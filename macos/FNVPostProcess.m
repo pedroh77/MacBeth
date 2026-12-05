@@ -940,11 +940,17 @@ int fnv_mtld3d_present_hook(
                 }
                 if (fg.status == FNVAppleFGReal && fg.realTex) {
                     // No generated image this interval (the engine is warming up, the pair was a
-                    // cut, or it is still busy): show the real frame the pipeline owes next.
+                    // cut, or it is still busy): show the real frame the pipeline owes next, while
+                    // preserving the base cadence (fg_mult slots) so the async engine keeps its
+                    // full budget instead of collapsing into a 1-frame-late drop loop.
                     pp_blit(cb, fg.realTex, drawable.texture, 1);
                     drawOverlayIfNeeded();
-                    if (present_dur > 0.0) {
-                        [cb presentDrawable:drawable afterMinimumDuration:present_dur];
+                    double base_slot = (slot_dur > 0.0 && (present_dur <= 0.0 || slot_dur < present_dur))
+                        ? slot_dur : present_dur;
+                    double real_dur = (min_dur > 0.0 && base_slot > 0.0)
+                        ? (base_slot * (double)fg_mult) : present_dur;
+                    if (real_dur > 0.0) {
+                        [cb presentDrawable:drawable afterMinimumDuration:real_dur];
                         return 2;
                     }
                     [cb presentDrawable:drawable];

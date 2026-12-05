@@ -2605,7 +2605,14 @@ static void d3d_backend_present_impl(D3DState *s) {
                     if (fg.realTex) lsfg_real_tex = fg.realTex;
                 } else if (fg.status == FNVAppleFGReal && fg.realTex) {
                     blit(fg.realTex, drawable.texture, 0, 0, 1);
-                    [cmd presentDrawable:drawable];
+                    if (layer && layer.displaySyncEnabled) {
+                        double real_dur = (second_min_dur > 0.0)
+                            ? (second_min_dur * (double)fg_mult)
+                            : ((double)fg_mult / ((double)ref_hz + 2.0));
+                        [cmd presentDrawable:drawable afterMinimumDuration:real_dur];
+                    } else {
+                        [cmd presentDrawable:drawable];
+                    }
                 } else {
                     blit(final_tex, drawable.texture, 0, 0, 1);
                     [cmd presentDrawable:drawable];

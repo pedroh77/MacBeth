@@ -32,6 +32,7 @@
 #import <IOSurface/IOSurface.h>
 
 #include <os/lock.h>
+#include <pthread.h>
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -214,6 +215,57 @@ static _Atomic int g_status_w, g_status_h;
 
 static double fg_now(void) {
     return (double)clock_gettime_nsec_np(CLOCK_UPTIME_RAW) / 1e9;
+}
+
+// Condition variable so fg_present_impl can wait briefly (a few ms) when the async engine
+// is about to finish the exact pair (prev_seq) needed for this present, avoiding 1-10 ms
+// races when GPU render latency + ANE/MetalFX time slightly exceeds one base interval.
+static pthread_mutex_t g_wait_mu = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_wait_cv = PTHREAD_COND_INITIALIZER;
+static uint64_t g_wait_expect_seq;
+static uint64_t g_wait_done_seq;
+static int g_wait_epoch;
+
+static void fg_wait_expect(uint64_t seq, int epoch) {
+    pthread_mutex_lock(&g_wait_mu);
+    g_wait_expect_seq = seq;
+    g_wait_epoch = epoch;
+    pthread_mutex_unlock(&g_wait_mu);
+}
+
+static void fg_wait_notify(uint64_t seq, int epoch) {
+    pthread_mutex_lock(&g_wait_mu);
+    if (epoch == g_wait_epoch && seq >= g_wait_done_seq) {
+        g_wait_done_seq = seq;
+        pthread_cond_broadcast(&g_wait_cv);
+    }
+    pthread_mutex_unlock(&g_wait_mu);
+}
+
+static void fg_wait_reset(int epoch) {
+    pthread_mutex_lock(&g_wait_mu);
+    g_wait_expect_seq = 0;
+    g_wait_done_seq = 0;
+    g_wait_epoch = epoch;
+    pthread_cond_broadcast(&g_wait_cv);
+    pthread_mutex_unlock(&g_wait_mu);
+}
+
+static void fg_wait_for_seq(uint64_t seq, int epoch, double max_sec) {
+    if (seq == 0 || max_sec <= 0.0) return;
+    double deadline = fg_now() + max_sec;
+    pthread_mutex_lock(&g_wait_mu);
+    while (g_wait_epoch == epoch && g_wait_expect_seq == seq && g_wait_done_seq < seq) {
+        double rem = deadline - fg_now();
+        if (rem <= 0.0002) break;
+        struct timespec rel;
+        rel.tv_sec = (time_t)rem;
+        rel.tv_nsec = (long)((rem - (double)rel.tv_sec) * 1e9);
+        if (rel.tv_nsec < 0) rel.tv_nsec = 0;
+        if (rel.tv_nsec >= 1000000000L) { rel.tv_sec++; rel.tv_nsec -= 1000000000L; }
+        pthread_cond_timedwait_relative_np(&g_wait_cv, &g_wait_mu, &rel);
+    }
+    pthread_mutex_unlock(&g_wait_mu);
 }
 
 static int fg_env_engine(void) {
@@ -1138,6 +1190,7 @@ static void fg_ane_publish(int count, const int out_index[3],
     if (epoch != g_epoch) {
         os_unfair_lock_unlock(&g_lock);
         for (int i = 0; i < count; i++) atomic_store(&g_ane_out_busy[out_index[i]], 0);
+        fg_wait_notify(curr_seq, epoch);
         return;
     }
     fg_release_res_locked();
@@ -1158,6 +1211,7 @@ static void fg_ane_publish(int count, const int out_index[3],
         if (g_res_yuv[i]) CVPixelBufferRetain(g_res_yuv[i]);
     }
     os_unfair_lock_unlock(&g_lock);
+    fg_wait_notify(curr_seq, epoch);
 }
 
 static void fg_after_capture(uint64_t prev_seq, uint64_t curr_seq, int prev_slot, int curr_slot,
@@ -1177,10 +1231,11 @@ static void fg_ane_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
         if (fg_debug()) fprintf(stderr, "[apple-fg] ANE not ready for %llu-%llu\n",
                                 (unsigned long long)prev_seq, (unsigned long long)curr_seq);
         atomic_store(&g_inflight, 0);
+        fg_wait_notify(curr_seq, g_epoch);
         return;
     }
     int expected = 0;
-    if (!atomic_compare_exchange_strong(&g_ane_calls, &expected, 1)) { atomic_store(&g_inflight, 0); return; }
+    if (!atomic_compare_exchange_strong(&g_ane_calls, &expected, 1)) { atomic_store(&g_inflight, 0); fg_wait_notify(curr_seq, g_epoch); return; }
     int want = (atomic_load(&g_multiplier) == 4) ? 3 : 1;
     int out_idx[3] = {-1, -1, -1};
     for (int i = 0; i < want; i++) {
@@ -1189,6 +1244,7 @@ static void fg_ane_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
             for (int j = 0; j < i; j++) atomic_store(&g_ane_out_busy[out_idx[j]], 0);
             atomic_store(&g_ane_calls, 0);
             atomic_store(&g_inflight, 0);
+            fg_wait_notify(curr_seq, g_epoch);
             return;
         }
     }
@@ -1233,6 +1289,7 @@ static void fg_ane_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
         }
         atomic_store(&g_ane_calls, 0);
         atomic_store(&g_inflight, 0);
+        fg_wait_notify(curr_seq, epoch);
         return;
     }
 
@@ -1286,6 +1343,7 @@ static void fg_ane_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
         }
         atomic_store(&g_ane_calls, 0);
         atomic_store(&g_inflight, 0);
+        fg_wait_notify(curr_seq, epoch);
         return;
     }
     int idx0 = out_idx[0], idx1 = out_idx[1], idx2 = out_idx[2];
@@ -1312,6 +1370,7 @@ static void fg_ane_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
                     if (ps[i]) CVPixelBufferRelease(ps[i]);
                     atomic_store(&g_ane_out_busy[idxs[i]], 0);
                 }
+                fg_wait_notify(curr_seq, epoch);
                 fg_finish_inflight();
                 return;
             }
@@ -1532,6 +1591,7 @@ static void fg_mfx_publish(id<MTLTexture> out, int out_index, uint64_t prev_seq,
     if (epoch != g_epoch) {
         os_unfair_lock_unlock(&g_lock);
         atomic_store(&g_mfx_out_busy[out_index], 0);
+        fg_wait_notify(curr_seq, epoch);
         return;
     }
     fg_release_res_locked();
@@ -1547,6 +1607,7 @@ static void fg_mfx_publish(id<MTLTexture> out, int out_index, uint64_t prev_seq,
     g_res_out_index[0] = out_index;
     g_res_tex = out;
     os_unfair_lock_unlock(&g_lock);
+    fg_wait_notify(curr_seq, epoch);
 }
 
 static void fg_mfx_encode(id<MTLDevice> dev, CVPixelBufferRef vectors, uint64_t prev_seq, uint64_t curr_seq,
@@ -1656,13 +1717,14 @@ static void fg_mfx_encode(id<MTLDevice> dev, CVPixelBufferRef vectors, uint64_t 
         dispatch_async(g_fg_dq, ^{
             if (!ok) {
                 atomic_store(&g_mfx_out_busy[out_index], 0);
+                fg_wait_notify(curr_seq, epoch);
                 fg_finish_inflight();
                 return;
             }
             g_mfx_samples++;
             g_mfx_time = (g_mfx_samples == 1) ? spent : (g_mfx_time * 0.9 + spent * 0.1);
             if (produces) fg_mfx_publish(g_mfx_out[out_index], out_index, prev_seq, curr_seq, prev_slot, curr_slot, epoch, 0);
-            else atomic_store(&g_mfx_out_busy[out_index], 0);
+            else { atomic_store(&g_mfx_out_busy[out_index], 0); fg_wait_notify(curr_seq, epoch); }
             fg_finish_inflight();
         });
     }];
@@ -1800,13 +1862,14 @@ static void fg_mfx_encode_camera(id<MTLDevice> dev, id<MTLTexture> ring_prev, id
         dispatch_async(g_fg_dq, ^{
             if (!ok) {
                 atomic_store(&g_mfx_out_busy[out_index], 0);
+                fg_wait_notify(curr_seq, epoch);
                 fg_finish_inflight();
                 return;
             }
             g_mfx_samples++;
             g_mfx_time = (g_mfx_samples == 1) ? spent : (g_mfx_time * 0.9 + spent * 0.1);
             if (produces) fg_mfx_publish(g_mfx_out[out_index], out_index, prev_seq, curr_seq, prev_slot, curr_slot, epoch, use_ui);
-            else atomic_store(&g_mfx_out_busy[out_index], 0);
+            else { atomic_store(&g_mfx_out_busy[out_index], 0); fg_wait_notify(curr_seq, epoch); }
             fg_finish_inflight();
         });
     }];
@@ -1989,6 +2052,7 @@ static void fg_after_capture(uint64_t prev_seq, uint64_t curr_seq, int prev_slot
             atomic_store(&g_inflight, 0);
         } else {
             // Keep the newest pair so it launches immediately when the in-flight call finishes.
+            if (g_pend_valid) fg_wait_notify(g_pend_curr_seq, g_pend_epoch);
             g_pend_valid = 1;
             g_pend_epoch = g_epoch;
             g_pend_prev_seq = prev_seq;
@@ -2000,7 +2064,7 @@ static void fg_after_capture(uint64_t prev_seq, uint64_t curr_seq, int prev_slot
             return;
         }
     }
-    if (fg_now() < atomic_load(&g_resume_at)) return;
+    if (fg_now() < atomic_load(&g_resume_at)) { fg_wait_notify(curr_seq, g_epoch); return; }
     if (curr_seq != prev_seq + 1) fg_cut_reset();
     // A session that is not there yet (or was replaced by a resize) is built beside the frames
     // MetalFX carries.
@@ -2012,13 +2076,15 @@ static void fg_after_capture(uint64_t prev_seq, uint64_t curr_seq, int prev_slot
     if (engine == FG_ENGINE_NONE) {
         if (fg_debug()) fprintf(stderr, "[apple-fg] no engine for %llu-%llu\n",
                                 (unsigned long long)prev_seq, (unsigned long long)curr_seq);
+        fg_wait_notify(curr_seq, g_epoch);
         return;
     }
-    if (engine == FG_ENGINE_ANE && !fg_ane_available_now()) return;
+    if (engine == FG_ENGINE_ANE && !fg_ane_available_now()) { fg_wait_notify(curr_seq, g_epoch); return; }
 
     double alpha = 1.0 / fmax(8.0, 1.0 / fmax(interval, 1.0 / 240.0));
     if (fg_cut_is_cut(change, alpha)) {
         if (fg_debug()) fprintf(stderr, "[apple-fg] scene cut (%.3f)\n", change);
+        fg_wait_notify(curr_seq, g_epoch);
         return;
     }
     // The Neural Engine is given a few frames to show it keeps up; if it does not, MetalFX takes
@@ -2029,7 +2095,7 @@ static void fg_after_capture(uint64_t prev_seq, uint64_t curr_seq, int prev_slot
         atomic_store(&g_ane_disabled_until, fg_now() + 30.0);
         g_ane_samples = 0;
         engine = fg_mfx_available_now() ? FG_ENGINE_METALFX : FG_ENGINE_NONE;
-        if (engine == FG_ENGINE_NONE) return;
+        if (engine == FG_ENGINE_NONE) { fg_wait_notify(curr_seq, g_epoch); return; }
     }
     int motion_rung = 0;
     if (engine == FG_ENGINE_METALFX) {
@@ -2110,6 +2176,7 @@ static void fg_pipeline_resync(void) {
     fg_release_res_locked();
     fg_release_ext_locked();
     fg_cut_reset();
+    fg_wait_reset(g_epoch);
     g_mfx_first = 1;
     g_mfx_last_ui = 0;
     g_mfx_warmup = 0;
@@ -2122,6 +2189,7 @@ static void fg_release_all(void) {
     fg_release_res_locked();
     fg_release_ext_locked();
     g_epoch++;
+    fg_wait_reset(g_epoch);
     g_ready = 0;
     for (int i = 0; i < FG_RING_SLOTS; i++) {
         g_ring[i] = nil;
@@ -2264,10 +2332,22 @@ static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> 
             return out;
         }
     }
-    g_frame_no++;
-    uint64_t frame = g_frame_no;
     int epoch = g_epoch;
     uint64_t prev_seq = g_cap_seq;
+    if (atomic_load(&g_engine_ok) && fg_now() >= atomic_load(&g_resume_at) && prev_seq > 0 &&
+        !(g_res_valid && g_res_epoch == epoch && g_res_curr_seq == prev_seq && g_res_count > 0)) {
+        double wait_sec = fmin(0.014, fmax(0.004, interval * 0.40));
+        os_unfair_lock_unlock(&g_lock);
+        fg_wait_for_seq(prev_seq, epoch, wait_sec);
+        os_unfair_lock_lock(&g_lock);
+        if (!g_ready || g_epoch != epoch) {
+            os_unfair_lock_unlock(&g_lock);
+            return out;
+        }
+    }
+    g_frame_no++;
+    uint64_t frame = g_frame_no;
+    prev_seq = g_cap_seq;
     int prev_slot = g_cap_slot;
 
     // 1. An image (or 3 images in 4x mode) for the pair ending at the last captured frame.
@@ -2515,6 +2595,9 @@ static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> 
             }
             uint64_t pseq = old_seq, cseq = frame;
             int pslot = old_slot, cslot = slot;
+            if (atomic_load(&g_engine_ok) && fg_now() >= atomic_load(&g_resume_at)) {
+                fg_wait_expect(cseq, epoch);
+            }
             [cmd addCompletedHandler:^(id<MTLCommandBuffer> b) {
                 float change = 1.0f;
                 if (b.status == MTLCommandBufferStatusCompleted && cut_buf) change = ((const float *)cut_buf.contents)[0];
@@ -2522,6 +2605,7 @@ static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> 
                 dispatch_async(g_fg_dq, ^{
                     if (!ok || epoch != g_epoch) {
                         if (ok) atomic_store(&g_inflight, 0);
+                        fg_wait_notify(cseq, epoch);
                         return;
                     }
                     fg_after_capture(pseq, cseq, pslot, cslot, interval, change);
