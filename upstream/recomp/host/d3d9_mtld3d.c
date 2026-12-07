@@ -34,6 +34,23 @@ __attribute__((weak)) int fnv_display_vsync(void) { return -1; }
 __attribute__((weak)) void input_frame_draws(uint64_t n) { (void)n; }
 __attribute__((weak)) void input_script_tick(uint64_t f) { (void)f; }
 extern int fnv_mtld3d_present_hook(uint32_t, void *, void *, void *, void *, void *, void *, uint64_t, void *) __attribute__((weak));
+// Optional pre-HUD scene hook (macos/FNVSceneFX.m) and its enable flag (macos/FNVDisplay.c).
+// Weakly-undefined, and with the same local no-op stub pattern as rt_fallout_tickfix_present below:
+// ld64 refuses a weakly-undefined reference, so there has to be a definition in this TU for the probe
+// and standalone bridge test builds, and a real definition elsewhere in the binary overrides it.
+extern void fnv_mtld3d_scene_hook(void *, void *, void *, void *, void *, const Mtld3dSceneHookInfo *, void *) __attribute__((weak));
+__attribute__((weak)) void fnv_mtld3d_scene_hook(void *d, void *cb, void *c, void *dz, void *fz,
+                                                 const Mtld3dSceneHookInfo *i, void *ud) {
+    (void)d; (void)cb; (void)c; (void)dz; (void)fz; (void)i; (void)ud;
+}
+extern int fnv_graphics_scene_fx_active(void) __attribute__((weak));
+__attribute__((weak)) int fnv_graphics_scene_fx_active(void) { return 0; }
+// SceneFX's toggle snapshot (macos/FNVDisplay.c). Same weak-stub pattern: the stub reports "nothing
+// enabled", which is also the correct answer for every standalone / probe build.
+extern void fnv_graphics_get_scene_fx(FNVSceneFXConfig *) __attribute__((weak));
+__attribute__((weak)) void fnv_graphics_get_scene_fx(FNVSceneFXConfig *out) {
+    (void)out;
+}
 #ifdef FNV_GAME_SKYRIM
 // Defined in d3d9.c (same binary, except in the standalone mtld3d bridge test build).
 extern void skyrim_havok_tick(void) __attribute__((weak));
@@ -56,6 +73,7 @@ typedef void (*MtlD3DSetTemporalConfigFn)(const Mtld3dTemporalConfig *);
 typedef void (*MtlD3DSetCameraProviderFn)(Mtld3dCameraProviderFn);
 typedef int (*MtlD3DGetSceneCasActiveFn)(void);
 typedef int (*MtlD3DGetPresentTemporalInfoFn)(Mtld3dPresentTemporalInfo *);
+typedef void (*MtlD3DSetSceneHookFn)(MtlD3DSceneHookFn, void *);
 
 static pthread_mutex_t g_init_mu = PTHREAD_MUTEX_INITIALIZER;
 static int g_mode_state = -1; // -1 = unknown, 0 = legacy, 1 = mtld3d
@@ -72,7 +90,14 @@ static MtlD3DSetTemporalConfigFn g_host_set_temporal_config;
 static MtlD3DSetCameraProviderFn g_host_set_camera_provider;
 static MtlD3DGetSceneCasActiveFn g_host_get_scene_cas_active;
 static MtlD3DGetPresentTemporalInfoFn g_host_get_present_temporal_info;
+// Optional pre-HUD scene hook export (NULL when the dylib predates SceneFX).
+static MtlD3DSetSceneHookFn g_host_set_scene_hook;
+static int g_scene_hook_synced; // 0 = never called, otherwise the last fnv_graphics_scene_fx_active()
 static int g_scene_camera_capture_needed;
+// God rays / screen-space contact shadows are the only consumers of the engine sun direction. Set from
+// d3d9_mtld3d_sync_scene_hook() and read on the render thread, so the Skyrim RTTI scan never runs for a
+// user who has both off (GitHub Issue #13 invariant).
+static int g_scene_sun_capture_needed;
 static uint64_t g_present_frames;
 
 static const char *game_tag(void) {
@@ -229,8 +254,11 @@ static int ensure_loaded(void) {
     g_host_set_camera_provider = (MtlD3DSetCameraProviderFn)dlsym(g_dylib, "mtld3d_set_camera_provider");
     g_host_get_scene_cas_active = (MtlD3DGetSceneCasActiveFn)dlsym(g_dylib, "mtld3d_get_scene_cas_active");
     g_host_get_present_temporal_info = (MtlD3DGetPresentTemporalInfoFn)dlsym(g_dylib, "mtld3d_get_present_temporal_info");
+    // SceneFX's pre-HUD hook. Optional: an older dylib leaves it NULL and SceneFX stays off.
+    g_host_set_scene_hook = (MtlD3DSetSceneHookFn)dlsym(g_dylib, "mtld3d_set_scene_hook");
     if (g_host_set_camera_provider) g_host_set_camera_provider(macbeth_scene_camera_query);
     push_temporal_config();
+    d3d9_mtld3d_sync_scene_hook();
     pthread_mutex_unlock(&g_init_mu);
     return 1;
 }
@@ -249,6 +277,27 @@ void d3d9_mtld3d_set_scene_color_capture(int enabled) {
     __atomic_store_n(&g_scene_camera_capture_needed, enabled != 0, __ATOMIC_RELEASE);
     if (!g_dylib || !g_host_set_scene_color_capture) return;
     g_host_set_scene_color_capture(enabled != 0);
+}
+
+void d3d9_mtld3d_sync_scene_hook(void) {
+    // fnv_graphics_scene_fx_active() / fnv_graphics_get_scene_fx() read the config and the FNV_SCENE_*
+    // overrides, so this can be re-synced from the main thread after a settings change without
+    // touching the dylib loader. The sun gate is updated before the early-outs below so it always
+    // follows the current toggles.
+    FNVSceneFXConfig cfg;
+    memset(&cfg, 0, sizeof cfg);
+    if (fnv_graphics_get_scene_fx) fnv_graphics_get_scene_fx(&cfg);
+    // Only god rays and screen-space contact shadows consume the engine sun direction, and the scan is
+    // pointless when the dylib has no scene hook to draw through.
+    int sun_want = g_host_set_scene_hook && (cfg.godrays != 0 || cfg.contact_shadows != 0);
+    __atomic_store_n(&g_scene_sun_capture_needed, sun_want ? 1 : 0, __ATOMIC_RELEASE);
+
+    if (!g_host_set_scene_hook) return;
+    int want = fnv_graphics_scene_fx_active ? fnv_graphics_scene_fx_active() : 0;
+    if (g_scene_hook_synced == want) return;
+    g_scene_hook_synced = want;
+    g_host_set_scene_hook(want ? fnv_mtld3d_scene_hook : NULL, NULL);
+    fprintf(stderr, "[mtld3d-bridge] scene hook %s\n", want ? "registered" : "cleared");
 }
 
 void *d3d9_mtld3d_get_present_scene_color(void) {
@@ -895,6 +944,8 @@ static void M_Dev_Present(CPU *c) {
     uint32_t sr = ARG(c, 1), dr = ARG(c, 2);
     if (__atomic_load_n(&g_scene_camera_capture_needed, __ATOMIC_ACQUIRE))
         macbeth_scene_camera_capture_present();
+    if (__atomic_load_n(&g_scene_sun_capture_needed, __ATOMIC_ACQUIRE))
+        macbeth_scene_sun_capture_present();
     typedef int32_t (*Fn)(void *, const void *, const void *, void *, const void *);
     int32_t hr = ((Fn)host_vtbl(host)[17])(host, sr ? MEM + sr : NULL, dr ? MEM + dr : NULL, NULL, NULL);
     after_present_hooks();
@@ -907,6 +958,8 @@ static void M_Dev_PresentEx(CPU *c) {
     uint32_t sr = ARG(c, 1), dr = ARG(c, 2), flags = ARG(c, 5);
     if (__atomic_load_n(&g_scene_camera_capture_needed, __ATOMIC_ACQUIRE))
         macbeth_scene_camera_capture_present();
+    if (__atomic_load_n(&g_scene_sun_capture_needed, __ATOMIC_ACQUIRE))
+        macbeth_scene_sun_capture_present();
     typedef int32_t (*Fn)(void *, const void *, const void *, void *, const void *, uint32_t);
     int32_t hr = ((Fn)host_vtbl(host)[121])(host, sr ? MEM + sr : NULL, dr ? MEM + dr : NULL, NULL, NULL, flags);
     after_present_hooks();
@@ -919,6 +972,8 @@ static void M_Swap_Present(CPU *c) {
     uint32_t sr = ARG(c, 1), dr = ARG(c, 2), flags = ARG(c, 5);
     if (__atomic_load_n(&g_scene_camera_capture_needed, __ATOMIC_ACQUIRE))
         macbeth_scene_camera_capture_present();
+    if (__atomic_load_n(&g_scene_sun_capture_needed, __ATOMIC_ACQUIRE))
+        macbeth_scene_sun_capture_present();
     typedef int32_t (*Fn)(void *, const void *, const void *, void *, const void *, uint32_t);
     int32_t hr = ((Fn)host_vtbl(host)[3])(host, sr ? MEM + sr : NULL, dr ? MEM + dr : NULL, NULL, NULL, flags);
     after_present_hooks();

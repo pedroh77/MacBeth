@@ -15,6 +15,7 @@
 #include <pthread.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #if defined(__APPLE__)
 #include <mach/mach.h>
@@ -92,6 +93,46 @@ int macbeth_scene_camera_consume_present(Mtld3dSceneCamera *out) {
     }
     pthread_mutex_unlock(&g_cam_q_mu);
     return valid && out->has_cam;
+}
+
+// ---- Sun direction ------------------------------------------------------------------------------
+// Written from the guest render thread in macbeth_scene_sun_capture_present(), read from the Metal
+// presenter thread by macbeth_scene_sun_get(). Small enough that a plain mutex beats a lock-free
+// protocol: the capture runs at most once per Present and only while a sun-consuming effect is on.
+static pthread_mutex_t g_sun_mu = PTHREAD_MUTEX_INITIALIZER;
+static MacBethSunState g_sun_state;
+
+int macbeth_scene_sun_get(MacBethSunState *out) {
+    if (!out) return 0;
+    pthread_mutex_lock(&g_sun_mu);
+    *out = g_sun_state;
+    pthread_mutex_unlock(&g_sun_mu);
+    if (!out->valid) {
+        memset(out, 0, sizeof *out);
+        return 0;
+    }
+    return 1;
+}
+
+#if defined(FNV_GAME_SKYRIM)
+static void skyrim_sun_capture(void);
+#endif
+
+void macbeth_scene_sun_capture_present(void) {
+#if defined(FNV_GAME_SKYRIM)
+    skyrim_sun_capture();
+#else
+    // Fallout 3 / New Vegas / Oblivion expose no stable sun object: SceneFX falls back to the GPU
+    // sky-brightness centroid for god rays and disables screen-space contact shadows. The state is
+    // cleared once (it is static zero-initialised already) so the per-frame path stays a no-op.
+    static int cleared;
+    if (!cleared) {
+        cleared = 1;
+        pthread_mutex_lock(&g_sun_mu);
+        memset(&g_sun_state, 0, sizeof g_sun_state);
+        pthread_mutex_unlock(&g_sun_mu);
+    }
+#endif
 }
 
 int macbeth_scene_camera_supported(void) { return 1; }
@@ -439,6 +480,238 @@ static uint32_t resolve_scene_camera(void) {
     }
     return 0;
 }
+
+#if defined(FNV_GAME_SKYRIM)
+
+// ---- Skyrim LE sun direction (Sky :: Sun :: NiDirectionalLight) --------------------------------
+// Skyrim keeps exactly one Sky* object (".?AVSky@@") alive in the world; its Sun child holds a
+// NiDirectionalLight* whose world rotation is the sun direction. Every link of that chain is RTTI-
+// verified and every dereference goes through safe_guest_read(), so an unknown / localized build
+// fails closed (no sun -> god rays use the GPU centroid, SSCS stays off) instead of faulting.
+// NiDirectionalLight::m_kWorldDir is at +0xD4 (verified from TESV.exe 1.9.32.0.8 ctor @ 0xac7d90);
+// NiAVObject::m_worldTransform.rot is at +0x54 (row-major 3x3, column 0 = light forward direction).
+// Known 1.9.32.0.8 fast-path: Sky** = 0x01B1160C, Sky::sun = +0x48, Sun::light = +0x1C.
+#define KNOWN_SKY_SINGLETON_VA 0x01B1160Cu
+#define KNOWN_SKY_SUN_OFF 0x48u
+#define KNOWN_SUN_LIGHT_OFF 0x1Cu
+#define SUN_LIGHT_WORLD_DIR_OFF 0xD4u
+#define SUN_LIGHT_ROT_OFF 0x54u
+#define SKY_SUN_SCAN_END 0x180u   // Sky -> Sun* lives inside this window
+#define SUN_LIGHT_SCAN_END 0x80u  // Sun -> NiDirectionalLight* lives inside this window
+
+static uint32_t g_sky_vt, g_sun_vt, g_dirlight_vt;
+static uint32_t g_sky_singleton_slot; // .data slot holding the Sky* singleton (0 = not found yet)
+static uint32_t g_sky_sun_off;        // Sky   -> Sun*  field offset (0 = not found yet)
+static uint32_t g_sun_light_off;      // Sun   -> NiDirectionalLight* field offset (0 = not found yet)
+static uint32_t g_sun_scan_cooldown, g_sun_scan_attempts;
+static int g_sun_rtti_inited, g_sun_logged, g_sun_debug = -1;
+
+// Candidate object pointer: inside the guest space, 4-byte aligned, and outside the image sections.
+// Sky / Sun / NiDirectionalLight are always heap allocations, so an image address is a false hit.
+static int sun_object_ok(uint32_t a) {
+    if (!guest_ptr_ok(a) || (a & 3u) != 0u || a > 0xFFF00000u - 0x200u) return 0;
+    if (g_pe.text_sz && a >= g_pe.text_va && a < g_pe.text_va + g_pe.text_sz) return 0;
+    if (g_pe.rdata_sz && a >= g_pe.rdata_va && a < g_pe.rdata_va + g_pe.rdata_sz) return 0;
+    if (g_pe.data_sz && a >= g_pe.data_va && a < g_pe.data_va + g_pe.data_sz) return 0;
+    return 1;
+}
+
+// Reads NiDirectionalLight::m_kWorldDir (+0xD4), falling back to m_worldTransform.rot column 0
+// (+0x54), and converts it into the direction TOWARDS the sun: the directional light points the way
+// sunlight travels (downwards), so -worldDir points back up towards the sun (+Z up).
+static int sun_dir_from_light(uint32_t light, MacBethSunState *st) {
+    float wd[3];
+    if (safe_guest_read(light + SUN_LIGHT_WORLD_DIR_OFF, wd, sizeof wd) && all_finite(wd, 3)) {
+        float len2 = wd[0] * wd[0] + wd[1] * wd[1] + wd[2] * wd[2];
+        if (len2 > 0.85f && len2 < 1.15f) {
+            float inv = 1.0f / sqrtf(len2);
+            st->dir[0] = -wd[0] * inv;
+            st->dir[1] = -wd[1] * inv;
+            st->dir[2] = -wd[2] * inv;
+            st->above_horizon = st->dir[2] > 0.02f ? 1u : 0u;
+            st->valid = 1;
+            return 1;
+        }
+    }
+    float rot[9];
+    if (!safe_guest_read(light + SUN_LIGHT_ROT_OFF, rot, sizeof rot)) return 0;
+    if (!all_finite(rot, 9)) return 0;
+    float x = rot[0], y = rot[3], z = rot[6];
+    float len2 = x * x + y * y + z * z;
+    if (!(len2 > 0.85f && len2 < 1.15f)) return 0;
+    float inv = 1.0f / sqrtf(len2);
+    st->dir[0] = -x * inv;
+    st->dir[1] = -y * inv;
+    st->dir[2] = -z * inv;
+    st->above_horizon = st->dir[2] > 0.02f ? 1u : 0u;
+    st->valid = 1;
+    return 1;
+}
+
+static uint32_t find_light_in_sun(uint32_t sun) {
+    for (uint32_t off = 4u; off < SUN_LIGHT_SCAN_END; off += 4u) {
+        uint32_t cand = 0, vt = 0;
+        MacBethSunState probe;
+        if (!safe_guest_u32(sun + off, &cand) || !sun_object_ok(cand)) continue;
+        if (!safe_guest_u32(cand, &vt) || vt != g_dirlight_vt) continue;
+        if (!sun_dir_from_light(cand, &probe)) continue; // reject before anything gets cached
+        g_sun_light_off = off;
+        return cand;
+    }
+    return 0;
+}
+
+static uint32_t find_sun_in_sky(uint32_t sky) {
+    for (uint32_t off = 4u; off < SKY_SUN_SCAN_END; off += 4u) {
+        uint32_t cand = 0, vt = 0;
+        if (!safe_guest_u32(sky + off, &cand) || !sun_object_ok(cand)) continue;
+        if (!safe_guest_u32(cand, &vt) || vt != g_sun_vt) continue;
+        g_sun_light_off = 0;                              // offsets belong to a fresh Sun object
+        if (!find_light_in_sun(cand)) continue;            // needs a readable light to be the sun
+        g_sky_sun_off = off;
+        return cand;
+    }
+    return 0;
+}
+
+// Full Sky* -> Sun* -> NiDirectionalLight* walk, reusing the cached field offsets when they still
+// verify. Offsets are dropped (and re-discovered) when the engine recreated either object.
+static uint32_t resolve_sun_chain(uint32_t sky) {
+    uint32_t sun = 0, vt = 0;
+    if (g_sky_sun_off) {
+        if (!safe_guest_u32(sky + g_sky_sun_off, &sun) || !sun_object_ok(sun) ||
+            !safe_guest_u32(sun, &vt) || vt != g_sun_vt) {
+            g_sky_sun_off = g_sun_light_off = 0;
+            sun = 0;
+        }
+    }
+    if (!sun) {
+        sun = find_sun_in_sky(sky);
+        if (!sun) return 0;
+    }
+    uint32_t light = 0;
+    if (g_sun_light_off) {
+        MacBethSunState probe;
+        if (!safe_guest_u32(sun + g_sun_light_off, &light) || !sun_object_ok(light) ||
+            !safe_guest_u32(light, &vt) || vt != g_dirlight_vt || !sun_dir_from_light(light, &probe)) {
+            g_sun_light_off = 0;
+            light = 0;
+        }
+    }
+    if (!light) light = find_light_in_sun(sun);
+    return light;
+}
+
+// Bounded .data scan for the Sky* singleton, with the same exponential backoff as the camera scan so
+// an unrecognised build costs at most six scans before the search is switched off for good.
+static uint32_t discover_sky_singleton(void) {
+    if (!g_pe.valid || g_sun_scan_attempts >= MAX_DATA_SCAN_ATTEMPTS) return 0;
+    if (g_sun_scan_cooldown > 0) {
+        g_sun_scan_cooldown--;
+        return 0;
+    }
+    g_sun_scan_cooldown = 60u << g_sun_scan_attempts;
+    g_sun_scan_attempts++;
+    uint32_t end = g_pe.data_va + g_pe.data_sz;
+    for (uint32_t a = g_pe.data_va; a + 4u <= end; a += 4u) {
+        uint32_t cand = G32(a), vt = 0;
+        if (!sun_object_ok(cand)) continue;
+        if (!safe_guest_u32(cand, &vt) || vt != g_sky_vt) continue;
+        if (!resolve_sun_chain(cand)) continue;
+        return a;
+    }
+    if (g_sun_scan_attempts >= MAX_DATA_SCAN_ATTEMPTS) {
+        fprintf(stderr, "[scene-camera] sun singleton not found after %u scans; disabling .data scan\n",
+                g_sun_scan_attempts);
+    }
+    return 0;
+}
+
+static void ensure_sun_rtti_inited(void) {
+    if (g_sun_rtti_inited) return;
+    g_sun_rtti_inited = 1;
+    ensure_rtti_inited();
+    if (!g_pe.valid) return;
+    g_sky_vt = find_rtti_vtable(&g_pe, ".?AVSky@@");
+    g_sun_vt = find_rtti_vtable(&g_pe, ".?AVSun@@");
+    g_dirlight_vt = find_rtti_vtable(&g_pe, ".?AVNiDirectionalLight@@");
+    if (g_sky_vt && g_sun_vt && g_dirlight_vt) {
+        fprintf(stderr, "[scene-camera] sun RTTI discovered: sky_vt=%#x sun_vt=%#x dirlight_vt=%#x\n",
+                g_sky_vt, g_sun_vt, g_dirlight_vt);
+    }
+}
+
+static uint32_t resolve_sun_light(void) {
+    ensure_sun_rtti_inited();
+    if (!g_sky_vt || !g_sun_vt || !g_dirlight_vt) return 0;
+
+    // 1. Cached or known-build fast path (1.9.32.0.8 Sky** = 0x01B1160C).
+    //    Checking the known slot costs one safe_guest_u32 and never burns .data scan attempts while
+    //    the player is still on the main menu (where Sky* is NULL until a save loads).
+    if (g_sky_singleton_slot) {
+        uint32_t sky = 0, light = 0;
+        if (safe_guest_u32(g_sky_singleton_slot, &sky) && sun_object_ok(sky)) light = resolve_sun_chain(sky);
+        if (light) return light;
+    }
+    if (!g_sky_singleton_slot) {
+        uint32_t sky = 0, vt = 0;
+        if (safe_guest_u32(KNOWN_SKY_SINGLETON_VA, &sky) && sun_object_ok(sky) &&
+            safe_guest_u32(sky, &vt) && vt == g_sky_vt) {
+            if (!g_sky_sun_off) g_sky_sun_off = KNOWN_SKY_SUN_OFF;
+            if (!g_sun_light_off) g_sun_light_off = KNOWN_SUN_LIGHT_OFF;
+            uint32_t light = resolve_sun_chain(sky);
+            if (light) {
+                g_sky_singleton_slot = KNOWN_SKY_SINGLETON_VA;
+                return light;
+            }
+        }
+        // Do not burn .data scan attempts until the world PlayerCamera singleton is alive (in-game).
+        if (!g_singleton_slot) return 0;
+    }
+
+    // 2. Bounded .data discovery (first run, or the engine moved the singleton).
+    uint32_t slot = discover_sky_singleton();
+    if (!slot) return 0;
+    uint32_t sky = 0;
+    if (!safe_guest_u32(slot, &sky) || !sun_object_ok(sky)) return 0;
+    uint32_t light = resolve_sun_chain(sky);
+    if (!light) return 0;
+    g_sky_singleton_slot = slot;
+    return light;
+}
+
+static void skyrim_sun_capture(void) {
+    MacBethSunState st;
+    memset(&st, 0, sizeof st);
+    uint32_t light = resolve_sun_light();
+    int ok = light ? sun_dir_from_light(light, &st) : 0;
+    if (!ok) memset(&st, 0, sizeof st);
+
+    if (g_sun_debug < 0) {
+        const char *env = getenv("FNV_SCENE_SUN_DEBUG");
+        g_sun_debug = (env && env[0] && env[0] != '0') ? 1 : 0;
+    }
+    if (ok && !g_sun_logged) {
+        g_sun_logged = 1;
+        fprintf(stderr, "[scene-camera] sun bound: sky_slot=%#x sky_sun_off=%#x sun_light_off=%#x "
+                        "dir=(%.3f %.3f %.3f) above=%u\n",
+                g_sky_singleton_slot, g_sky_sun_off, g_sun_light_off,
+                st.dir[0], st.dir[1], st.dir[2], st.above_horizon);
+    }
+    if (g_sun_debug) {
+        static uint64_t tick;
+        if ((tick++ % 60u) == 0u) {
+            fprintf(stderr, "[scene-camera] sun_dir=(%.3f %.3f %.3f) valid=%u above=%u\n",
+                    st.dir[0], st.dir[1], st.dir[2], st.valid, st.above_horizon);
+        }
+    }
+
+    pthread_mutex_lock(&g_sun_mu);
+    g_sun_state = st;
+    pthread_mutex_unlock(&g_sun_mu);
+}
+
+#endif // FNV_GAME_SKYRIM
 
 #endif
 

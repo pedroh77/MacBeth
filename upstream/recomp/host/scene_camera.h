@@ -52,3 +52,22 @@ void macbeth_scene_camera_capture_present(void);
 // Called on the Metal presenter thread inside phase 0: pops the matching camera snapshot for the
 // frame being presented. Returns 1 when `out->has_cam` is populated, 0 otherwise.
 int macbeth_scene_camera_consume_present(Mtld3dSceneCamera *out);
+
+// ---- Sun direction (SceneFX god rays + screen-space contact shadows) ---------------------------
+// World-space direction towards the sun. Only Skyrim LE reads it from the engine (Sky :: Sun ::
+// NiDirectionalLight); every other build leaves valid = 0, which makes SceneFX fall back to the
+// GPU sky-brightness centroid for god rays and disable screen-space contact shadows.
+typedef struct MacBethSunState {
+    float dir[3];          // normalized world-space direction TOWARDS the sun (+Z is up)
+    uint32_t valid;        // 1 if sun direction was read from engine
+    uint32_t above_horizon;// 1 if dir[2] > 0.02f
+} MacBethSunState;
+
+// Called on the guest render thread right before Present, only while a SceneFX effect that consumes
+// the sun direction (god rays / contact shadows) is enabled. Cheap and bounded: a Skyrim build
+// resolves its Sky/Sun/NiDirectionalLight RTTI chain once, every other build stores valid = 0.
+void macbeth_scene_sun_capture_present(void);
+
+// Thread-safe snapshot of the last captured sun state. Returns 1 when `out->valid` is set, 0 when
+// there is no engine sun (out is zeroed in that case).
+int macbeth_scene_sun_get(MacBethSunState *out);

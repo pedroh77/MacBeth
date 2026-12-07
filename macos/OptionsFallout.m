@@ -24,6 +24,56 @@ static NSString *prefKey(NSString *suffix) {
     return [GAME_PREF_PREFIX stringByAppendingString:suffix];
 }
 
+// ---- Enhanced Visuals (Metal) preset ---------------------------------------------------------------
+// Shared shape across all four launchers. Tag 0 is Off with every field 0, which is the zero-overhead
+// case: no scene hook is registered and mtld3d never tracks depth or the scene camera (Issue #13).
+typedef NS_ENUM(NSInteger, FNVSceneFXPresetKind) {
+    FNVSceneFXPresetOff = 0,
+    FNVSceneFXPresetSubtle = 1,
+    FNVSceneFXPresetEnhanced = 2,
+    FNVSceneFXPresetCustom = 3,
+};
+
+static FNVSceneFXConfig FNVSceneFXConfigForPreset(FNVSceneFXPresetKind preset) {
+    FNVSceneFXConfig fx = {0};
+    switch (preset) {
+    case FNVSceneFXPresetSubtle:
+        fx.gtao = 1;
+        fx.tonemap = 1;
+        break;
+    case FNVSceneFXPresetEnhanced:
+        fx.gtao = 2;
+        fx.bloom = 1;
+        fx.tonemap = 2;
+        fx.godrays = 1;
+        fx.contact_shadows = 1;
+        break;
+    case FNVSceneFXPresetOff:
+    case FNVSceneFXPresetCustom:
+    default:
+        break; // all zero
+    }
+    fx.dof = 0;
+    fx.debug_mode = 0;
+    return fx;
+}
+
+// The preset a set of toggles corresponds to, or Custom when nothing matches exactly.
+static FNVSceneFXPresetKind FNVSceneFXPresetForConfig(FNVSceneFXConfig fx) {
+    const FNVSceneFXPresetKind candidates[] = {
+        FNVSceneFXPresetOff, FNVSceneFXPresetSubtle, FNVSceneFXPresetEnhanced,
+    };
+    for (size_t i = 0; i < sizeof candidates / sizeof candidates[0]; i++) {
+        FNVSceneFXConfig want = FNVSceneFXConfigForPreset(candidates[i]);
+        if (want.gtao == fx.gtao && want.bloom == fx.bloom && want.tonemap == fx.tonemap &&
+            want.godrays == fx.godrays && want.contact_shadows == fx.contact_shadows &&
+            want.dof == fx.dof) {
+            return candidates[i];
+        }
+    }
+    return FNVSceneFXPresetCustom;
+}
+
 typedef struct {
     int preset;                  // 0=Keep FalloutPrefs.ini, 1=Low, 2=Medium, 3=High, 4=Ultra
     unsigned renderScale;        // 50..100 (default 100 = Native)
@@ -83,6 +133,10 @@ typedef struct {
     BOOL disableMouseAccel;
     BOOL nvseMode;
     BOOL skipLauncher;
+
+    // Enhanced Visuals (Metal) -- native Metal SceneFX, persisted independently of the quality preset.
+    FNVSceneFXPresetKind sceneFXPreset;  // 0=Off, 1=Subtle, 2=Enhanced, 3=Custom
+    FNVSceneFXConfig sceneFX;
 } FalloutOptions;
 
 static int clampInt(int v, int lo, int hi) {
@@ -411,6 +465,24 @@ static FalloutOptions loadFalloutOptions(void) {
     opts.disableMouseAccel = maObj ? [maObj boolValue] : YES;
     id skObj = [ud objectForKey:prefKey(@"SkipLauncher")];
     opts.skipLauncher = skObj ? [skObj boolValue] : NO;
+
+    // Enhanced Visuals (Metal): the individual toggles are the source of truth and the preset tag is
+    // re-derived from them, so a hand-edited value can never leave the popup out of sync.
+    FNVSceneFXConfig fx = {0};
+    id fxGtao = [ud objectForKey:prefKey(@"SceneFXGtao")];
+    if (fxGtao) fx.gtao = clampInt((int)[fxGtao integerValue], 0, 2);
+    id fxTonemap = [ud objectForKey:prefKey(@"SceneFXTonemap")];
+    if (fxTonemap) fx.tonemap = clampInt((int)[fxTonemap integerValue], 0, 2);
+    id fxBloom = [ud objectForKey:prefKey(@"SceneFXBloom")];
+    if (fxBloom) fx.bloom = [fxBloom boolValue] ? 1 : 0;
+    id fxGodrays = [ud objectForKey:prefKey(@"SceneFXGodrays")];
+    if (fxGodrays) fx.godrays = [fxGodrays boolValue] ? 1 : 0;
+    id fxContact = [ud objectForKey:prefKey(@"SceneFXContact")];
+    if (fxContact) fx.contact_shadows = [fxContact boolValue] ? 1 : 0;
+    id fxDof = [ud objectForKey:prefKey(@"SceneFXDof")];
+    if (fxDof) fx.dof = [fxDof boolValue] ? 1 : 0;
+    opts.sceneFX = fx;
+    opts.sceneFXPreset = FNVSceneFXPresetForConfig(fx);
 #ifndef FNV_GAME_FALLOUT3
     id nvObj = [ud objectForKey:prefKey(@"NVSEMode")];
     opts.nvseMode = nvObj ? [nvObj boolValue] : NO;
@@ -534,6 +606,15 @@ static void saveFalloutOptions(FalloutOptions opts) {
     [ud setBool:opts.nvseMode forKey:prefKey(@"NVSEMode")];
 #endif
     [ud setBool:opts.skipLauncher forKey:prefKey(@"SkipLauncher")];
+
+    // Enhanced Visuals (Metal): persist the preset tag and every individual toggle.
+    [ud setInteger:(NSInteger)opts.sceneFXPreset forKey:prefKey(@"SceneFXPreset")];
+    [ud setInteger:opts.sceneFX.gtao forKey:prefKey(@"SceneFXGtao")];
+    [ud setInteger:opts.sceneFX.tonemap forKey:prefKey(@"SceneFXTonemap")];
+    [ud setBool:(opts.sceneFX.bloom != 0) forKey:prefKey(@"SceneFXBloom")];
+    [ud setBool:(opts.sceneFX.godrays != 0) forKey:prefKey(@"SceneFXGodrays")];
+    [ud setBool:(opts.sceneFX.contact_shadows != 0) forKey:prefKey(@"SceneFXContact")];
+    [ud setBool:(opts.sceneFX.dof != 0) forKey:prefKey(@"SceneFXDof")];
     [ud synchronize];
 }
 
@@ -575,6 +656,18 @@ static void saveFalloutOptions(FalloutOptions opts) {
 @property (nonatomic, strong) NSButton *mouseAccelCheck;
 @property (nonatomic, strong) NSButton *nvseModeCheck;
 @property (nonatomic, strong) NSButton *skipLauncherCheck;
+
+// Enhanced Visuals (Metal): SceneFX preset row + Customize… modal sheet.
+@property (nonatomic) FNVSceneFXConfig workingSceneFX;
+@property (nonatomic, strong) NSPopUpButton *sceneFXPopup;
+@property (nonatomic, strong) NSWindow *sceneFXWindow;
+@property (nonatomic, strong) NSPopUpButton *sceneFXGtaoPopup;
+@property (nonatomic, strong) NSPopUpButton *sceneFXTonemapPopup;
+@property (nonatomic, strong) NSButton *sceneFXBloomCheck;
+@property (nonatomic, strong) NSButton *sceneFXGodraysCheck;
+@property (nonatomic, strong) NSButton *sceneFXContactCheck;
+@property (nonatomic, strong) NSButton *sceneFXDofCheck;
+@property (nonatomic, strong) NSTextField *sceneFXNoteLabel;
 
 // Advanced sheet controls
 @property (nonatomic, strong) NSWindow *advancedWindow;
@@ -664,7 +757,9 @@ static void saveFalloutOptions(FalloutOptions opts) {
     FalloutOptions opts = loadFalloutOptions();
     self.savedOpts = opts;
     self.hasSavedOpts = YES;
-    return (FNVLaunchSettings){opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode, opts.maxFps, opts.vsync, opts.lsfgMode, opts.sharpness};
+    FNVLaunchSettings settings = {opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode,
+                                  opts.maxFps, opts.vsync, opts.lsfgMode, opts.sharpness, opts.sceneFX};
+    return settings;
 }
 
 - (void)updateDetailControlsEnabled {
@@ -772,6 +867,176 @@ static void saveFalloutOptions(FalloutOptions opts) {
     self.firstPersonFovSlider.integerValue = fpf;
     [self.fovPresetPopup selectItemWithTag:matchingFovPreset(wf, fpf)];
     [self updateFovUI];
+}
+
+#pragma mark - Enhanced Visuals (Metal) / SceneFX
+
+- (void)applySceneFXToggles:(FNVSceneFXConfig)fx {
+    if (!self.sceneFXWindow) return;
+    [self.sceneFXGtaoPopup selectItemWithTag:fx.gtao];
+    [self.sceneFXTonemapPopup selectItemWithTag:fx.tonemap];
+    self.sceneFXBloomCheck.state = fx.bloom ? NSControlStateValueOn : NSControlStateValueOff;
+    self.sceneFXGodraysCheck.state = fx.godrays ? NSControlStateValueOn : NSControlStateValueOff;
+    self.sceneFXContactCheck.state = fx.contact_shadows ? NSControlStateValueOn : NSControlStateValueOff;
+    self.sceneFXDofCheck.state = fx.dof ? NSControlStateValueOn : NSControlStateValueOff;
+}
+
+- (FNVSceneFXConfig)sceneFXFromControls {
+    FNVSceneFXConfig fx = {0};
+    fx.gtao = clampInt((int)self.sceneFXGtaoPopup.selectedItem.tag, 0, 2);
+    fx.tonemap = clampInt((int)self.sceneFXTonemapPopup.selectedItem.tag, 0, 2);
+    fx.bloom = (self.sceneFXBloomCheck.state == NSControlStateValueOn) ? 1 : 0;
+    fx.godrays = (self.sceneFXGodraysCheck.state == NSControlStateValueOn) ? 1 : 0;
+    fx.contact_shadows = (self.sceneFXContactCheck.state == NSControlStateValueOn) ? 1 : 0;
+    fx.dof = (self.sceneFXDofCheck.state == NSControlStateValueOn) ? 1 : 0;
+    return fx;
+}
+
+- (void)updateSceneFXNote {
+    if (!self.sceneFXNoteLabel) return;
+    if (!isMtld3dBackend()) {
+        self.sceneFXNoteLabel.stringValue = @"Needs the mtld3d renderer (the default). Effects are ignored on the legacy path.";
+    } else if (self.sceneFXContactCheck.state == NSControlStateValueOn) {
+        self.sceneFXNoteLabel.stringValue = @"Contact Shadows need a sun object (Skyrim); a safe no-op here.";
+    } else {
+        self.sceneFXNoteLabel.stringValue = @"Native Metal post-processing under the HUD. Off is the zero-cost default.";
+    }
+}
+
+- (void)ensureSceneFXWindow {
+    if (self.sceneFXWindow) return;
+
+    NSRect rect = NSMakeRect(0, 0, 432, 272);
+    self.sceneFXWindow = [[NSWindow alloc] initWithContentRect:rect
+                                                     styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
+                                                       backing:NSBackingStoreBuffered
+                                                         defer:NO];
+    self.sceneFXWindow.title = [NSString stringWithFormat:@"%@ — Enhanced Visuals", GAME_TITLE];
+    self.sceneFXWindow.releasedWhenClosed = NO;
+    NSView *cv = self.sceneFXWindow.contentView;
+
+    NSTextField *hdr = [NSTextField labelWithString:@"Enhanced Visuals (Metal)"];
+    hdr.font = [NSFont boldSystemFontOfSize:14];
+    hdr.frame = NSMakeRect(20, 236, 392, 20);
+    [cv addSubview:hdr];
+
+    NSTextField *sub = [NSTextField labelWithString:@"Native Metal post-processing applied under the HUD before it is drawn."];
+    sub.font = [NSFont systemFontOfSize:11];
+    sub.textColor = NSColor.secondaryLabelColor;
+    sub.frame = NSMakeRect(20, 216, 392, 16);
+    [cv addSubview:sub];
+
+    NSBox *sepTop = [[NSBox alloc] initWithFrame:NSMakeRect(20, 206, 392, 1)];
+    sepTop.boxType = NSBoxSeparator;
+    [cv addSubview:sepTop];
+
+    NSTextField *(^mkRowLabel)(NSString *, CGFloat) = ^NSTextField *(NSString *txt, CGFloat y) {
+        NSTextField *l = [NSTextField labelWithString:txt];
+        l.alignment = NSTextAlignmentRight;
+        l.frame = NSMakeRect(20, y, 140, 20);
+        [cv addSubview:l];
+        return l;
+    };
+
+    mkRowLabel(@"Ambient Occlusion:", 172);
+    self.sceneFXGtaoPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(168, 170, 244, 26) pullsDown:NO];
+    [cv addSubview:self.sceneFXGtaoPopup];
+    [self.sceneFXGtaoPopup addItemWithTitle:@"Off"]; self.sceneFXGtaoPopup.lastItem.tag = 0;
+    [self.sceneFXGtaoPopup addItemWithTitle:@"Medium (GTAO)"]; self.sceneFXGtaoPopup.lastItem.tag = 1;
+    [self.sceneFXGtaoPopup addItemWithTitle:@"High (GTAO)"]; self.sceneFXGtaoPopup.lastItem.tag = 2;
+    self.sceneFXGtaoPopup.target = self;
+    self.sceneFXGtaoPopup.action = @selector(sceneFXControlChanged:);
+    self.sceneFXGtaoPopup.toolTip = @"Half-resolution ambient occlusion with a first-person / sky mask. High traces three directions instead of two.";
+
+    mkRowLabel(@"Tone Mapping:", 140);
+    self.sceneFXTonemapPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(168, 138, 244, 26) pullsDown:NO];
+    [cv addSubview:self.sceneFXTonemapPopup];
+    [self.sceneFXTonemapPopup addItemWithTitle:@"Off"]; self.sceneFXTonemapPopup.lastItem.tag = 0;
+    [self.sceneFXTonemapPopup addItemWithTitle:@"Subtle"]; self.sceneFXTonemapPopup.lastItem.tag = 1;
+    [self.sceneFXTonemapPopup addItemWithTitle:@"Warm (SE Style)"]; self.sceneFXTonemapPopup.lastItem.tag = 2;
+    self.sceneFXTonemapPopup.target = self;
+    self.sceneFXTonemapPopup.action = @selector(sceneFXControlChanged:);
+    self.sceneFXTonemapPopup.toolTip = @"LDR-safe filmic S-curve with a lifted toe. Warm adds a warm highlight balance.";
+
+    mkRowLabel(@"Effects:", 108);
+    self.sceneFXBloomCheck = [NSButton checkboxWithTitle:@"Bloom" target:self action:@selector(sceneFXControlChanged:)];
+    self.sceneFXBloomCheck.frame = NSMakeRect(168, 109, 138, 18);
+    self.sceneFXBloomCheck.toolTip = @"LDR-safe four-level bloom pyramid. Fire, muzzle flashes and energy weapons glow; bright sky does not.";
+    [cv addSubview:self.sceneFXBloomCheck];
+
+    self.sceneFXGodraysCheck = [NSButton checkboxWithTitle:@"God Rays" target:self action:@selector(sceneFXControlChanged:)];
+    self.sceneFXGodraysCheck.frame = NSMakeRect(314, 109, 98, 18);
+    self.sceneFXGodraysCheck.toolTip = @"Quarter-resolution screen-space light shafts towards the brightest patch of sky.";
+    [cv addSubview:self.sceneFXGodraysCheck];
+
+    self.sceneFXContactCheck = [NSButton checkboxWithTitle:@"Contact Shadows" target:self action:@selector(sceneFXControlChanged:)];
+    self.sceneFXContactCheck.frame = NSMakeRect(168, 86, 138, 18);
+    self.sceneFXContactCheck.toolTip = @"Requires an engine sun direction (Skyrim only); safe no-op in Fallout.";
+    [cv addSubview:self.sceneFXContactCheck];
+
+    self.sceneFXDofCheck = [NSButton checkboxWithTitle:@"Subtle DoF" target:self action:@selector(sceneFXControlChanged:)];
+    self.sceneFXDofCheck.frame = NSMakeRect(314, 86, 98, 18);
+    self.sceneFXDofCheck.toolTip = @"Optional subtle depth of field for distant backgrounds and dialogue depth. First-person hands and weapons are never blurred.";
+    [cv addSubview:self.sceneFXDofCheck];
+
+    self.sceneFXNoteLabel = [NSTextField wrappingLabelWithString:@""];
+    self.sceneFXNoteLabel.font = [NSFont systemFontOfSize:11];
+    self.sceneFXNoteLabel.textColor = NSColor.secondaryLabelColor;
+    self.sceneFXNoteLabel.maximumNumberOfLines = 2;
+    self.sceneFXNoteLabel.frame = NSMakeRect(20, 52, 392, 28);
+    [cv addSubview:self.sceneFXNoteLabel];
+
+    NSBox *sepBot = [[NSBox alloc] initWithFrame:NSMakeRect(20, 46, 392, 1)];
+    sepBot.boxType = NSBoxSeparator;
+    [cv addSubview:sepBot];
+
+    NSButton *cancelBtn = [NSButton buttonWithTitle:@"Cancel" target:self action:@selector(sceneFXSheetCancelClicked:)];
+    cancelBtn.frame = NSMakeRect(240, 12, 82, 28);
+    cancelBtn.keyEquivalent = @"\033";
+    [cv addSubview:cancelBtn];
+
+    NSButton *okBtn = [NSButton buttonWithTitle:@"OK" target:self action:@selector(sceneFXSheetOkClicked:)];
+    okBtn.frame = NSMakeRect(330, 12, 82, 28);
+    okBtn.keyEquivalent = @"\r";
+    [cv addSubview:okBtn];
+}
+
+- (void)sceneFXCustomizeClicked:(id)sender {
+    (void)sender;
+    [self ensureSceneFXWindow];
+    [self applySceneFXToggles:self.workingSceneFX];
+    [self updateSceneFXNote];
+    [self.optionsWindow beginSheet:self.sceneFXWindow completionHandler:nil];
+}
+
+- (void)sceneFXSheetCancelClicked:(id)sender {
+    (void)sender;
+    [self.sceneFXPopup selectItemWithTag:FNVSceneFXPresetForConfig(self.workingSceneFX)];
+    [self.optionsWindow endSheet:self.sceneFXWindow returnCode:NSModalResponseCancel];
+}
+
+- (void)sceneFXSheetOkClicked:(id)sender {
+    (void)sender;
+    FNVSceneFXConfig fx = [self sceneFXFromControls];
+    self.workingSceneFX = fx;
+    [self.sceneFXPopup selectItemWithTag:FNVSceneFXPresetForConfig(fx)];
+    [self.optionsWindow endSheet:self.sceneFXWindow returnCode:NSModalResponseOK];
+}
+
+- (void)sceneFXPresetChanged:(id)sender {
+    FNVSceneFXPresetKind preset = (FNVSceneFXPresetKind)self.sceneFXPopup.selectedItem.tag;
+    if (preset == FNVSceneFXPresetCustom) {
+        [self sceneFXCustomizeClicked:sender];
+        return;
+    }
+    self.workingSceneFX = FNVSceneFXConfigForPreset(preset);
+    [self applySceneFXToggles:self.workingSceneFX];
+    [self updateSceneFXNote];
+}
+
+- (void)sceneFXControlChanged:(id)sender {
+    (void)sender;
+    [self updateSceneFXNote];
 }
 
 #pragma mark - Advanced Sheet
@@ -1150,6 +1415,8 @@ static void saveFalloutOptions(FalloutOptions opts) {
         opts.nvseMode = (self.nvseModeCheck.state == NSControlStateValueOn);
     }
     opts.skipLauncher = (self.skipLauncherCheck.state == NSControlStateValueOn);
+    opts.sceneFX = self.workingSceneFX;
+    opts.sceneFXPreset = FNVSceneFXPresetForConfig(opts.sceneFX);
     saveFalloutOptions(opts);
 
     // Native ReShade preset selection (empty string == Off).
@@ -1211,7 +1478,9 @@ static void saveFalloutOptions(FalloutOptions opts) {
     self.savedOpts = opts;
     self.hasSavedOpts = YES;
     if (self.onPlay) {
-        self.onPlay((FNVLaunchSettings){opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode, opts.maxFps, opts.vsync, opts.lsfgMode, opts.sharpness});
+        FNVLaunchSettings settings = {opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode,
+                                      opts.maxFps, opts.vsync, opts.lsfgMode, opts.sharpness, opts.sceneFX};
+        self.onPlay(settings);
     }
 }
 
@@ -1278,6 +1547,7 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
     self.onPlay = onPlay;
     FalloutOptions opts = loadFalloutOptions();
     self.workingOpts = opts;
+    self.workingSceneFX = opts.sceneFX;
 
 #ifdef FNV_GAME_FALLOUT3
     CGFloat extraH = 14;
@@ -1287,7 +1557,8 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
     const CGFloat fpsH = 62;
     const CGFloat casH = 31;
     const CGFloat rsH = 31;
-    NSRect rect = NSMakeRect(0, 0, 480, 584 + extraH + fpsH + casH + rsH);
+    const CGFloat sfxH = 31;
+    NSRect rect = NSMakeRect(0, 0, 480, 584 + extraH + fpsH + casH + rsH + sfxH);
     self.optionsWindow = [[NSWindow alloc] initWithContentRect:rect
                                                      styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
                                                        backing:NSBackingStoreBuffered
@@ -1299,7 +1570,7 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
 
     NSTextField *title = [NSTextField labelWithString:@"Graphics & Input Options"];
     title.font = [NSFont boldSystemFontOfSize:15];
-    title.frame = NSMakeRect(24, 548 + extraH + fpsH + casH + rsH, 432, 22);
+    title.frame = NSMakeRect(24, 548 + extraH + fpsH + casH + rsH + sfxH, 432, 22);
     [cv addSubview:title];
 
     NSString *dispStr = (self.backingW != self.nativeW || self.backingH != self.nativeH)
@@ -1310,10 +1581,10 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
     NSTextField *sub = [NSTextField labelWithString:dispStr];
     sub.font = [NSFont systemFontOfSize:12];
     sub.textColor = NSColor.secondaryLabelColor;
-    sub.frame = NSMakeRect(24, 528 + extraH + fpsH + casH + rsH, 432, 16);
+    sub.frame = NSMakeRect(24, 528 + extraH + fpsH + casH + rsH + sfxH, 432, 16);
     [cv addSubview:sub];
 
-    NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(24, 519 + extraH + fpsH + casH + rsH, 432, 1)];
+    NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(24, 519 + extraH + fpsH + casH + rsH + sfxH, 432, 1)];
     sep1.boxType = NSBoxSeparator;
     [cv addSubview:sep1];
 
@@ -1330,8 +1601,8 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
         return p;
     };
 
-    mkLabel(@"Quality Preset:", 485 + extraH + fpsH + casH + rsH);
-    self.presetPopup = mkPopup(483 + extraH + fpsH + casH + rsH);
+    mkLabel(@"Quality Preset:", 485 + extraH + fpsH + casH + rsH + sfxH);
+    self.presetPopup = mkPopup(483 + extraH + fpsH + casH + rsH + sfxH);
     [self.presetPopup addItemWithTitle:@"Ultra (Recommended)"]; self.presetPopup.lastItem.tag = 4;
     [self.presetPopup addItemWithTitle:@"High"]; self.presetPopup.lastItem.tag = 3;
     [self.presetPopup addItemWithTitle:@"Medium"]; self.presetPopup.lastItem.tag = 2;
@@ -1341,8 +1612,8 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
     self.presetPopup.target = self;
     self.presetPopup.action = @selector(presetChanged:);
 
-    mkLabel(@"Render Scale:", 454 + extraH + fpsH + casH + rsH);
-    self.scalePopup = mkPopup(452 + extraH + fpsH + casH + rsH);
+    mkLabel(@"Render Scale:", 454 + extraH + fpsH + casH + rsH + sfxH);
+    self.scalePopup = mkPopup(452 + extraH + fpsH + casH + rsH + sfxH);
     [self.scalePopup addItemWithTitle:@"100% (Native)"]; self.scalePopup.lastItem.tag = 100;
     [self.scalePopup addItemWithTitle:@"85% (Ultra Quality)"]; self.scalePopup.lastItem.tag = 85;
     [self.scalePopup addItemWithTitle:@"75% (Quality)"]; self.scalePopup.lastItem.tag = 75;
@@ -1355,11 +1626,11 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
     self.resPreviewLabel = [NSTextField labelWithString:@""];
     self.resPreviewLabel.font = [NSFont systemFontOfSize:11];
     self.resPreviewLabel.textColor = NSColor.secondaryLabelColor;
-    self.resPreviewLabel.frame = NSMakeRect(198, 433 + extraH + fpsH + casH + rsH, 258, 15);
+    self.resPreviewLabel.frame = NSMakeRect(198, 433 + extraH + fpsH + casH + rsH + sfxH, 258, 15);
     [cv addSubview:self.resPreviewLabel];
 
-    mkLabel(@"Upscaler:", 405 + extraH + fpsH + casH + rsH);
-    self.upscalerPopup = mkPopup(403 + extraH + fpsH + casH + rsH);
+    mkLabel(@"Upscaler:", 405 + extraH + fpsH + casH + rsH + sfxH);
+    self.upscalerPopup = mkPopup(403 + extraH + fpsH + casH + rsH + sfxH);
     if (temporalUpscalerAvailable()) {
         [self.upscalerPopup addItemWithTitle:@"MetalFX Temporal"]; self.upscalerPopup.lastItem.tag = 2;
     }
@@ -1372,14 +1643,31 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
     self.upscalerPopup.target = self;
     self.upscalerPopup.action = @selector(upscalerChanged:);
 
-    mkLabel(@"Sharpness (CAS):", 405 + extraH + fpsH + rsH);
-    self.sharpnessPopup = mkPopup(403 + extraH + fpsH + rsH);
+    mkLabel(@"Sharpness (CAS):", 405 + extraH + fpsH + rsH + sfxH);
+    self.sharpnessPopup = mkPopup(403 + extraH + fpsH + rsH + sfxH);
     [self.sharpnessPopup addItemWithTitle:@"Off"]; self.sharpnessPopup.lastItem.tag = 0;
     [self.sharpnessPopup addItemWithTitle:@"Light"]; self.sharpnessPopup.lastItem.tag = 1;
     [self.sharpnessPopup addItemWithTitle:@"Balanced"]; self.sharpnessPopup.lastItem.tag = 2;
     [self.sharpnessPopup addItemWithTitle:@"Strong"]; self.sharpnessPopup.lastItem.tag = 3;
     if (![self.sharpnessPopup selectItemWithTag:opts.sharpness]) [self.sharpnessPopup selectItemWithTag:0];
     self.sharpnessPopup.toolTip = @"FidelityFX Contrast Adaptive Sharpening (CAS). Restores fine detail after upscaling or at native resolution without ringing.";
+
+    // Enhanced Visuals (Metal): preset selector + Customize… sheet for individual effects.
+    mkLabel(@"Enhanced Visuals:", 405 + extraH + fpsH + sfxH);
+    self.sceneFXPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(196, 403 + extraH + fpsH + sfxH, 160, 26) pullsDown:NO];
+    [cv addSubview:self.sceneFXPopup];
+    [self.sceneFXPopup addItemWithTitle:@"Off (zero cost)"]; self.sceneFXPopup.lastItem.tag = FNVSceneFXPresetOff;
+    [self.sceneFXPopup addItemWithTitle:@"Subtle"]; self.sceneFXPopup.lastItem.tag = FNVSceneFXPresetSubtle;
+    [self.sceneFXPopup addItemWithTitle:@"Enhanced (SE Style)"]; self.sceneFXPopup.lastItem.tag = FNVSceneFXPresetEnhanced;
+    [self.sceneFXPopup addItemWithTitle:@"Custom"]; self.sceneFXPopup.lastItem.tag = FNVSceneFXPresetCustom;
+    [self.sceneFXPopup selectItemWithTag:opts.sceneFXPreset];
+    self.sceneFXPopup.target = self;
+    self.sceneFXPopup.action = @selector(sceneFXPresetChanged:);
+    self.sceneFXPopup.toolTip = @"Native Metal post-processing applied under the HUD before it is drawn: GTAO, filmic tone mapping, LDR-safe bloom, screen-space god rays and subtle depth of field. Off is the zero-overhead default.";
+    NSButton *sfxCustomizeBtn = [NSButton buttonWithTitle:@"Customize…" target:self action:@selector(sceneFXCustomizeClicked:)];
+    sfxCustomizeBtn.frame = NSMakeRect(362, 403 + extraH + fpsH + sfxH, 94, 26);
+    sfxCustomizeBtn.toolTip = @"Configure individual Enhanced Visuals (Metal) effects.";
+    [cv addSubview:sfxCustomizeBtn];
 
     // Native ReShade: profile-synced preset selector; Manage… opens the Mod Manager.
     mkLabel(@"ReShade:", 405 + extraH + fpsH);

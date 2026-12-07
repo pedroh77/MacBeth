@@ -142,6 +142,10 @@ extern unsigned fnv_output_width(void);
 extern unsigned fnv_output_height(void);
 extern void fnv_display_set_refresh(int hz);
 extern void fnv_graphics_configure(int upscaler, int aa);
+// Native Metal SceneFX toggles (macos/FNVDisplay.c) and the mtld3d scene-hook sync. Both are weak so the
+// probe build, which links neither FNVSceneFX.m nor the mtld3d bridge, keeps working unchanged.
+extern void fnv_graphics_set_scene_fx(const FNVSceneFXConfig *cfg);
+extern void d3d9_mtld3d_sync_scene_hook(void) __attribute__((weak));
 
 @interface FNVMetalView : NSView
 @end
@@ -1603,6 +1607,12 @@ static BOOL FNVNxmTargetsOtherGame(FNVNxmLink *link) {
     fnv_graphics_configure(0, 0);
     fnv_graphics_set_sharpness(0);
     fnv_graphics_set_sharpness(0);
+    {
+        // The probe build has no launcher, so SceneFX stays at the zero-overhead default explicitly.
+        FNVSceneFXConfig zero_fx;
+        memset(&zero_fx, 0, sizeof zero_fx);
+        fnv_graphics_set_scene_fx(&zero_fx);
+    }
     const char *envBorderless = getenv("FNV_BORDERLESS");
     FNVDisplayMode probeMode = getenv("FNV_WINDOWED")
         ? FNVDisplayModeWindowed
@@ -1721,6 +1731,11 @@ static BOOL FNVNxmTargetsOtherGame(FNVNxmLink *link) {
     fnv_lsfg_set_mode(settings.lsfgMode);
     fnv_graphics_configure(settings.upscaler, settings.antiAliasing);
     fnv_graphics_set_sharpness(settings.sharpness);
+    // SceneFX is applied before the renderer starts, and the bridge re-reads it on the next sync so the
+    // hook is registered (or cleared) exactly once, before the first frame. With every toggle 0 the
+    // sync clears the hook and mtld3d never tracks depth or the scene camera (GitHub Issue #13).
+    fnv_graphics_set_scene_fx(&settings.sceneFX);
+    if (d3d9_mtld3d_sync_scene_hook) d3d9_mtld3d_sync_scene_hook();
     if (macbeth_scene_camera_set_scene_size) {
         macbeth_scene_camera_set_scene_size(fnv_display_width(), fnv_display_height());
     }

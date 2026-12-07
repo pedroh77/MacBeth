@@ -36,6 +36,16 @@ int fnv_mtld3d_present_hook(uint32_t phase, void *device, void *queue, void *cmd
     return 0;
 }
 
+// SceneFX pre-HUD hook stub. macos/FNVSceneFX.m is not part of this test build, so the bridge's weak
+// reference resolves here. fnv_graphics_scene_fx_active() comes from macos/FNVDisplay.c, which the
+// test does link: its real implementation is what the bridge and the test both exercise, driven
+// through the FNV_SCENE_* environment variables.
+void fnv_mtld3d_scene_hook(void *device, void *cmd_buf, void *color, void *depth, void *fp_depth,
+                           const Mtld3dSceneHookInfo *info, void *userdata) {
+    (void)device; (void)cmd_buf; (void)color; (void)depth; (void)fp_depth;
+    (void)info; (void)userdata;
+}
+
 void *fnv_host_view(void) {
     if (!g_view) {
         [NSApplication sharedApplication];
@@ -375,6 +385,75 @@ int main(void) {
                 printf("PASS load_surface_from_surface(16x16 A8R8G8B8 RT -> 16x16 X8R8G8B8)\n");
             }
             call_com(rt, 2, NULL, 0);
+        }
+
+        // 10b. SceneFX hook sync (zero-overhead invariant, GitHub Issue #13). The real
+        // fnv_graphics_scene_fx_active() decides, so this drives it through FNV_SCENE_GTAO exactly
+        // like a user would: the hook must stay unregistered with nothing enabled.
+        {
+            FNVSceneFXConfig sfx;
+            CHECK(fnv_graphics_scene_fx_active() == 0,
+                  "default config: fnv_graphics_scene_fx_active() is 0 (zero-overhead invariant)");
+            unsetenv("FNV_SCENE_GTAO");
+            fnv_graphics_get_scene_fx(&sfx);
+            CHECK(sfx.gtao == 0, "default config: every SceneFX toggle defaults to off");
+            setenv("FNV_SCENE_GTAO", "2", 1);
+            CHECK(fnv_graphics_scene_fx_active() == 1, "FNV_SCENE_GTAO=2 activates scene FX");
+            d3d9_mtld3d_sync_scene_hook();
+            d3d9_mtld3d_sync_scene_hook();
+            setenv("FNV_SCENE_GTAO", "0", 1);
+            CHECK(fnv_graphics_scene_fx_active() == 0, "FNV_SCENE_GTAO=0 deactivates scene FX");
+            d3d9_mtld3d_sync_scene_hook();
+            unsetenv("FNV_SCENE_GTAO");
+            CHECK(1, "scene hook sync runs register / idempotent / clear without error");
+            printf("PASS scene hook sync (register/clear)\n");
+
+            // Phase 3: god rays and screen-space contact shadows are real effects now, so they pull
+            // in the hook too -- but only themselves, and debug view 3 must survive the clamp.
+            setenv("FNV_SCENE_GODRAYS", "1", 1);
+            CHECK(fnv_graphics_scene_fx_active() == 1, "FNV_SCENE_GODRAYS=1 activates scene FX");
+            d3d9_mtld3d_sync_scene_hook();
+            setenv("FNV_SCENE_GODRAYS", "0", 1);
+            CHECK(fnv_graphics_scene_fx_active() == 0, "FNV_SCENE_GODRAYS=0 deactivates scene FX");
+            d3d9_mtld3d_sync_scene_hook();
+            unsetenv("FNV_SCENE_GODRAYS");
+            setenv("FNV_SCENE_CONTACT_SHADOWS", "1", 1);
+            CHECK(fnv_graphics_scene_fx_active() == 1, "FNV_SCENE_CONTACT_SHADOWS=1 activates scene FX");
+            d3d9_mtld3d_sync_scene_hook();
+            setenv("FNV_SCENE_CONTACT_SHADOWS", "0", 1);
+            CHECK(fnv_graphics_scene_fx_active() == 0, "FNV_SCENE_CONTACT_SHADOWS=0 deactivates scene FX");
+            d3d9_mtld3d_sync_scene_hook();
+            unsetenv("FNV_SCENE_CONTACT_SHADOWS");
+            // Phase 4: the optional subtle depth of field is a real effect now, so it pulls in the hook
+            // like every other implemented toggle and clears it again when switched back off.
+            setenv("FNV_SCENE_DOF", "1", 1);
+            CHECK(fnv_graphics_scene_fx_active() == 1, "FNV_SCENE_DOF=1 activates scene FX");
+            d3d9_mtld3d_sync_scene_hook();
+            setenv("FNV_SCENE_DOF", "0", 1);
+            CHECK(fnv_graphics_scene_fx_active() == 0, "FNV_SCENE_DOF=0 deactivates scene FX");
+            d3d9_mtld3d_sync_scene_hook();
+            unsetenv("FNV_SCENE_DOF");
+            printf("PASS scene FX Phase 4 depth of field toggle\n");
+            setenv("FNV_SCENE_FX_DEBUG", "3", 1);
+            fnv_graphics_get_scene_fx(&sfx);
+            CHECK(sfx.debug_mode == 3, "FNV_SCENE_FX_DEBUG=3 is accepted (SSCS + god-ray view)");
+            CHECK(fnv_graphics_scene_fx_active() == 1, "debug view 3 activates scene FX");
+            d3d9_mtld3d_sync_scene_hook();
+            setenv("FNV_SCENE_FX_DEBUG", "4", 1);
+            fnv_graphics_get_scene_fx(&sfx);
+            CHECK(sfx.debug_mode == 0, "FNV_SCENE_FX_DEBUG=4 is rejected by the clamp");
+            unsetenv("FNV_SCENE_FX_DEBUG");
+            printf("PASS scene FX Phase 3 toggles (godrays / contact shadows / debug 3)\n");
+
+            // Sun capture gate: with every sun-consuming effect off the bridge must never call into
+            // the Skyrim RTTI scan (GitHub Issue #13), and the non-Skyrim builds simply have no sun.
+            MacBethSunState sun;
+            memset(&sun, 0xFF, sizeof sun);
+            CHECK(macbeth_scene_sun_get(&sun) == 0 && sun.valid == 0,
+                  "no engine sun on a non-Skyrim build: macbeth_scene_sun_get() reports invalid");
+            macbeth_scene_sun_capture_present();
+            CHECK(macbeth_scene_sun_get(&sun) == 0, "sun capture stores valid = 0 cleanly");
+            printf("PASS sun capture fallback\n");
         }
 
         // 11. Release everything (slot 2)

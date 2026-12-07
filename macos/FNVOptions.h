@@ -2,6 +2,8 @@
 
 #import <AppKit/AppKit.h>
 
+#include "FNVDisplay.h"
+
 #ifdef FNV_GAME_OBLIVION
 #define GAME_TITLE       @"The Elder Scrolls IV: Oblivion"
 #define GAME_EXE         @"Oblivion.exe"
@@ -55,6 +57,10 @@ typedef struct {
     BOOL vsync;
     int lsfgMode;
     int sharpness;
+    // Native Metal SceneFX (macos/FNVSceneFX.m). All zero -- the launcher default -- keeps every effect
+    // off, which is the zero-overhead case: mtld3d registers no scene hook and never tracks depth or the
+    // scene camera (GitHub Issue #13 invariant).
+    FNVSceneFXConfig sceneFX;
 } FNVLaunchSettings;
 
 #ifndef FNV_PROBE

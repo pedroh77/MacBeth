@@ -135,6 +135,61 @@ int fnv_graphics_sharpness(void) {
     return graphics_sharpness;
 }
 
+// ---- Scene FX toggles (FNVSceneFX.m) ------------------------------------------------------------
+// All zero by default: with nothing enabled the mtld3d bridge registers no pre-HUD scene hook and
+// mtld3d skips scene depth tracking and camera capture entirely (GitHub Issue #13).
+static FNVSceneFXConfig graphics_scene_fx;
+
+static int clamp_choice(int v, int max) {
+    if (v < 0) return 0;
+    return v > max ? max : v;
+}
+
+void fnv_graphics_set_scene_fx(const FNVSceneFXConfig *cfg) {
+    if (!cfg) {
+        memset(&graphics_scene_fx, 0, sizeof graphics_scene_fx);
+        return;
+    }
+    graphics_scene_fx.gtao = clamp_choice(cfg->gtao, 2);
+    graphics_scene_fx.bloom = clamp_choice(cfg->bloom, 1);
+    graphics_scene_fx.tonemap = clamp_choice(cfg->tonemap, 2);
+    graphics_scene_fx.godrays = clamp_choice(cfg->godrays, 1);
+    graphics_scene_fx.contact_shadows = clamp_choice(cfg->contact_shadows, 1);
+    graphics_scene_fx.dof = clamp_choice(cfg->dof, 1);
+    graphics_scene_fx.debug_mode = clamp_choice(cfg->debug_mode, 3);
+}
+
+// Parses one 0..max toggle from `env`; leaves `configured` untouched when unset, empty or invalid.
+static int scene_fx_from_env(const char *env, int configured, int max) {
+    if (!env || !env[0]) return configured;
+    char *end = NULL;
+    long v = strtol(env, &end, 10);
+    if (end == env || *end != 0 || v < 0 || v > max) return configured;
+    return (int)v;
+}
+
+void fnv_graphics_get_scene_fx(FNVSceneFXConfig *out) {
+    if (!out) return;
+    FNVSceneFXConfig cfg = graphics_scene_fx;
+    cfg.gtao = scene_fx_from_env(getenv("FNV_SCENE_GTAO"), cfg.gtao, 2);
+    cfg.bloom = scene_fx_from_env(getenv("FNV_SCENE_BLOOM"), cfg.bloom, 1);
+    cfg.tonemap = scene_fx_from_env(getenv("FNV_SCENE_TONEMAP"), cfg.tonemap, 2);
+    cfg.godrays = scene_fx_from_env(getenv("FNV_SCENE_GODRAYS"), cfg.godrays, 1);
+    cfg.contact_shadows = scene_fx_from_env(getenv("FNV_SCENE_CONTACT_SHADOWS"), cfg.contact_shadows, 1);
+    cfg.dof = scene_fx_from_env(getenv("FNV_SCENE_DOF"), cfg.dof, 1);
+    cfg.debug_mode = scene_fx_from_env(getenv("FNV_SCENE_FX_DEBUG"), cfg.debug_mode, 3);
+    *out = cfg;
+}
+
+int fnv_graphics_scene_fx_active(void) {
+    FNVSceneFXConfig cfg;
+    fnv_graphics_get_scene_fx(&cfg);
+    // Every implemented effect pulls in the pre-HUD hook, including the optional subtle DoF: it needs the
+    // scene depth pass and the smoothed focus state, which only exist while the hook is registered.
+    return cfg.gtao || cfg.bloom || cfg.tonemap || cfg.godrays || cfg.contact_shadows || cfg.dof ||
+           cfg.debug_mode;
+}
+
 // Keep the established guest adapter identity stable. Startup compares it with
 // sD3DDevice before deciding whether to tear down workers and invoke the launcher.
 const char *fnv_display_adapter_description(void) { return "NVIDIA GeForce GTX 580"; }

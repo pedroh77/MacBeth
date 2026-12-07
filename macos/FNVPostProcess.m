@@ -24,6 +24,8 @@ extern int fnv_graphics_upscaler(void);
 extern int fnv_graphics_aa(void);
 extern int fnv_graphics_sharpness(void) __attribute__((weak));
 extern int d3d9_mtld3d_scene_cas_active(void) __attribute__((weak));
+// SceneFX cache teardown (macos/FNVSceneFX.m). Weak so probe builds, which do not link it, still work.
+extern void fnv_scene_fx_reset(void) __attribute__((weak));
 
 // Native ReShade runtime (Stage R1B / R2B). Weak so probe builds, which do not
 // link macos/FNVReShade.m, keep working unchanged.
@@ -131,6 +133,9 @@ static void pp_reset_device(id<MTLDevice> dev) {
     fnv_lsfg_reset();
     fnv_apple_fg_reset();
     if (fnv_reshade_reset) fnv_reshade_reset();
+    // SceneFX caches its library, pipelines and intermediates per device: drop them with the device
+    // so a new one cannot keep an old MTLDevice alive (macos/FNVSceneFX.m). Weak for probe builds.
+    if (fnv_scene_fx_reset) fnv_scene_fx_reset();
 }
 
 static id<MTLTexture> pp_make_rt(id<MTLDevice> dev, MTLPixelFormat pf, NSUInteger w, NSUInteger h) {

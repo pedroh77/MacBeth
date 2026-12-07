@@ -33,3 +33,24 @@ void fnv_graphics_configure(int upscaler, int aa);
 int fnv_graphics_upscaler(void);
 void fnv_graphics_set_sharpness(int sharpness);
 int fnv_graphics_sharpness(void);
+
+// Native Metal scene effects (macos/FNVSceneFX.m), applied by mtld3d's pre-HUD scene hook.
+// Every field defaults to 0, which is the zero-overhead case: with nothing enabled the
+// bridge registers no scene hook at all, so mtld3d never tracks depth or the scene camera
+// for it (GitHub Issue #13 invariant).
+typedef struct FNVSceneFXConfig {
+    int gtao;            // 0 = off, 1 = medium (2 dirs x 4 steps), 2 = high (3 dirs x 4 steps)
+    int bloom;           // 0 = off, 1 = on (4-level LDR-safe pyramid)
+    int tonemap;         // 0 = off, 1 = subtle SE, 2 = filmic warm SE
+    int godrays;         // 0 = off, 1 = on (quarter-res screen-space light shafts)
+    int contact_shadows; // 0 = off, 1 = on (half-res screen-space contact shadows)
+    int dof;             // 0 = off, 1 = on (optional subtle depth of field, never blurs 1st person)
+    int debug_mode;      // 0 = off, 1 = pure AO, 2 = linear depth + FP mask, 3 = SSCS + god rays
+} FNVSceneFXConfig;
+
+// Stores the configured scene-FX toggles (values are clamped to their valid ranges).
+void fnv_graphics_set_scene_fx(const FNVSceneFXConfig *cfg);
+// Returns the configured toggles with the FNV_SCENE_* environment overrides applied on top.
+void fnv_graphics_get_scene_fx(FNVSceneFXConfig *out);
+// Non-zero when the configured scene FX needs the pre-HUD hook. Every effect pulls it in, DoF included.
+int fnv_graphics_scene_fx_active(void);

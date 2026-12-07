@@ -18,6 +18,27 @@ void *d3d9_mtld3d_get_present_depth(void);
 void d3d9_mtld3d_set_scene_color_capture(int enabled);
 void *d3d9_mtld3d_get_present_scene_color(void);
 
+// Pre-HUD scene hook (SceneFX): mirrors mtld3d's C ABI exactly. mtld3d calls the hook on the submit
+// thread with the frame's command buffer open and before the HUD's first pass is encoded, so what
+// the hook draws into scene_color_tex lands under the HUD. Textures are borrowed for the call.
+typedef struct Mtld3dSceneHookInfo {
+    uint32_t width;
+    uint32_t height;
+    uint32_t has_camera;
+    float cam_frustum[6]; // l, r, t, b, near, far
+    float cam_basis[9];   // dir(0..2), up(3..5), right(6..8)
+} Mtld3dSceneHookInfo;
+
+typedef void (*MtlD3DSceneHookFn)(
+    void *device, void *cmd_buf,
+    void *scene_color_tex, void *scene_depth_tex, void *fp_depth_tex,
+    const Mtld3dSceneHookInfo *info, void *userdata);
+
+// Registers fnv_mtld3d_scene_hook when scene FX is enabled, or clears it (NULL) when nothing is on.
+// Optional: resolves mtld3d_set_scene_hook with dlsym, so older dylibs and probe builds are no-ops.
+// With every SceneFX toggle at 0 the hook stays NULL and mtld3d tracks neither depth nor camera.
+void d3d9_mtld3d_sync_scene_hook(void);
+
 // Live MetalFX Temporal scaler metadata for the frame currently being presented (Stage 3).
 // Populated inside the phase-0 present hook when mtld3d ran MTLFXTemporalScaler on this frame.
 typedef struct {
