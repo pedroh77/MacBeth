@@ -7,9 +7,9 @@
 //   1. fx_linearize_depth   -> R32Float meters (half res) + R8Unorm sky/FP mask
 //   2. fx_gtao              -> R8Unorm half res, then fx_gtao_blur_h / fx_gtao_blur_v
 //   3. fx_bloom_prefilter + fx_bloom_down x3 + fx_bloom_up x3 (RG11B10Float pyramid)
-//   3a. fx_godrays_mask     -> quarter res bright-sky pixels + a threadgroup-atomic sun probe
+//   3a. fx_godrays_mask     -> quarter res 2x2-AA bright-sky pixels + a threadgroup-atomic sun probe
 //   3b. fx_sun_resolve      -> 1 thread: sky coverage, exterior fade, projected/fallback sun UV
-//   3c. fx_godrays_blur     -> quarter res 14-tap radial blur towards the sun
+//   3c. fx_godrays_blur     -> quarter res noise-free 3-pass geometric cascaded radial blur (512 taps)
 //   3d. fx_contact_shadows  -> half res R8 short screen-space raymarch along the sun direction
 //   4a. fx_dof_focus        -> 1 thread: 5-tap masked focus resolve + EMA into a 16-byte private buffer
 //   4b. fx_dof_blur         -> half res RGBA16Float: 8-tap golden-angle disc gather, alpha = CoC weight
@@ -126,8 +126,9 @@ _Static_assert(sizeof(SFXDofState) == 16, "SFXDofState must match struct SFXDof 
 // LDR-linear soft-knee threshold: fire and magic exceed it, midday snow and sky do not.
 #define SFX_BLOOM_THRESHOLD 0.72f
 #define SFX_BLOOM_KNEE 0.25f
-// God rays: linear radiance added at the brightest shaft pixel. The quarter-res 14-tap blur divides
-// by its tap count, so a fully-facing sun lands around 0.15 linear before this scale.
+// God rays: linear radiance added at the brightest shaft pixel. Each of the three blur passes divides
+// by its 8 taps, so a fully-facing sun still lands around 0.15 linear before this scale (the 512-tap
+// cascade is normalised to the same range as the old single-pass 14-tap version).
 #define SFX_GODRAY_INTENSITY 0.65f
 // Screen-space contact shadows: occlusion strength (the pass clamps the result to >= 0.42).
 #define SFX_CONTACT_STRENGTH 1.0f
@@ -557,21 +558,6 @@ static NSString *const kSFXShaderSource =
     @"    return float2((tx - u.l) / max(u.r - u.l, 1e-4f), 1.0f - (ty - u.b) / max(u.t - u.b, 1e-4f));\n"
     @"}\n"
     @"\n"
-    @"// Manual bilinear tap of a RG11B10Float texture. That format is not linearly filterable on every\n"
-    @"// Mac GPU (and the bloom pyramid avoids it for the same reason), so god rays do not rely on it.\n"
-    @"static inline float3 sfx_read_gr(texture2d<float, access::read> t, float2 uv) {\n"
-    @"    float2 d = float2(t.get_width(), t.get_height());\n"
-    @"    float2 p = uv * d - 0.5f;\n"
-    @"    float2 f = fract(p);\n"
-    @"    int2 i0 = int2(floor(p));\n"
-    @"    int2 hi = int2(d) - 1;\n"
-    @"    float3 a = t.read(uint2(clamp(i0, int2(0), hi))).rgb;\n"
-    @"    float3 b = t.read(uint2(clamp(i0 + int2(1, 0), int2(0), hi))).rgb;\n"
-    @"    float3 c = t.read(uint2(clamp(i0 + int2(0, 1), int2(0), hi))).rgb;\n"
-    @"    float3 e = t.read(uint2(clamp(i0 + int2(1, 1), int2(0), hi))).rgb;\n"
-    @"    return mix(mix(a, b, f.x), mix(c, e, f.x), f.y);\n"
-    @"}\n"
-    @"\n"
     @"// 3a. Quarter-res bright-sky mask + sun probe. Only sky pixels above the luminance threshold emit\n"
     @"// light, which filters dark clouds and makes the contribution exactly 0.0 in interiors (the sky mask\n"
     @"// is empty there). Per-threadgroup sums are folded with four device atomics, so the probe costs one\n"
@@ -591,31 +577,47 @@ static NSString *const kSFXShaderSource =
     @"    uint qw = out_tex.get_width(), qh = out_tex.get_height();\n"
     @"    uint4 v = uint4(0u);\n"
     @"    uint v_lit = 0u;\n"
-    @"    float3 lit = float3(0.0f);\n"
+    @"    float3 lit_sum = float3(0.0f);\n"
     @"    if (gid.x < qw && gid.y < qh) {\n"
-    @"        float2 uv = (float2(gid) + 0.5f) * u.quarter_texel;\n"
-    @"        float m = mask.read(min(uint2(uv * float2(mw, mh)), uint2(mw - 1u, mh - 1u))).r;\n"
-    @"        if (sfx_mask_sky(m) > 0.5f) {\n"
-    @"            v.x = 1u;   // every sky pixel counts towards the coverage test\n"
-    @"            uint2 sp = min(uint2(uv * float2(sw, sh)), uint2(sw - 1u, sh - 1u));\n"
-    @"            float3 c = sfx_ldr_linear(color.read(sp).rgb, u);\n"
-    @"            float lum = dot(c, float3(0.2126f, 0.7152f, 0.0722f));\n"
-    @"            if (lum > 0.55f) {\n"
-    @"                // Reject thin bright UI/subtitle strokes sitting on a black void (loading screens)\n"
-    @"                // by requiring at least a 2x2 neighborhood to carry sky luminance.\n"
-    @"                uint2 sp2 = min(sp + uint2(2u, 2u), uint2(sw - 1u, sh - 1u));\n"
-    @"                float lum2 = dot(sfx_ldr_linear(color.read(sp2).rgb, u), float3(0.2126f, 0.7152f, 0.0722f));\n"
-    @"                if (lum2 > 0.35f) {\n"
-    @"                    uint wgt = uint(saturate((lum - 0.55f) / 1.45f) * 1000.0f) + 1u;\n"
-    @"                    v.y = wgt;\n"
-    @"                    v.z = wgt * gid.x;\n"
-    @"                    v.w = wgt * gid.y;\n"
-    @"                    v_lit = 1u;\n"
-    @"                    lit = c;\n"
+    @"        // Anti-aliased 2x2 sky test: every quarter-res pixel averages the four half-res mask pixels\n"
+    @"        // it covers, so a silhouette against the sky fades instead of stair-stepping.\n"
+    @"        uint2 base_m = gid * 2u;\n"
+    @"        uint2 hi_m = uint2(mw - 1u, mh - 1u);\n"
+    @"        float lum_avg = 0.0f;\n"
+    @"        uint bright_n = 0u;\n"
+    @"        for (uint sj = 0u; sj < 2u; sj++) {\n"
+    @"            for (uint si = 0u; si < 2u; si++) {\n"
+    @"                uint2 mp = min(base_m + uint2(si, sj), hi_m);\n"
+    @"                if (sfx_mask_sky(mask.read(mp).r) <= 0.5f) continue;\n"
+    @"                v.x = 1u;   // every sky sub-sample counts towards the coverage test\n"
+    @"                uint2 sp = min(uint2(((float2(mp) + 0.5f) / float2(mw, mh)) * float2(sw, sh)),\n"
+    @"                               uint2(sw - 1u, sh - 1u));\n"
+    @"                float3 c = sfx_ldr_linear(color.read(sp).rgb, u);\n"
+    @"                float lum = dot(c, float3(0.2126f, 0.7152f, 0.0722f));\n"
+    @"                if (lum > 0.55f) {\n"
+    @"                    // Reject thin bright UI/subtitle strokes sitting on a black void (loading screens)\n"
+    @"                    // by requiring at least a 2x2 neighborhood to carry sky luminance.\n"
+    @"                    uint2 sp2 = min(sp + uint2(2u, 2u), uint2(sw - 1u, sh - 1u));\n"
+    @"                    float lum2 = dot(sfx_ldr_linear(color.read(sp2).rgb, u), float3(0.2126f, 0.7152f, 0.0722f));\n"
+    @"                    if (lum2 > 0.35f) {\n"
+    @"                        lit_sum += c;\n"
+    @"                        lum_avg += lum;\n"
+    @"                        bright_n++;\n"
+    @"                    }\n"
     @"                }\n"
     @"            }\n"
     @"        }\n"
-    @"        out_tex.write(float4(lit, 1.0f), gid);\n"
+    @"        if (bright_n > 0u) {\n"
+    @"            // The probe stays on the original 0-or-1 per-quarter-pixel scale: one weight from the\n"
+    @"            // average bright luminance, weighted by this pixel coordinate, so fx_sun_resolve\n"
+    @"            // thresholds exactly as before.\n"
+    @"            uint wgt = uint(saturate(((lum_avg / float(bright_n)) - 0.55f) / 1.45f) * 1000.0f) + 1u;\n"
+    @"            v.y = wgt;\n"
+    @"            v.z = wgt * gid.x;\n"
+    @"            v.w = wgt * gid.y;\n"
+    @"            v_lit = 1u;\n"
+    @"        }\n"
+    @"        out_tex.write(float4(lit_sum * 0.25f, 1.0f), gid);\n"
     @"    }\n"
     @"    uint n = min(lsize2.x * lsize2.y, 256u);\n"
     @"    if (lid < 256u) { red[lid] = v; red_lit[lid] = v_lit; }\n"
@@ -698,25 +700,36 @@ static NSString *const kSFXShaderSource =
     @"    sun.sky_frac = sky_frac;\n"
     @"}\n"
     @"\n"
-    @"// 3c. Quarter-res 14-tap IGN-jittered radial blur towards the sun, exponential decay.\n"
-    @"kernel void fx_godrays_blur(texture2d<float, access::read> src [[texture(0)]],\n"
+    @"// 3c. Quarter-res noise-free geometric cascaded radial blur towards the sun. Three ping-pong passes\n"
+    @"// of 8 hardware-bilinear taps each give 512 effective taps for only 24 texture samples per pixel\n"
+    @"// (the old single-pass 14-tap IGN-jittered version needed 56 manual reads), and the per-pixel\n"
+    @"// jitter that caused the grainy/stippled shafts is gone: every pass walks a smooth geometric\n"
+    @"// progression that hardware bilinear filtering resolves exactly.\n"
+    @"// gp = { rho step, per-tap decay, facing gate, unused }; one gp per cascade pass.\n"
+    @"kernel void fx_godrays_blur(texture2d<float, access::sample> src [[texture(0)]],\n"
     @"                            texture2d<float, access::write> dst [[texture(1)]],\n"
     @"                            device SFXSun &sun [[buffer(0)]],\n"
     @"                            constant SFXU &u [[buffer(1)]],\n"
+    @"                            constant float4 &gp [[buffer(2)]],\n"
     @"                            uint2 gid [[thread_position_in_grid]]) {\n"
     @"    uint w = dst.get_width(), h = dst.get_height();\n"
     @"    if (gid.x >= w || gid.y >= h) return;\n"
+    @"    // clamp_to_zero (not clamp_to_edge): rays stay full brightness against the top sky border and\n"
+    @"    // fade smoothly to zero when sun_uv is slightly off-screen, with no border-clamp streaks.\n"
+    @"    constexpr sampler s_gr(filter::linear, address::clamp_to_zero);\n"
     @"    float2 uv = (float2(gid) + 0.5f) * u.quarter_texel;\n"
-    @"    float ign = fract(52.9829189f * fract(0.06711056f * float(gid.x) + 0.00583715f * float(gid.y)));\n"
+    @"    float2 delta = uv - sun.sun_uv;\n"
     @"    float3 acc = float3(0.0f);\n"
+    @"    float rho = 1.0f;\n"
     @"    float decay = 1.0f;\n"
-    @"    for (uint i = 0u; i < 14u; i++) {\n"
-    @"        float t = (float(i) + ign) / 14.0f;\n"
-    @"        float3 c = sfx_read_gr(src, clamp(mix(uv, sun.sun_uv, t * 0.9f), float2(0.0f), float2(1.0f)));\n"
-    @"        acc += c * decay;\n"
-    @"        decay *= 0.92f;\n"
+    @"    for (uint i = 0u; i < 8u; i++) {\n"
+    @"        float2 su = sun.sun_uv + delta * rho;\n"
+    @"        acc += src.sample(s_gr, su).rgb * decay;\n"
+    @"        rho *= gp.x;\n"
+    @"        decay *= gp.y;\n"
     @"    }\n"
-    @"    dst.write(float4(acc * (1.0f / 14.0f) * sun.facing, 1.0f), gid);\n"
+    @"    float scale = (1.0f / 8.0f) * (gp.z > 0.5f ? sun.facing : 1.0f);\n"
+    @"    dst.write(float4(acc * scale, 1.0f), gid);\n"
     @"}\n"
     @"\n"
     @"// 3d. Half-res screen-space contact shadows: a 10-step raymarch towards the sun in view space with a\n"
@@ -1231,11 +1244,13 @@ static int sfx_ensure_cache(id<MTLDevice> dev, id<MTLTexture> color, NSUInteger 
     // Half-res RGBA16Float: linear colour in rgb and the CoC blend weight in alpha. Half res is plenty
     // for a subtle background blur and keeps the 8-tap gather cheap.
     sfx_dof_out = sfx_make_tex(dev, MTLPixelFormatRGBA16Float, hw, hh, fx_usage);
-    // God rays run at quarter resolution: the shafts are a wide, low-frequency signal, and 14 taps per
-    // pixel at half res would cost four times as much for no visible gain.
+    // God rays run at quarter resolution: the shafts are a wide, low-frequency signal, and half res
+    // would cost four times as much for no visible gain. RGBA16Float (not RG11B10Float) so hardware
+    // bilinear filtering is guaranteed on every Mac GPU: the 3-pass geometric cascaded blur relies on
+    // it to turn 8 taps per pass into 512 effective taps.
     NSUInteger qw = w / 4u, qh = h / 4u;
-    sfx_gr_bright = sfx_make_tex(dev, MTLPixelFormatRG11B10Float, qw, qh, fx_usage);
-    sfx_gr_out = sfx_make_tex(dev, MTLPixelFormatRG11B10Float, qw, qh, fx_usage);
+    sfx_gr_bright = sfx_make_tex(dev, MTLPixelFormatRGBA16Float, qw, qh, fx_usage);
+    sfx_gr_out = sfx_make_tex(dev, MTLPixelFormatRGBA16Float, qw, qh, fx_usage);
 
     NSUInteger bw = hw, bh = hh;
     for (int i = 0; i < SFX_BLOOM_LEVELS; i++) {
@@ -1607,14 +1622,30 @@ void fnv_mtld3d_scene_hook(void *device_p, void *cb_p,
             [re endEncoding];
 
             if (godrays_on || debug_fx) {
-                sfx_dispatch(cb, sfx_pso_gr_blur, sfx_dim(sfx_gr_out.width), sfx_dim(sfx_gr_out.height),
-                             ^(id<MTLComputeCommandEncoder> e) {
-                    [e setTexture:sfx_gr_bright atIndex:0];
-                    [e setTexture:sfx_gr_out atIndex:1];
-                    [e setBuffer:sfx_sun_state_buf offset:0 atIndex:0];
-                    [e setBytes:&u length:sizeof u atIndex:1];
-                });
-                gr_in = sfx_gr_out;
+                // 3c. Three cascaded 8-tap bilinear radial-blur passes (8^3 = 512 effective taps) that
+                // ping-pong between the two quarter-res textures, so the cascade needs zero extra
+                // textures. Each pass carries its own geometric step and per-tap decay: the three
+                // steps multiply into one wide radial extent (the innermost composite tap lands at
+                // ~0.93 of the way from uv to the sun, close to the old 0.9 shaft factor) and the
+                // three decays multiply into the same smooth exponential falloff, with no jitter.
+                static const float sfx_gr_gp[3][4] = {
+                    { 0.9955125f, 0.9976511f, 0.0f, 0.0f },   // sfx_gr_bright -> sfx_gr_out
+                    { 0.9646616f, 0.9813650f, 0.0f, 0.0f },   // sfx_gr_out    -> sfx_gr_bright
+                    { 0.7498942f, 0.8602892f, 1.0f, 0.0f },   // sfx_gr_bright -> sfx_gr_out (facing gate)
+                };
+                for (int pass = 0; pass < 3; pass++) {
+                    id<MTLTexture> gsrc = (pass & 1) ? sfx_gr_out : sfx_gr_bright;
+                    id<MTLTexture> gdst = (pass & 1) ? sfx_gr_bright : sfx_gr_out;
+                    sfx_dispatch(cb, sfx_pso_gr_blur, sfx_dim(gdst.width), sfx_dim(gdst.height),
+                                 ^(id<MTLComputeCommandEncoder> e) {
+                        [e setTexture:gsrc atIndex:0];
+                        [e setTexture:gdst atIndex:1];
+                        [e setBuffer:sfx_sun_state_buf offset:0 atIndex:0];
+                        [e setBytes:&u length:sizeof u atIndex:1];
+                        [e setBytes:&sfx_gr_gp[pass] length:sizeof(float) * 4 atIndex:2];
+                    });
+                }
+                gr_in = sfx_gr_out;   // the last pass always lands in sfx_gr_out
             }
         }
 
