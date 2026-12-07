@@ -87,17 +87,27 @@ jobs:
           \`\`\`"
 
           if gh release view "${TAG}" >/dev/null 2>&1; then
-            gh release upload "${TAG}" \
-              dist/MacBeth-Installer.dmg \
-              dist/MacBeth-Installer.dmg.sha256 \
-              --clobber
-            gh release edit "${TAG}" \
-              --title "MacBeth Installer (macOS Apple Silicon)" \
-              --notes "${NOTES}"
-          else
-            gh release create "${TAG}" \
-              dist/MacBeth-Installer.dmg \
-              dist/MacBeth-Installer.dmg.sha256 \
-              --title "MacBeth Installer (macOS Apple Silicon)" \
-              --notes "${NOTES}"
+            if [ "${TAG}" = "${DEFAULT_RELEASE_TAG}" ]; then
+              # GitHub lists releases in creation order and has no way to pin one, so the
+              # public installer release is recreated on every publish to keep it first on
+              # /releases. Download URLs (/releases/download/<tag>/<asset>) stay identical;
+              # only the release object and its tag are re-created at the current commit.
+              gh release delete "${TAG}" --yes --cleanup-tag
+            else
+              gh release upload "${TAG}" \
+                dist/MacBeth-Installer.dmg \
+                dist/MacBeth-Installer.dmg.sha256 \
+                --clobber
+              gh release edit "${TAG}" \
+                --title "MacBeth Installer (macOS Apple Silicon)" \
+                --notes "${NOTES}"
+              exit 0
+            fi
           fi
+          gh release create "${TAG}" \
+            dist/MacBeth-Installer.dmg \
+            dist/MacBeth-Installer.dmg.sha256 \
+            --title "MacBeth Installer (macOS Apple Silicon)" \
+            --notes "${NOTES}" \
+            --target "${SHORT_SHA}" \
+            --latest
