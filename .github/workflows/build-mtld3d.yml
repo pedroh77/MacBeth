@@ -6,7 +6,7 @@ on:
       release_tag:
         description: 'GitHub Release tag for libmtld3d-macos-arm64.dylib'
         required: false
-        default: 'mtld3d-v0.15.5-p6'
+        default: 'mtld3d-v0.15.5-p7'
   push:
     branches: [main]
     paths:
@@ -19,8 +19,8 @@ permissions:
 env:
   MTLD3D_REPO: https://github.com/pedroh77/mtld3d.git
   MTLD3D_BRANCH: feat/native-d3d-port
-  MTLD3D_COMMIT: 5cc42c70dc17456cfe6c032ff8d3ee71407511dd
-  DEFAULT_RELEASE_TAG: mtld3d-v0.15.5-p6
+  MTLD3D_COMMIT: 7e4c37c5698929488e7fd74c87145291beaf9f99
+  DEFAULT_RELEASE_TAG: mtld3d-v0.15.5-p7
   # mtld3d's Cargo config pins 26.0 for the Wine .so; the native dylib does not
   # need Wine, and the port supports macOS 14, so build with a 14.0 floor.
   MACOSX_DEPLOYMENT_TARGET: '14.0'
@@ -64,6 +64,7 @@ jobs:
           nm -gU "${DYLIB}" | grep -q "_Direct3DCreate9$"
           nm -gU "${DYLIB}" | grep -q "_Direct3DCreate9Ex$"
           nm -gU "${DYLIB}" | grep -q "_mtld3d_set_present_hook$"
+          nm -gU "${DYLIB}" | grep -q "_mtld3d_set_scene_hook$"
           nm -gU "${DYLIB}" | grep -q "_mtld3d_set_scene_color_capture_enabled$"
           nm -gU "${DYLIB}" | grep -q "_mtld3d_get_present_scene_color$"
           nm -gU "${DYLIB}" | grep -q "_mtld3d_get_present_temporal_info$"
@@ -87,7 +88,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           TAG: ${{ inputs.release_tag || env.DEFAULT_RELEASE_TAG }}
         run: |
-          NOTES="Built from pedroh77/mtld3d@${MTLD3D_COMMIT:0:7} (${MTLD3D_BRANCH}): pre-HUD scene color capture for native MTLFXFrameInterpolator UI separation, mid-frame MetalFX Temporal upscaling, scene-only FidelityFX CAS, mixed-target depth detach, and native Steam Overlay bounds/prime fix, live MTLFXTemporalScaler export for coupled Apple Frame Gen, and VSync-boundary pacing margin (fixes 60→30 FPS lock on ProMotion).
+          NOTES="Built from pedroh77/mtld3d@${MTLD3D_COMMIT:0:7} (${MTLD3D_BRANCH}): optional pre-HUD Metal scene hook (mtld3d_set_scene_hook) with per-frame camera forwarding, MSAA 2x/4x/8x pre-HUD backbuffer support, loading-screen depth-draw gating, plus all previous p6 features (AppleFG UI separation, MetalFX Temporal, scene-only CAS, VSync pacing margin).
 
           SHA-256:
           \`\`\`
@@ -103,6 +104,6 @@ jobs:
             gh release create "${TAG}" \
               dist/libmtld3d-macos-arm64.dylib \
               dist/libmtld3d-macos-arm64.dylib.sha256 \
-              --title "mtld3d v0.15.5-p6 (Temporal scaler export + VSync boundary pacing fix)" \
+              --title "mtld3d v0.15.5-p7 (Pre-HUD Metal scene hook + MSAA support)" \
               --notes "${NOTES}"
           fi
