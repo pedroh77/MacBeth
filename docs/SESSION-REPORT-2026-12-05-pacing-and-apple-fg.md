@@ -86,3 +86,41 @@ Re-tested Skyrim (`1920x1200 -> 2560x1600`, MetalFX Spatial, MSAA 2x, 6 visual m
 - `pausing for 10 s` occurrences: **0**
 - `scene cut` / `ANE failed` / `no free` / MetalFX fallback occurrences: **0**
 - Every captured pair (`ANE submit N-N+1`) completed and presented cleanly. Brief HUD dips to ~57 FPS during rapid camera stress reflect normal native GPU frame-time peaks rather than Frame Generation drops or desynchronization.
+
+---
+
+## 6. Addendum (2026-12-06) — Thermal Throttling Diagnosis, Tick Fix / Havok Fix Audit, `fnv-mac` Comparison & Skyrim VSync Toggle
+
+### 6.1 Native Half-FPS Drop Without Frame Gen (M1 Fanless Thermal Throttling)
+A follow-up investigation checked why Skyrim running natively without Frame Generation (`2560x1600`, 60 FPS cap) could drop roughly in half after 30–60 seconds (`~41 -> ~20 FPS`, or `~30 -> ~15 FPS` with Enhanced Visuals), resembling the earlier Apple FG lock.
+
+- **Apple FG decoupling verified:** With Frame Generation off, `g_scene_camera_capture_needed == 0` and `FNVPostProcess.m` takes the zero-overhead fast path; Apple FG does not interfere with native frame pacing on Skyrim or Fallout.
+- **`powermetrics` root cause:** Capturing `sudo powermetrics --samplers gpu_power,thermal -i 2000` on a fanless `MacBookAir10,1` (Apple M1) showed the GPU frequency ramping to **`1273 MHz`** for ~16 seconds, stepping down to **`859 MHz`**, and then collapsing and staying pinned at **`396 MHz`** (< 1/3 peak clock). That 3.2× clock drop directly explains GPU time doubling (`17.9 ms -> 37.4 ms`) and FPS halving, as well as why `75%` (`1920x1200`) MetalFX Spatial + 2x Frame Generation (30 real FPS) avoids crossing the thermal/power cliff.
+
+### 6.2 Tick Fix / Havok Fix Status Across All Four Games
+Audited `upstream/recomp/rt_dispatch.c`, `upstream/recomp/host/d3d9.c`, `upstream/recomp/host/d3d9_mtld3d.c`, and `upstream/recomp/host/shims_kernel32.c`:
+
+- **Fallout: New Vegas & Fallout 3 — Working:**
+  - `rt_tickfix_discover_image()` (`rt_dispatch.c`) performs a case-insensitive scan (`rt_tf_find_str`) for `"fmaxtime:havok"` and `"ifpsclamp:general"`, supporting both `.data` globals and `.text` static-initializer fallbacks, and both VS2005/2008 (`getint`: FNV, FO3 GOG 1.7.0.3) and VS2019 (`inlined`: FO3 Steam 1.7.0.4).
+  - Driven on every `Present()` in both legacy `d3d9.c` and `d3d9_mtld3d.c`, decoupling `BSTimer::fClamp` (`0.25..50 ms`, keeping game speed exactly `1.000x` up to 4000 FPS) from Havok `fMaxTime` (`(fClamp / 1000) * 0.995`, clamped to a safe 300 Hz floor), plus secondary `BSTimer::Update(GetTickCount())` hooks in `shims_kernel32.c` (`rt_fallout_tickfix_before_gtc`) to bypass the 10 ms `Sleep(10 - d)` floor.
+  - Verified by `tests/tickfix_discover_test.c` (all assertions passing across 60–400 FPS).
+- **Oblivion (1.2.0416) — Working:**
+  - `rt_oblivion_tickfix_update()` (`rt_dispatch.c`) triggers directly from `rt_call()` on the Win32 import call at return address `0x0040D8A5` (right before `TimeGlobal::Update` `0x0047D170`), so it is backend-agnostic (works under both `mtld3d` and legacy). It updates `TimeGlobal::fClamp` (`0x00B33E94`) and Havok `fMaxTime` (`0x00B097C0`) with the `0.995` factor.
+- **Skyrim LE (1.9.32.0.8) — Bug Found & Fixed (`upstream/recomp/host/d3d9.c`):**
+  - **Bug:** `skyrim_find_cstr()` used case-sensitive `memcmp` for `"fMaxTime:Havok"` and `"fMaxTimeComplex:Havok"`, whereas `TESV.exe` stores both strings in uppercase (`"fMaxTime:HAVOK"` at `0x1161fd4` -> Setting data at `0x12d19e8`; `"fMaxTimeComplex:HAVOK"` at `0x1161f8c` -> Setting data at `0x12d19c4`). Discovery therefore always failed silently on Skyrim LE.
+  - **Fix:** Updated `skyrim_find_cstr()` to match `rt_tf_find_str()` (case-insensitive ASCII folding with trailing NUL check) searching `"fMaxTime:HAVOK"` / `"fMaxTimeComplex:HAVOK"`, and applied the same `dt * 0.995` anti-`CVTTSS2SI`-truncation factor used in Fallout and Oblivion (`fMaxTime` clamped to `[1/300, 1/60]`, `fMaxTimeComplex` clamped to `[1/150, 1/30]`).
+
+### 6.3 Comparison with `fnv-mac` / `fnv-decomp-4-mac`
+Inspected `fnv-mac` (`game.c`, `hooks.txt`, `launcher.m`) to compare frame-rate unlocking approaches:
+- `fnv-mac` unlocks frame rate via hardcoded FNV-specific hooks/addresses (patching `iPresentInterval`, `BSTimer` / `GetTickCount`, and fixed `fMaxTime` adjustments tailored to a single `FalloutNV.exe` layout).
+- MacBeth's Fallout Tick Fix is more general and robust: it discovers `fMaxTime`, `iFPSClamp`, `g_BSTimer`, and secondary `BSTimer::Update` `GetTickCount()` call sites dynamically from the loaded PE image (supporting FNV, FO3 1.7.0.3 GOG, and FO3 1.7.0.4 Steam without hardcoded addresses), decouples `fClamp` from Havok's 300 Hz floor so game speed never drifts at 400+ FPS, and applies the `0.995` truncation margin to eliminate alternating 0/1/2-step Havok micro-stutter.
+
+### 6.4 Skyrim VSync Toggle (`macos/OptionsSkyrim.m`) & Empirical Results
+Previously `OptionsSkyrim.m` hardcoded `vsync = YES` in `FNVLaunchSettings` and did not write `iPresentInterval` to `SkyrimPrefs.ini`.
+- Added a **Vertical Sync** checkbox (`SkyrimVSync` preference, default ON, overridden by `FNV_NOVSYNC=1`), wired `opts.vsync` into `FNVLaunchSettings`, and persisted `iPresentInterval` (`1`/`0`) under `[Display]` in `SkyrimPrefs.ini`.
+- **In-game verification on M1 (60 Hz panel):**
+  - `1920x1200 -> 2560x1600` (MetalFX Spatial, High, no FG): at identical GPU time (`15.46 ms` vs `15.42 ms`), **VSync On** yielded **36.9 FPS** (16.7 ↔ 33.3 ms vblank snapping), while **VSync Off** yielded **49.3 FPS** (+33%).
+  - `1280x800 -> 2560x1600` (Low, VSync Off, Unlocked): flat **77.7 FPS** (`7.61 ms` GPU, `12.87 ms` frame interval) with the repaired Skyrim Havok Fix active.
+- **Recommended VSync guidance:**
+  - **VSync ON:** Best when using **Frame Generation 2x** targeting the display refresh (e.g., 30 real -> 60 presented FPS on a 60 Hz display), because `FNVPostProcess.m` applies the 60 Hz VSync margin (`1 / (ref_hz + 2) ≈ 16.13 ms` per drawable slot) for a flat `16.67 ms` cadence; also best when native FPS holds 60/80/120 Hz cleanly.
+  - **VSync OFF:** Best for native rendering **without Frame Gen** when GPU-bound in the 35–55 FPS range on a 60 Hz display (avoids vblank half-rate drops), or when running **Unlocked / > 60 FPS** for minimum latency.

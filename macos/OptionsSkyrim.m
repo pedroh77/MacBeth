@@ -47,6 +47,7 @@ static NSString *const kPrefFovPreset          = @"SkyrimFovPreset";
 static NSString *const kPrefWorldFov           = @"SkyrimWorldFov";
 static NSString *const kPrefFirstPersonFov     = @"SkyrimFirstPersonFov";
 static NSString *const kPrefFullscreen         = @"SkyrimFullscreen";
+static NSString *const kPrefVSync              = @"SkyrimVSync";
 static NSString *const kPrefMouseAccel         = @"SkyrimMouseAcceleration";
 static NSString *const kPrefSkipLauncher       = @"SkyrimSkipLauncher";
 static NSString *const kPrefSceneFXPreset      = @"SkyrimSceneFXPreset";
@@ -148,6 +149,7 @@ typedef struct {
     FNVDisplayMode displayMode;
     int maxFps;                  // 0 = Unlocked, 60 / 80 / 90 / 120
     int lsfgMode;                // 0 = Off, 1 = LSFG 2x Perf, 2 = LSFG 2x Quality
+    BOOL vsync;                  // iPresentInterval (0/1)
     BOOL mouseAcceleration;
     BOOL skipLauncher;
 
@@ -374,6 +376,8 @@ static SkyrimOptions loadSkyrimOptions(unsigned nativeW) {
     if (opts.maxFps != 0 && opts.maxFps != 60 && opts.maxFps != 80 && opts.maxFps != 90 && opts.maxFps != 120) opts.maxFps = 60;
     id lsfgObj = [ud objectForKey:@"SkyrimLSFGMode"];
     opts.lsfgMode = lsfgObj ? clampInt((int)[lsfgObj integerValue], 0, 5) : 0;
+    id vsObj = [ud objectForKey:kPrefVSync];
+    opts.vsync = vsObj ? [vsObj boolValue] : YES;
     NSString *savedDll = [ud stringForKey:@"FNVLSFGDllPath"];
     if (savedDll.length > 0) fnv_lsfg_set_dll_path(savedDll.fileSystemRepresentation);
     id maObj = [ud objectForKey:kPrefMouseAccel];
@@ -451,6 +455,8 @@ static SkyrimOptions loadSkyrimOptions(unsigned nativeW) {
         int v = atoi(envFps);
         opts.maxFps = (v == 0 || v == 60 || v == 80 || v == 90 || v == 120) ? v : 60;
     }
+    const char *envNoVsync = getenv("FNV_NOVSYNC");
+    if (envNoVsync && envNoVsync[0] && envNoVsync[0] != '0') opts.vsync = NO;
     const char *envBorderless = getenv("FNV_BORDERLESS");
     if (envBorderless && envBorderless[0] && atoi(envBorderless) != 0) {
         opts.displayMode = FNVDisplayModeBorderlessFullscreen;
@@ -493,6 +499,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     [ud setInteger:opts.displayMode forKey:@"SkyrimDisplayMode"];
     [ud setInteger:opts.maxFps forKey:@"SkyrimMaxFPS"];
     [ud setInteger:opts.lsfgMode forKey:@"SkyrimLSFGMode"];
+    [ud setBool:opts.vsync forKey:kPrefVSync];
     [ud setBool:(opts.displayMode != FNVDisplayModeWindowed) forKey:kPrefFullscreen];
     [ud setBool:opts.mouseAcceleration forKey:kPrefMouseAccel];
     [ud setBool:opts.skipLauncher forKey:kPrefSkipLauncher];
@@ -534,6 +541,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
 @property (nonatomic, strong) NSPopUpButton *fpsPopup;
 @property (nonatomic, strong) NSPopUpButton *lsfgPopup;
 @property (nonatomic, strong) NSButton *lsfgDllBtn;
+@property (nonatomic, strong) NSButton *vsyncCheck;
 @property (nonatomic, strong) NSPopUpButton *fovPresetPopup;
 @property (nonatomic, strong) NSSlider *worldFovSlider;
 @property (nonatomic, strong) NSSlider *firstPersonFovSlider;
@@ -623,7 +631,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.savedOpts = opts;
     self.hasSavedOpts = YES;
     FNVLaunchSettings settings = {opts.renderScale, opts.upscaler, opts.antiAliasing, opts.displayMode,
-                                  opts.maxFps, YES, opts.lsfgMode, opts.sharpness, opts.sceneFX};
+                                  opts.maxFps, opts.vsync, opts.lsfgMode, opts.sharpness, opts.sceneFX};
     return settings;
 }
 
@@ -1178,6 +1186,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     opts.displayMode = (FNVDisplayMode)self.displayPopup.selectedItem.tag;
     opts.maxFps = (int)self.fpsPopup.selectedItem.tag;
     opts.lsfgMode = (int)self.lsfgPopup.selectedItem.tag;
+    opts.vsync = (self.vsyncCheck.state == NSControlStateValueOn);
     opts.mouseAcceleration = (self.mouseAccelCheck.state != NSControlStateValueOn);
     opts.skipLauncher = (self.skipLauncherCheck.state == NSControlStateValueOn);
     opts.sceneFX = self.workingSceneFX;
@@ -1244,12 +1253,14 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
         int v = atoi(envFps);
         launchOpts.maxFps = (v == 0 || v == 60 || v == 80 || v == 90 || v == 120) ? v : 60;
     }
+    const char *envNoVsync = getenv("FNV_NOVSYNC");
+    if (envNoVsync && envNoVsync[0] && envNoVsync[0] != '0') launchOpts.vsync = NO;
 
     self.savedOpts = launchOpts;
     self.hasSavedOpts = YES;
     if (self.onPlay) {
         FNVLaunchSettings settings = {launchOpts.renderScale, launchOpts.upscaler, launchOpts.antiAliasing,
-                                      launchOpts.displayMode, launchOpts.maxFps, YES, launchOpts.lsfgMode,
+                                      launchOpts.displayMode, launchOpts.maxFps, launchOpts.vsync, launchOpts.lsfgMode,
                                       launchOpts.sharpness, launchOpts.sceneFX};
         self.onPlay(settings);
     }
@@ -1318,7 +1329,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.workingOpts = opts;
     self.workingSceneFX = opts.sceneFX;
 
-    const CGFloat fpsH = 62;
+    const CGFloat vsyncH = 29;
+    const CGFloat fpsH = 62 + vsyncH;
     const CGFloat casH = 31;
     const CGFloat rsH = 31;
     const CGFloat sfxH = 31;
@@ -1489,8 +1501,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.displayPopup.toolTip = @"Fullscreen uses a native macOS Space and triggers Game Mode. Borderless Fullscreen covers the full panel including beside the camera notch, but macOS Game Mode and Spaces will not engage, and Skyrim's top compass may sit behind the camera housing.";
     [self updateOptionsPreview];
 
-    mkLabel(@"Frame Rate Limit:", 302);
-    self.fpsPopup = mkPopup(300);
+    mkLabel(@"Frame Rate Limit:", 302 + vsyncH);
+    self.fpsPopup = mkPopup(300 + vsyncH);
     [self.fpsPopup addItemWithTitle:@"60 FPS (Default)"]; self.fpsPopup.lastItem.tag = 60;
     [self.fpsPopup addItemWithTitle:@"80 FPS (ProMotion)"]; self.fpsPopup.lastItem.tag = 80;
     [self.fpsPopup addItemWithTitle:@"90 FPS"]; self.fpsPopup.lastItem.tag = 90;
@@ -1499,8 +1511,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     if (![self.fpsPopup selectItemWithTag:opts.maxFps]) [self.fpsPopup selectItemWithTag:60];
     self.fpsPopup.toolTip = @"Above 60 FPS automatically enables the dynamic Skyrim Havok Fix (adjusts fMaxTime and fMaxTimeComplex per frame; 120 FPS is the recommended safe maximum). 120 Hz Apple ProMotion panels only step at 60 / 80 / 120 Hz, so 90 FPS rounds down to 80 Hz: pick 80 FPS (ProMotion) for an exact cadence.";
 
-    mkLabel(@"Frame Generation:", 271);
-    self.lsfgPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(196, 269, 192, 26) pullsDown:NO];
+    mkLabel(@"Frame Generation:", 271 + vsyncH);
+    self.lsfgPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(196, 269 + vsyncH, 192, 26) pullsDown:NO];
     [cv addSubview:self.lsfgPopup];
     [self.lsfgPopup addItemWithTitle:@"Off"]; self.lsfgPopup.lastItem.tag = 0;
     [self.lsfgPopup addItemWithTitle:@"Apple Frame Gen 2x (Performance)"]; self.lsfgPopup.lastItem.tag = 3;
@@ -1517,10 +1529,16 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.lsfgPopup.toolTip = @"Apple Frame Gen (Performance) runs off-GPU on the Neural Engine (macOS 26+) — recommended for base M1/M2 Macs. Apple Frame Gen 2x (Quality · GPU) runs MetalFX Frame Interpolation on the GPU with real scene depth, camera motion vectors, and native HUD separation — best on stronger Apple Silicon GPUs. LSFG 3.1 requires libLSFGBridge.dylib and your own Lossless.dll from Steam (Lossless Scaling).";
 
     self.lsfgDllBtn = [NSButton buttonWithTitle:@"DLL…" target:self action:@selector(chooseLSFGDll:)];
-    self.lsfgDllBtn.frame = NSMakeRect(392, 268, 64, 28);
+    self.lsfgDllBtn.frame = NSMakeRect(392, 268 + vsyncH, 64, 28);
     const char *foundDll = fnv_lsfg_find_dll();
     self.lsfgDllBtn.toolTip = foundDll ? [NSString stringWithFormat:@"Lossless.dll: %s", foundDll] : @"Locate your Lossless.dll from Lossless Scaling";
     [cv addSubview:self.lsfgDllBtn];
+
+    self.vsyncCheck = [NSButton checkboxWithTitle:@"Vertical Sync" target:nil action:nil];
+    self.vsyncCheck.frame = NSMakeRect(196, 272, 260, 18);
+    self.vsyncCheck.state = opts.vsync ? NSControlStateValueOn : NSControlStateValueOff;
+    self.vsyncCheck.toolTip = @"iPresentInterval. Vertical Sync eliminates screen tearing by pacing presents to the display refresh, but below 60 FPS it can drop to half rate (30 FPS); turning it off avoids those half-rate drops and reduces input latency. Recommended off when using a frame limiter or Frame Generation.";
+    [cv addSubview:self.vsyncCheck];
 
     mkLabel(@"FOV Preset:", 240);
     self.fovPresetPopup = mkPopup(238);
@@ -1706,6 +1724,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
         @"bfull screen": @[@"bFull Screen", @1],
         @"sd3ddevice": @[@"sD3DDevice", @(fnv_display_adapter_description())],
         @"imultisample": @[@"iMultiSample", @(msaaSamples)],
+        @"ipresentinterval": @[@"iPresentInterval", opts.vsync ? @1 : @0],
     } mutableCopy];
     if (opts.shadowQuality == 1) {
         displaySettings[@"ishadowmapresolution"] = @[@"iShadowMapResolution", @512];
@@ -1859,12 +1878,13 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     NSError *prefsError = nil;
     BOOL prefsOK = [[lines componentsJoinedByString:@"\n"] writeToFile:prefs atomically:YES encoding:NSISOLatin1StringEncoding error:&prefsError];
     NSString *fovLog = (opts.fovPreset == 0) ? @"keep" : [NSString stringWithFormat:@"%d/%d", opts.worldFov, opts.firstPersonFov];
-    fprintf(stderr, "[display] render %ux%u -> output %ux%u (%u%%) @ %dHz; upscaler=%s; aa=%s; preset=%d tex=%d aniso=%d shadow=%d decals=%d distant=%d fov=%s; mouse_accel=%d; user=%s; preferences=%s\n",
+    fprintf(stderr, "[display] render %ux%u -> output %ux%u (%u%%) @ %dHz; upscaler=%s; aa=%s; preset=%d tex=%d aniso=%d shadow=%d decals=%d distant=%d fov=%s; vsync=%d; mouse_accel=%d; user=%s; preferences=%s\n",
             fnv_display_width(), fnv_display_height(), outW, outH, opts.renderScale, self.refreshHz,
             opts.upscaler == 2 ? "metalfx-temporal" : (opts.upscaler == 1 ? "metalfx-spatial" : "bilinear"),
             opts.antiAliasing == 1 ? "smaa" : (opts.antiAliasing == 2 ? "fxaa" : (opts.antiAliasing == 3 ? "msaa2x" : (opts.antiAliasing == 4 ? "msaa4x" : (opts.antiAliasing == 5 ? "msaa8x" : "off")))),
             opts.preset, opts.textureQuality, opts.anisotropy, opts.shadowQuality,
             opts.decalQuantity, opts.distantObjectDetail, fovLog.UTF8String,
+            opts.vsync ? 1 : 0,
             opts.mouseAcceleration ? 1 : 0,
             userDir.fileSystemRepresentation,
             prefsOK ? "written" : prefsError.localizedDescription.UTF8String);

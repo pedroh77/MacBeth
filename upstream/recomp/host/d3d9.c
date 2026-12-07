@@ -498,10 +498,14 @@ extern int fnv_display_max_fps(void) __attribute__((weak));
 static uint32_t skyrim_find_cstr(uint32_t start, uint32_t size, const char *needle, size_t nlen) {
     if (size < nlen) return 0;
     const uint8_t *base = MEM + start;
+    // TESV.exe 1.9.32.0.8 stores these INI names upper-cased ("fMaxTime:HAVOK"), so fold ASCII
+    // letters with |0x20 and require the needle's trailing NUL to match, exactly like
+    // rt_tf_find_str() in rt_dispatch.c.
     for (uint32_t i = 0; i + nlen <= size; i++) {
-        if (base[i] == (uint8_t)needle[0] && memcmp(base + i, needle, nlen) == 0) {
-            return start + i;
-        }
+        if ((base[i] | 0x20u) != (uint8_t)(needle[0] | 0x20)) continue;
+        size_t k = 1;
+        while (k < nlen && (base[i + k] | 0x20u) == (uint8_t)(needle[k] | 0x20)) k++;
+        if (k == nlen && base[i + nlen - 1] == 0u) return start + i;
     }
     return 0;
 }
@@ -534,8 +538,8 @@ void skyrim_havok_tick(void) {
                     uint32_t sh = sec_tab + 40u * s;
                     uint32_t vsz = G32(sh + 8), rva = G32(sh + 12);
                     if (!vsz || rva + vsz > img_sz) continue;
-                    if (!va_mt_str) va_mt_str = skyrim_find_cstr(ib + rva, vsz, "fMaxTime:Havok", 15);
-                    if (!va_cx_str) va_cx_str = skyrim_find_cstr(ib + rva, vsz, "fMaxTimeComplex:Havok", 22);
+                    if (!va_mt_str) va_mt_str = skyrim_find_cstr(ib + rva, vsz, "fMaxTime:HAVOK", 15);
+                    if (!va_cx_str) va_cx_str = skyrim_find_cstr(ib + rva, vsz, "fMaxTimeComplex:HAVOK", 22);
                 }
                 for (uint16_t s = 0; s < nsec && s < 32 && (va_mt_str || va_cx_str); s++) {
                     uint32_t sh = sec_tab + 40u * s;
@@ -563,7 +567,7 @@ void skyrim_havok_tick(void) {
             fprintf(stderr, "[havokfix] Skyrim dynamic Havok Fix active (fMaxTime=%#x default=%.6f, fMaxTimeComplex=%#x default=%.6f)\n",
                     addr_maxtime, d1, addr_complex, d2);
         } else {
-            fprintf(stderr, "[havokfix] fMaxTime:Havok setting not found in guest image\n");
+            fprintf(stderr, "[havokfix] fMaxTime:HAVOK setting not found in guest image\n");
         }
     }
     if (!addr_maxtime) return;
@@ -571,16 +575,22 @@ void skyrim_havok_tick(void) {
     uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
     if (last_ns != 0 && now_ns > last_ns) {
         double dt = (double)(now_ns - last_ns) / 1e9;
+        // Havok truncates accumulated_dt / fMaxTime, so keep fMaxTime a hair below the frame delta
+        // (0.995, same factor as rt_dispatch.c for Fallout & Oblivion) to guarantee one step/frame.
+        double step = dt * 0.995;
         const double min_step = 1.0 / 300.0;
         const double max_step = 1.0 / 60.0;
-        if (dt < min_step) dt = min_step;
-        if (dt > max_step) dt = max_step;
-        float fm = (float)dt;
+        if (step < min_step) step = min_step;
+        if (step > max_step) step = max_step;
+        float fm = (float)step;
         memcpy(MEM + addr_maxtime, &fm, 4);
         if (addr_complex) {
-            float fc = (float)(dt * 2.0);
-            if (fc < (float)(1.0 / 150.0)) fc = (float)(1.0 / 150.0);
-            if (fc > (float)(1.0 / 30.0)) fc = (float)(1.0 / 30.0);
+            double cstep = step * 2.0;
+            const double min_cstep = 1.0 / 150.0;
+            const double max_cstep = 1.0 / 30.0;
+            if (cstep < min_cstep) cstep = min_cstep;
+            if (cstep > max_cstep) cstep = max_cstep;
+            float fc = (float)cstep;
             memcpy(MEM + addr_complex, &fc, 4);
         }
     }
