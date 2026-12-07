@@ -261,6 +261,9 @@ Options:
   --no-mtld3d                   Skip bundling mtld3d (build with legacy Metal backend only)
   --reshade-dylib <path>        Use a local prebuilt libmacbeth_reshade.dylib instead of downloading
   --no-reshade                  Skip bundling the native ReShade FX compiler
+  --legacy-script-ext           Build Fallout: New Vegas with the pre-FME script extender shim
+                                  (upstream/recomp/host/script_ext.c) instead of the native
+                                  FNV-Mac-Extension sources in upstream/fme/
   -h, --help                    Show this help message and exit
 
 Arguments:
@@ -292,6 +295,7 @@ STEAM_CLOUD=no
 FALLOUT3_CLOUD_WARNED=no
 GAME_ID=""
 GAME_ARG=""
+LEGACY_SCRIPT_EXT=no
 LANG_RAW=""
 LANG_EXPLICIT=no
 LANG_CODE="en"
@@ -326,6 +330,7 @@ while [ $# -gt 0 ]; do
 			;;
 		--mtld3d-dylib=*) MTLD3D_LOCAL_DYLIB="${1#--mtld3d-dylib=}" ;;
 		--no-reshade) NO_RESHADE=yes ;;
+		--legacy-script-ext) LEGACY_SCRIPT_EXT=yes ;;
 		--reshade-dylib)
 			shift
 			[ $# -gt 0 ] || die "--reshade-dylib requires a file path."
@@ -2331,7 +2336,35 @@ TRANS_WORK="$CACHE_ROOT/translate-$SHORT_SHA"
 GEN_DIR="$TRANS_WORK/generated"
 mkdir -p "$TRANS_WORK"
 
-if [ -f "$GEN_DIR/table.c" ] && [ -f "$GEN_DIR/stubs.c" ] && ls "$GEN_DIR"/tu_*.c >/dev/null 2>&1; then
+# Declarative FME hooks: only Fallout: New Vegas has them, and only the FME build compiles the
+# upstream/fme/ sources that define the functions they call. A --legacy-script-ext build keeps the
+# old script_ext.c shim and is generated without them (its 3 host hooks come from the patcher).
+EMIT_HOOK_ARGS=()
+if [ "$GAME_ID" = fnv ] && [ "$LEGACY_SCRIPT_EXT" = no ] && \
+   { [ "$ACTUAL_SHA" = "$GOG_EXE_SHA256" ] || [ "$ACTUAL_SHA" = "$STEAM_UNPACKED_EXE_SHA256" ]; }; then
+	FNV_HOOK_FILES=("$SCRIPT_DIR/upstream/fme/hooks.txt" "$SCRIPT_DIR/upstream/recomp/host/fme_shim/fnv_host_hooks.txt")
+	if [ -f "${FNV_HOOK_FILES[0]}" ] && [ -f "${FNV_HOOK_FILES[1]}" ]; then
+		for hook_file in "${FNV_HOOK_FILES[@]}"; do
+			EMIT_HOOK_ARGS+=(--hooks "$hook_file")
+		done
+		EMIT_HOOK_ARGS+=(--hook-gate host_fme_hooks_enabled)
+	else
+		FNV_HOOK_FILES=()
+	fi
+else
+	FNV_HOOK_FILES=()
+fi
+
+# Stamp of everything that shapes the generated C: emit.py, flaglive.py, the hook files and the
+# script-extender mode (the FME build adds hooks no --legacy-script-ext build can link). It lives next
+# to the generated TUs, so a stamp change regenerates the C from cached P-code without re-running
+# Ghidra.
+EMIT_STAMP="$( { echo "mode=$LEGACY_SCRIPT_EXT"; \
+	shasum -a 256 "$SCRIPT_DIR/tools/translate/emit.py" "$SCRIPT_DIR/tools/translate/flaglive.py" \
+	${FNV_HOOK_FILES[@]+"${FNV_HOOK_FILES[@]}"} || true; } | awk '{print $1}' | shasum -a 256 | awk '{print $1}')"
+
+if [ -f "$GEN_DIR/table.c" ] && [ -f "$GEN_DIR/stubs.c" ] && [ -f "$GEN_DIR/.emit-stamp" ] && \
+   [ "$(cat "$GEN_DIR/.emit-stamp")" = "$EMIT_STAMP" ] && ls "$GEN_DIR"/tu_*.c >/dev/null 2>&1; then
 	ok "Using cached translated C sources ($GEN_DIR)"
 else
 	rm -rf "$GEN_DIR"
@@ -2386,6 +2419,7 @@ else
 		run_logged_task "Emitting C translation units (~3 min)" "$TRANS_WORK/emit.log" \
 			python3 "$SCRIPT_DIR/tools/translate/emit.py" "$JSONL" "$GEN_DIR" \
 			--extra "$SYM_DIR/extra_entries.json" \
+			${EMIT_HOOK_ARGS[@]+"${EMIT_HOOK_ARGS[@]}"} \
 			|| die "C translation failed (see $TRANS_WORK/emit.log)"
 	else
 		if [ -z "${GHIDRA_HEADLESS_MAXMEM:-}" ]; then
@@ -2461,8 +2495,12 @@ PY
 		run_logged_task "Emitting C translation units" "$TRANS_WORK/emit.log" \
 			python3 "$SCRIPT_DIR/tools/translate/emit.py" "$JSONL" "$GEN_DIR" \
 			--extra "$PASS_OUT/merged-extra-entries.json" \
+			${EMIT_HOOK_ARGS[@]+"${EMIT_HOOK_ARGS[@]}"} \
 			|| die "C translation failed (see $TRANS_WORK/emit.log)"
 	fi
+
+	# Publish the emit stamp only after a complete translation, so an interrupted run is redone.
+	printf '%s\n' "$EMIT_STAMP" >"$GEN_DIR/.emit-stamp"
 
 	if [ "$KEEP_GHIDRA" = no ]; then
 		rm -rf "$GHIDRA_PROJ" "$GHIDRA_CONFIG" "$JSONL" "$JSONL.regs.json" "$JSONL.userops.json"
@@ -2668,6 +2706,13 @@ else
 	ok "Skipping native ReShade compiler (--no-reshade)"
 fi
 
+LEGACY_EXT_ARGS=()
+if [ "$LEGACY_SCRIPT_EXT" = yes ]; then LEGACY_EXT_ARGS=(--legacy-script-ext); fi
+if [ "$LEGACY_SCRIPT_EXT" = yes ]; then
+	if [ "$GAME_ID" != fnv ]; then die "--legacy-script-ext only applies to Fallout: New Vegas."; fi
+	warn "Building the pre-FME script extender shim (--legacy-script-ext)"
+fi
+
 printf '  %sCompiling translation units with Apple Clang (cached incrementally)...%s\n' "$DIM" "$RESET"
 python3 "$SCRIPT_DIR/tools/build.py" game \
 	--game "$GAME_ID" \
@@ -2681,6 +2726,7 @@ python3 "$SCRIPT_DIR/tools/build.py" game \
 	${STEAM_BUILD_ARGS[@]+"${STEAM_BUILD_ARGS[@]}"} \
 	${MTLD3D_BUILD_ARGS[@]+"${MTLD3D_BUILD_ARGS[@]}"} \
 	${RESHADE_BUILD_ARGS[@]+"${RESHADE_BUILD_ARGS[@]}"} \
+	${LEGACY_EXT_ARGS[@]+"${LEGACY_EXT_ARGS[@]}"} \
 	--no-call-trace
 
 APP="$BUILD_OUT/$APP_NAME.app"

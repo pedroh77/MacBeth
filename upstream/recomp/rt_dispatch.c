@@ -17,6 +17,11 @@ __attribute__((weak)) void rt_import_call(CPU *c, uint32_t a) { rt_trap(c, TRAP_
 __attribute__((weak)) void rt_script_call(CPU *c, uint32_t a) { rt_trap(c, TRAP_NOFN, a); }
 // No native function for an address: the host interprets it (fallback.c); the test library traps.
 __attribute__((weak)) void rt_fallback(CPU *c, uint32_t a) { rt_trap(c, TRAP_NOFN, a); }
+// Host functions the FNV script extension (upstream/fme/) hands the guest as a command's execute or
+// parse entry point. They live in [FME_HOSTFN_BASE, FME_HOSTFN_END) and run natively rather than in the
+// fallback interpreter. Weak defaults keep builds without the extension linking unchanged.
+__attribute__((weak)) int fme_macbeth_is_hostfn(uint32_t a) { (void)a; return 0; }
+__attribute__((weak)) void fme_macbeth_hostfn_call(CPU *c, uint32_t a) { rt_trap(c, TRAP_NOFN, a); }
 
 // O(1) dispatch: one 32-bit slot per byte of the code range holds (function index + 1).
 #define DISP_LO 0x00400000u
@@ -717,6 +722,7 @@ static void rt_skyrim_default_heap_patch(CPU *c) {
 #endif
 
 void rt_call(CPU *c, uint32_t a) {
+    if (__builtin_expect(fme_macbeth_is_hostfn(a), 0)) { fme_macbeth_hostfn_call(c, a); return; }
 #ifdef FNV_GAME_SKYRIM
     if (__builtin_expect(a == 0x00a4de80u, 0)) rt_skyrim_default_heap_patch(c);
 #endif

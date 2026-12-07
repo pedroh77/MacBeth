@@ -236,10 +236,41 @@ Sorting is Foundation-only and offline-first:
   seeded non-destructively from the shared folder, so a profile never clobbers another profile's
   edits.
 
+### Phase 3D — FME script compatibility & smarter binary classification
+
+Wired to the native FNV-Mac-Extension (`upstream/fme/`), in-process and subprocess-free. Everything
+here is gated on `fme_macbeth_compat_available()`, so Fallout 3, Oblivion, Skyrim and
+`--legacy-script-ext` builds keep exactly the table, columns and warnings they had.
+
+* **In-process scanner bridge.** `upstream/recomp/host/fme_macbeth_shim.{h,c}` expose
+  `fme_macbeth_compat_scan_plugin()` (a serialised forward to `upstream/fme/fme_compat.c`'s
+  `fme_compat_scan`, so the background UI thread can walk the lazily built command registry safely)
+  and `fme_macbeth_compat_last_run()` (reads `fme_missing.tsv`). The `FmeMacbethCompat` layout is
+  pinned to `FMECompat` with a `_Static_assert`. Non-FME builds return `UNAVAILABLE` without scanning.
+* **Scripts column.** A `compat` column in the plugins table renders one word per plugin:
+  `Vanilla` (no extender commands), `Ready` (all implemented), `Partial` (<25% of calls missing),
+  `Not yet` (≥25% missing), and `…`/`—` while pending or when the file is absent. The tooltip carries
+  the scanner's full report plus the run-time misses from last session.
+* **Scan cache.** Keyed by plugin path + file size + mtime, so reorder/toggle never re-reads an
+  unchanged `.esp/.esm`; scans run on a serial background queue and apply on the main queue behind a
+  generation counter, so a stale batch can never overwrite a newer refresh.
+* **Script Compatibility Report…** context-menu item opens a scrollable sheet with the full report,
+  the run-time misses, the plugin path and a *Copy Report* button.
+* **Smarter DLL / FME classification.** `FNVClassifyModBinaries` tells apart x86 DLLs/ASIs FME does
+  not provide (→ `⚠️ DLL`, orange, listing the exact files), extender DLLs FME supplies natively
+  (`nvse_1_4.dll`, `nvse_steam_loader.dll`, `nvse_loader.exe`, `nvse_editor_1_4.dll`, `jip_nvse.dll`,
+  `johnnyguitar.dll`, `mcm.dll`, `ui_organizer.dll`) and native ARM64 `Data/FME/Plugins/*.dylib`
+  (both → `✓ FME`, green). The install-time warning only fires for genuinely unprovided x86 binaries.
+* **`Data/FME/Plugins/` installs cleanly.** `fme` is a known Data subfolder and `.dylib` a known Data
+  extension, so an archive shipping only native FME plugins normalises to a Data root and installs.
+* **Honest external-modlist analysis.** `FNVModlistIO` re-classifies xNVSE / MCM / UIO as
+  `FNVModCompatProvidedByFme` (compatible, installable) and explains JIP LN / JohnnyGuitar as partial
+  support, instead of calling the whole mod un-runnable.
+
 ## Automated verification suite
 
-All five suites are self-contained: they compile the real implementation against a synthetic
-fixture root and need no game files, no network access and no built `.app`.
+All suites are self-contained: they compile the real implementation against a synthetic fixture
+root and need no game files, no network access and no built `.app`.
 
 | Suite | Command | Coverage | Checks |
 |---|---|---|---|
@@ -247,11 +278,13 @@ fixture root and need no game files, no network access and no built `.app`.
 | FOMOD parser | `python3 tests/fomod_parser_test.py` | `ModuleConfig.xml` / `info.xml` encodings, group types, dependency flags, `conditionalFileInstalls`, priority merge, choice replay | 67 |
 | Plugin sorter | `python3 tests/plugin_sorter_test.py` | `TES4` header parse (20/24-byte), DLC order, Kahn tiers, LOOT YAML (anchors, groups, `after`/`req`/`inc`, messages, regex), tri-state conditions, `userlist.json`, cycle handling | 113 |
 | Nexus client | `python3 tests/nexus_client_test.py` | `nxm://` and web URL parsing, domain/gameDir mapping, archive-name mod-id guessing, version comparison, `nexus.json` `0600` permissions, JSON parsers | 157 |
-| Modlist IO | `python3 tests/modlist_io_test.py` | `.macbethlist.json` round-trip, streaming SHA-256, cached-archive resolution, Wabbajack / Collection inspection, x86-DLL flagging | 120 |
+| Modlist IO | `python3 tests/modlist_io_test.py` | `.macbethlist.json` round-trip, streaming SHA-256, cached-archive resolution, Wabbajack / Collection inspection, x86-DLL flagging, FME-aware verdicts | 136 |
+| FME compatibility | `python3 tests/fme_compat_bridge_test.py` | in-process scan bridge: PLAIN / OK / PARTIAL / NO over synthetic TES4+SCPT+SCDA plugins, report text, `fme_missing.tsv` last-run (filtered and not), non-FME build reports unavailable | 51 |
+| Binary classifier | `python3 tests/fme_binary_classify_test.py` | `FNVClassifyModBinaries`: unprovided x86 DLL/ASI, FME-provided extender DLLs, native `Data/FME/Plugins/*.dylib`, `.mohidden`, case-insensitivity, Data-root `fme`/`dylib` | 30 |
 
-**Total: 542 checks.** The four Objective-C suites print `N checks, 0 failures`; the VFS suite
-prints one `PASS`/`FAIL` line per check. All five exit non-zero on failure, so they compose into
-`bash tests/run.sh` and CI as-is.
+**Total: 639 checks.** The Objective-C suites print `N checks, 0 failures`; the VFS and FME-bridge
+suites print one `PASS`/`FAIL` line per check. Every suite exits non-zero on failure, so they compose
+into `bash tests/run.sh` and CI as-is.
 
 ## Possible future improvements (Phase 4+)
 

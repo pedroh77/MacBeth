@@ -11,6 +11,12 @@
 #import "FNVFomodInstaller.h"
 #import "FNVModlistIO.h"
 
+// Phase 3: only present when the native extension is compiled in (see FNVModlistIO.m).
+#if __has_include("fme_macbeth_shim.h")
+#include "fme_macbeth_shim.h"
+#define FNV_TEST_HAS_FME 1
+#endif
+
 static NSUInteger gChecks = 0;
 static NSUInteger gFailures = 0;
 
@@ -782,13 +788,20 @@ static void FNVTestCompatibilityKeywords(void) {
         @"Address Library", @"MCM Helper", @"SkyUI", @"OBGE", @"4GB Patch", @"Mod Limit Fix",
         @"F4SE Script Extender", @"some dll plugin",
     ];
+    // With the native extension compiled in, the families it supplies itself are reported as
+    // FNVModCompatProvidedByFme instead of an x86 warning; both are "flagged, with a reason".
+    BOOL fme = NO;
+#ifdef FNV_TEST_HAS_FME
+    fme = fme_macbeth_compat_available() != 0;
+#endif
     NSMutableArray<NSString *> *failures = [NSMutableArray array];
     for (NSString *name in flagged) {
         NSString *reason = nil;
-        if ([FNVModlistIO analyzeCompatibilityForModName:name archiveName:nil reason:&reason] !=
-            FNVModCompatWarningX86Dll || reason.length == 0) {
-            [failures addObject:name];
-        }
+        FNVModCompatStatus status =
+            [FNVModlistIO analyzeCompatibilityForModName:name archiveName:nil reason:&reason];
+        BOOL flaggedOk = status == FNVModCompatWarningX86Dll ||
+                         (fme && status == FNVModCompatProvidedByFme);
+        if (!flaggedOk || reason.length == 0) [failures addObject:name];
     }
     FNVCheck(failures.count == 0, [NSString stringWithFormat:@"all x86 DLL keyword families are flagged%@",
         failures.count ? [NSString stringWithFormat:@" (missed: %@)",
@@ -820,6 +833,70 @@ static void FNVTestCompatibilityKeywords(void) {
              @"a bare .dll download is flagged");
 }
 
+#pragma mark - Test 7: the FME-aware verdict (only where the extension is compiled in)
+
+// With the native FNV-Mac-Extension, xNVSE/MCM/UIO mods are supplied natively rather than blocked,
+// and JIP LN / JohnnyGuitar are partial. Where the extension is absent (every other game, and the
+// bare-source build this test compiles) the verdicts must stay exactly as they were.
+static void FNVTestFmeAwareCompatibility(void) {
+    BOOL fme = NO;
+#ifdef FNV_TEST_HAS_FME
+    fme = fme_macbeth_compat_available() != 0;
+#endif
+    if (!fme) {
+        FNVCheck([FNVModlistIO analyzeCompatibilityForModName:@"xNVSE"
+                                                  archiveName:nil
+                                                       reason:NULL] == FNVModCompatWarningX86Dll,
+                 @"without FME, xNVSE stays an x86 warning");
+        FNVCheck([FNVModlistIO analyzeCompatibilityForModName:@"The Mod Configuration Menu"
+                                                  archiveName:nil
+                                                       reason:NULL] == FNVModCompatWarningX86Dll,
+                 @"without FME, MCM stays an x86 warning");
+        return;
+    }
+
+    NSString *reason = nil;
+    FNVCheck([FNVModlistIO analyzeCompatibilityForModName:@"xNVSE" archiveName:nil reason:&reason] ==
+                 FNVModCompatProvidedByFme, @"with FME, xNVSE is provided natively");
+    FNVCheck([reason containsString:@"natively"], @"the xNVSE verdict explains why");
+    FNVCheck([FNVModlistIO analyzeCompatibilityForModName:@"The Mod Configuration Menu"
+                                              archiveName:nil
+                                                   reason:&reason] == FNVModCompatProvidedByFme,
+             @"with FME, MCM is provided natively");
+    FNVCheck([FNVModlistIO analyzeCompatibilityForModName:@"UI Organizer"
+                                              archiveName:nil
+                                                   reason:&reason] == FNVModCompatProvidedByFme,
+             @"with FME, UIO is provided natively");
+    FNVCheck([FNVModlistIO analyzeCompatibilityForModName:@"JIP LN NVSE"
+                                              archiveName:nil
+                                                   reason:&reason] == FNVModCompatWarningX86Dll,
+             @"with FME, JIP LN stays a partial-support warning");
+    FNVCheck([reason containsString:@"partial"] || [reason containsString:@"Partial"],
+             @"the JIP LN verdict says the support is partial");
+    FNVCheck([FNVModlistIO analyzeCompatibilityForModName:@"JohnnyGuitar NVSE"
+                                              archiveName:nil
+                                                   reason:&reason] == FNVModCompatWarningX86Dll,
+             @"with FME, JohnnyGuitar stays a partial-support warning");
+    // Everything FME has nothing to do with keeps its old verdict — including third-party NVSE DLL
+    // plugins whose names mention "xNVSE" or "NVSE", and innocent FNV mods mentioning other games.
+    FNVCheck([FNVModlistIO analyzeCompatibilityForModName:@"ENBSeries" archiveName:nil reason:NULL] ==
+                 FNVModCompatWarningX86Dll, @"ENBSeries is still flagged with FME present");
+    FNVCheck([FNVModlistIO analyzeCompatibilityForModName:@"ShowOff xNVSE Plugin"
+                                              archiveName:nil
+                                                   reason:NULL] == FNVModCompatWarningX86Dll,
+             @"ShowOff xNVSE Plugin stays an x86 warning (not claimed by xNVSE rule)");
+    FNVCheck([FNVModlistIO analyzeCompatibilityForModName:@"MCM Helper"
+                                              archiveName:nil
+                                                   reason:NULL] == FNVModCompatWarningX86Dll,
+             @"Skyrim MCM Helper stays an x86 warning");
+    FNVCheck([FNVModlistIO analyzeCompatibilityForModName:@"Fallout 4 Quickloot"
+                                              archiveName:nil
+                                                   reason:NULL] == FNVModCompatCompatible,
+             @"FNV mod mentioning Fallout 4 is not falsely flagged as an x86 DLL");
+    FNVCheck([FNVModlistIO analyzeCompatibilityForModName:@"Fellout" archiveName:nil reason:NULL] ==
+                 FNVModCompatCompatible, @"pure asset mods are still compatible with FME present");
+}
+
 #pragma mark - main
 
 int main(int argc, const char *argv[]) {
@@ -839,6 +916,7 @@ int main(int argc, const char *argv[]) {
         FNVTestNexusCollection();
         FNVTestWabbajack();
         FNVTestCompatibilityKeywords();
+        FNVTestFmeAwareCompatibility();
 
         [NSFileManager.defaultManager removeItemAtPath:gWorkRoot error:NULL];
         printf("\n%lu checks, %lu failures\n", (unsigned long)gChecks, (unsigned long)gFailures);

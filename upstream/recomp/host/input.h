@@ -9,6 +9,9 @@ void input_mouse_wheel(int dz);
 void input_mouse_button(int b, int down);
 void input_script_tick(uint64_t frame);
 void input_frame_draws(uint64_t draws_this_frame);             // FNV_INPUT_SCRIPT: apply events due at this frame
+// A tap the game sees both ways: two polling reads stay down, and (scan codes only) the DirectInput
+// keyboard queue gets the 0x80 / 0x00 pair, so GetDeviceData(DIDFT_BUFF) observes the keystroke.
+void input_script_tap_buffered(int sc);
 
 // DirectInput side
 void input_keyboard_state(uint8_t out[256]);

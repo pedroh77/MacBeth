@@ -96,6 +96,19 @@ void input_script_tap_scancode(int sc) {
     script_tapped[sc] = 1;
     pthread_mutex_unlock(&lk);
 }
+// A tap that a polling caller (GetDeviceState) and a buffered caller (GetDeviceData) both see: the
+// pressed state is reported for two reads, and the keyboard/mouse button queue gets the press and
+// release pair the game would have produced for a real keystroke (0x80 into offset = DIK, 0x00 out).
+void input_script_tap_buffered(int sc) {
+    if (sc < 0 || sc >= 264) return;
+    pthread_mutex_lock(&lk);
+    script_tapped[sc] = 2;
+    if (sc < 256) {
+        push(0, (uint32_t)sc, 0x80);     // press: ofs = the scan code, data = 0x80 (as a key-down KeyEv)
+        push(0, (uint32_t)sc, 0x00);     // release, immediately after: both are waiting for GetDeviceData
+    }
+    pthread_mutex_unlock(&lk);
+}
 void input_script_hold_scancode(int sc) {
     if (sc < 0 || sc >= 264) return;
     pthread_mutex_lock(&lk);
@@ -128,7 +141,8 @@ void input_dinput_keyboard_state(uint8_t out[256]) {
     for (int i = 0; i < 256; i++) {
         int down = (keys[i] && !disabled_scancodes[i]) || script_held[i] || script_tapped[i];
         out[i] = down ? 0x80 : 0;
-        script_tapped[i] = 0;
+        if (script_tapped[i] > 1) script_tapped[i]--;   // input_script_tap_buffered: two reads stay down
+        else script_tapped[i] = 0;
     }
     pthread_mutex_unlock(&lk);
 }
@@ -140,7 +154,8 @@ void input_dinput_mouse_state(int32_t *dx, int32_t *dy, int32_t *dz, uint8_t b[8
         int sc = 256 + i;
         int down = (mbtn[i] && !disabled_scancodes[sc]) || script_held[sc] || script_tapped[sc];
         b[i] = down ? 0x80 : 0;
-        script_tapped[sc] = 0;
+        if (script_tapped[sc] > 1) script_tapped[sc]--;
+        else script_tapped[sc] = 0;
     }
     pthread_mutex_unlock(&lk);
 }

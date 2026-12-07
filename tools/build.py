@@ -21,6 +21,8 @@ ROOT = Path(__file__).resolve().parents[1]
 R = ROOT / 'upstream/recomp'
 H = R / 'host'
 M = ROOT / 'macos'
+F = ROOT / 'upstream/fme'          # the vendored FNV-Mac-Extension sources
+FS = H / 'fme_shim'               # their isolated view of the runtime (rt32.h, cpu32.h)
 
 
 def run(cmd):
@@ -177,6 +179,24 @@ def digest(path):
         for block in iter(lambda: f.read(1 << 20), b''):
             h.update(block)
     return h.hexdigest()
+
+
+def fme_sources():
+    """The FNV-Mac-Extension translation units, in the build fragment's (fme.mk) order."""
+    names = ('fme.c fme_nvse.c fme_nvse_forms.c fme_nvse_game.c fme_nvse_math.c fme_nvse_script.c '
+             'fme_nvse_refs.c fme_nvse_input.c fme_nvse_strings.c fme_nvse_ui.c fme_nvse_arrays.c '
+             'fme_nvse_controls.c fme_script.c fme_compat.c fme_expr.c fme_compile.c fme_jip.c '
+             'fme_cosave.c').split()
+    return [F / n for n in names]
+
+
+def write_plugin_names_inc(dest):
+    """upstream/fme/plugin_names.txt -> plugin_names.inc (a C string), as the fme.mk fragment's sed does."""
+    lines = (F / 'plugin_names.txt').read_text().splitlines()
+    body = ''.join('"%s\\n"\n' % line.replace('\\', '\\\\').replace('"', '\\"') for line in lines)
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    dest.write_text(body)
+    return dest
 
 
 def host_deployment_target():
@@ -468,6 +488,9 @@ def main():
     p.add_argument('--no-call-trace', action='store_true', help='omit per-function diagnostic ring writes')
     p.add_argument('--deployment-target', default=None, help='macOS deployment target (default: host major.0, min 14.0)')
     p.add_argument('--version', default=None, help='positive numeric app build version')
+    p.add_argument('--legacy-script-ext', action='store_true',
+                   help='use the pre-FME script extender (script_ext.c) instead of the native '
+                        'FNV-Mac-Extension sources in upstream/fme/ (Fallout: New Vegas only)')
     args = p.parse_args()
 
     profile = GAME_PROFILES[args.game]
@@ -480,8 +503,16 @@ def main():
     probe = args.target == 'probe'
     host_check = args.target == 'host-check'
     exe_sha = digest(args.exe) if (not probe and args.exe and args.exe.is_file()) else None
+    # Fallout: New Vegas gets a native script extension. By default that is FNV-Mac-Extension
+    # (upstream/fme/, -DWITH_FME); --legacy-script-ext keeps the older script_ext.c shim.
+    fnv_ext_applicable = bool(args.game == 'fnv' and not probe)
+    fme_build = bool(fnv_ext_applicable and not args.legacy_script_ext)
     script_ext_active = bool(
-        args.game == 'fnv' and not probe and not host_check and exe_sha and script_ext_patches.is_supported(exe_sha)
+        fnv_ext_applicable and args.legacy_script_ext and not host_check and exe_sha
+        and script_ext_patches.is_supported(exe_sha, mode='legacy')
+    )
+    fme_patch_active = bool(
+        fme_build and not host_check and exe_sha and script_ext_patches.is_supported(exe_sha, mode='fme')
     )
     codec = validate_codecs(args.codec_prefix, 'macos') if args.codec_prefix else None
     if args.target == 'game' and not codec:
@@ -507,6 +538,11 @@ def main():
     signature = hashlib.sha256(subprocess.check_output([cc, '--version']) + sdk.encode())
     for header in sorted({hdr for directory in [R, M] for hdr in directory.rglob('*.h')}):
         signature.update(str(header.relative_to(ROOT)).encode() + header.read_bytes())
+    # The extension's own headers (upstream/fme/*.h, fme_shim/*.h) and its command tables
+    # (*.inc) shape the objects too, and they live outside the two trees above.
+    for extra in sorted([*F.glob('*.h'), *F.glob('*.inc'), *FS.glob('*.h'), *FS.glob('*.txt')]):
+        if extra.is_file():
+            signature.update(str(extra.relative_to(ROOT)).encode() + extra.read_bytes())
     config = signature.digest()
 
     old_manifest = {}
@@ -531,10 +567,14 @@ def main():
             sources.append(M / 'FNVXAudioMixer.c')
         excluded = {'d3d9_null.c', 'fallback.c'}
         excluded.add('shims_xlive.c' if args.game == 'skyrim' else 'xaudio2.c')
+        if fme_build:
+            excluded.add('script_ext.c')       # upstream/fme/ replaces it (one or the other, never both)
         sources += [f for f in H.glob('*.c') if f.name not in excluded]
         if unicorn:
             sources.append(H / 'fallback.c')
         sources += [H / 'dshow.m', R / 'rt_dispatch.c']
+        if fme_build:
+            sources += fme_sources()
         if not host_check:
             sources += [args.generated / 'table.c', args.generated / 'stubs.c']
             sources += sorted(args.generated.glob('tu_*.c'))
@@ -552,6 +592,13 @@ def main():
         deploy_target = args.deployment_target or host_deployment_target()
         base = [cc, '-target', f'arm64-apple-macos{deploy_target}', '-isysroot', sdk]
 
+        # upstream/fme/*.c declares `#include "plugin_names.inc"` inside a string literal array; the
+        # file is generated here, from plugin_names.txt, exactly as the fme.mk fragment's sed does.
+        fme_inc = tmp / 'fme_include'
+        if fme_build:
+            write_plugin_names_inc(fme_inc / 'plugin_names.inc')
+        fme_set = {p.resolve() for p in fme_sources()}
+
         def compile_one(item):
             idx, source = item
             out = tmp / f'{idx}.o'
@@ -559,20 +606,30 @@ def main():
             matched = set()
             se_matched = set()
             patched = False
-            if args.game == 'skyrim' and args.generated and source.parent.resolve() == args.generated.resolve():
+            is_generated = bool(args.generated and source.parent.resolve() == args.generated.resolve())
+            if args.game == 'skyrim' and is_generated:
                 content, patched = patch_generated_tu(content)
-            if script_ext_active and args.generated and source.parent.resolve() == args.generated.resolve():
-                content, se_matched = script_ext_patches.patch_tu(content, exe_sha)
+            if (script_ext_active or fme_patch_active) and is_generated:
+                content, se_matched = script_ext_patches.patch_tu(
+                    content, exe_sha, mode='legacy' if script_ext_active else 'fme')
                 patched = patched or bool(se_matched)
-            if probes and args.generated and source.parent.resolve() == args.generated.resolve():
+            if probes and is_generated:
                 content, matched = instrument(content, probes)
             compiled_source = source
             if patched or matched:
                 compiled_source = tmp / ('patched-' + source.name)
                 compiled_source.write_bytes(content)
-            flags = ['-O1', '-I', str(H), '-I', str(R), '-I', str(M)]
+            if source.resolve() in fme_set:
+                # The extension's TUs see their own runtime view only (fme_shim/rt32.h, cpu32.h);
+                # mixing in upstream/recomp or upstream/recomp/host would collide with rt.h/host.h.
+                flags = ['-O1', '-DWITH_FME', '-DMACBETH_HOST',
+                         '-I', str(FS), '-I', str(F), '-I', str(fme_inc)]
+            else:
+                flags = ['-O1', '-I', str(H), '-I', str(R), '-I', str(M)]
             if profile['define']:
                 flags.append(profile['define'])
+            if fme_build:
+                flags.append('-DWITH_FME')
             if script_ext_active and source.name == 'script_ext.c':
                 flags.append('-DFNV_SCRIPT_EXT_PATCHED=1')
             if codec:
@@ -587,7 +644,11 @@ def main():
                 flags.append('-DFNV_PROBE')
             elif not host_check and not args.no_call_trace:
                 flags.append('-DRT_CALLTRACE')
-            key = hashlib.sha256(config + json.dumps(base + flags).encode() + source.name.encode() + content).hexdigest()
+            # The generated include directory is a per-run temp path; its *contents* (plugin_names.inc,
+            # hashed into `config` via upstream/fme/plugin_names.txt) are what identifies it, so the
+            # cache key stays stable across runs.
+            key_flags = ['<fme_include>' if f == str(fme_inc) else f for f in flags]
+            key = hashlib.sha256(config + json.dumps(base + key_flags).encode() + source.name.encode() + content).hexdigest()
             stored = args.cache / (key + '.o') if args.cache else None
             if stored and stored.exists() and digest(stored) == old_manifest.get(stored.name):
                 return str(stored), True, matched, se_matched
@@ -639,11 +700,17 @@ def main():
         if probes and set(probes) != matched_probes:
             raise ValueError('Requested diagnostic entries absent from generated source')
         if script_ext_active:
-            expected_se = script_ext_patches.expected_labels(exe_sha)
+            expected_se = script_ext_patches.expected_labels(exe_sha, mode='legacy')
             if matched_se != expected_se:
                 missing_se = sorted(expected_se - matched_se)
                 raise ValueError(f'Missing ScriptCommands relocation labels: {missing_se[:10]}')
             print(f'  NVSE-lite: patched {len(matched_se)} ScriptCommands references across generated TUs', flush=True)
+        if fme_patch_active:
+            expected_se = script_ext_patches.expected_labels(exe_sha, mode='fme')
+            if matched_se != expected_se:
+                missing_se = sorted(expected_se - matched_se)
+                raise ValueError(f'Missing FME ScriptCommands relocation labels: {missing_se[:10]}')
+            print(f'  FME: patched {len(matched_se)} ScriptCommands references across generated TUs', flush=True)
         if args.cache:
             (args.cache / 'manifest.json').write_text(json.dumps({Path(path).name: digest(Path(path)) for path in objects}, indent=2))
         if host_check:
@@ -659,6 +726,8 @@ def main():
         libraries = [str(codec / 'lib' / ('lib' + n + '.a')) for n in ['vorbisfile', 'vorbis', 'ogg']] if codec else []
         if unicorn:
             libraries.append(str(unicorn / 'lib/libunicorn.a'))
+        if fme_build:
+            libraries.append('-lz')     # fme_compat.c unpacks plugin BSAs
 
         link_flags = ['-Wl,-stack_size,0x4000000', '-Wl,-headerpad_max_install_names']
         reshade_dylib = None

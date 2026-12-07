@@ -340,6 +340,123 @@ void host_path_for_write(const char *win, char *out, size_t n) {
     pthread_rwlock_unlock(&g_vfs_lock);
 }
 
+// ---- Data/-relative VFS helpers ----------------------------------------------------------------
+// The native script extension (upstream/fme/) opens files below Data/ through the overlay with paths
+// it builds itself ("Textures/skin.dds", no drive letter), so the resolution needs a Data/-relative
+// entry point rather than the Win32 path spelling host_path()/host_path_for_write() take. These three
+// helpers are that entry point; the semantics are exactly the shims': overwrite/ -> mods (highest
+// priority first) -> vanilla Data/, case-insensitive, .mohidden hidden.
+static void vfs_data_win(const char *rel, char *out, size_t n) {
+    const char *r = rel ? rel : "";
+    while (*r == '/' || *r == '\\') r++;
+    snprintf(out, n, "Data/%s", r);
+    for (char *q = out; *q; q++) if (*q == '\\') *q = '/';
+}
+
+void host_vfs_resolve_read(const char *rel_data_path, char *out, size_t n) {
+    if (!out || !n) return;
+    char win[1024];
+    vfs_data_win(rel_data_path, win, sizeof win);
+    pthread_rwlock_rdlock(&g_vfs_lock);
+    host_path_locked(win, out, n);
+    pthread_rwlock_unlock(&g_vfs_lock);
+}
+
+// The vanilla Data/<sub> directory alone, with the right case: the last layer a listing merges, and
+// the one an overlay resolution deliberately skips.
+static void vfs_data_dir_vanilla(const char *sub, char *out, size_t n) {
+    char win[1024], rel[1024], base[1024];
+    int user = 0;
+    vfs_data_win(sub, win, sizeof win);
+    normalize_win_path(win, rel, sizeof rel, &user, base, sizeof base);
+    existing_path_case(base, out, n);
+}
+
+void host_vfs_resolve_write(const char *rel_data_path, char *out, size_t n, int copy_existing) {
+    if (!out || !n) return;
+    char win[1024], read_path[1024];
+    vfs_data_win(rel_data_path, win, sizeof win);
+    pthread_rwlock_rdlock(&g_vfs_lock);
+    host_path_for_write_locked(win, out, n);
+    host_path_locked(win, read_path, sizeof read_path);
+    pthread_rwlock_unlock(&g_vfs_lock);
+    // Copy-on-write: an INI edit or an append has to start from the file the game would have read.
+    if (copy_existing && strcmp(out, read_path)) {
+        struct stat sw, sr;
+        if (stat(out, &sw) != 0 && stat(read_path, &sr) == 0) {
+            FILE *in = fopen(read_path, "rb"), *to = in ? fopen(out, "wb") : NULL;
+            int ok = in && to;
+            char buf[65536]; size_t got;
+            while (ok && (got = fread(buf, 1, sizeof buf, in)) > 0)
+                if (fwrite(buf, 1, got, to) != got) ok = 0;
+            if (in) fclose(in);
+            if (to) fclose(to);
+        }
+    }
+}
+
+typedef struct { char *name; int is_dir; } VfsListEntry;
+// Collect one layer's entries into a case-insensitively deduplicated list (callers hold g_vfs_lock
+// for the mod layers; vanilla Data/ is scanned after unlocking, exactly as the FindFirstFile merge does).
+static void vfs_list_collect(VfsListEntry *entries, int *count, int cap, const char *dir) {
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d))) {
+        if (*count >= cap) break;
+        if (!strcmp(e->d_name, ".") || !strcmp(e->d_name, "..")) continue;
+        if (e->d_name[0] == '.' && e->d_name[1] == '_') continue;     // exFAT AppleDouble junk
+        if (is_mohidden_name(e->d_name)) continue;                    // renamed away by the mod manager
+        int seen = 0;
+        for (int i = 0; i < *count; i++) if (!strcasecmp(entries[i].name, e->d_name)) { seen = 1; break; }
+        if (seen) continue;                                           // a higher-priority layer already won
+        char full[1400]; struct stat st;
+        snprintf(full, sizeof full, "%s/%s", dir, e->d_name);
+        if (stat(full, &st)) continue;
+        char *copy = strdup(e->d_name);
+        if (!copy) break;
+        entries[*count].name = copy;
+        entries[*count].is_dir = S_ISDIR(st.st_mode);
+        (*count)++;
+    }
+    closedir(d);
+}
+
+void host_vfs_list_dir(const char *rel_data_dir, void (*cb)(const char *name, int is_dir, void *ctx), void *ctx) {
+    if (!cb) return;
+    char sub[1024];
+    const char *r = rel_data_dir ? rel_data_dir : "";
+    while (*r == '/' || *r == '\\') r++;
+    snprintf(sub, sizeof sub, "%s", r);
+    for (char *q = sub; *q; q++) if (*q == '\\') *q = '/';
+    for (size_t l = strlen(sub); l && sub[l - 1] == '/'; l--) sub[l - 1] = 0;
+    enum { VFS_LIST_MAX = 8192 };
+    VfsListEntry *entries = calloc(VFS_LIST_MAX, sizeof *entries);
+    if (!entries) return;
+    int count = 0;
+    char layer[1400];
+    pthread_rwlock_rdlock(&g_vfs_lock);
+    if (g_vfs_overwrite[0]) {
+        snprintf(layer, sizeof layer, sub[0] ? "%s/%s" : "%s", g_vfs_overwrite, sub);
+        vfs_list_collect(entries, &count, VFS_LIST_MAX, layer);
+    }
+    for (int i = g_vfs_mod_count - 1; i >= 0; i--) {
+        snprintf(layer, sizeof layer, sub[0] ? "%s/%s" : "%s", g_vfs_mods[i], sub);
+        vfs_list_collect(entries, &count, VFS_LIST_MAX, layer);
+    }
+    pthread_rwlock_unlock(&g_vfs_lock);
+    // Vanilla Data/ fills the gaps. It is resolved directly rather than through the overlay, which
+    // would find the overwrite copy that was already merged above.
+    char base[1024];
+    vfs_data_dir_vanilla(sub, base, sizeof base);
+    vfs_list_collect(entries, &count, VFS_LIST_MAX, base);
+    for (int i = 0; i < count; i++) {
+        cb(entries[i].name, entries[i].is_dir, ctx);
+        free(entries[i].name);
+    }
+    free(entries);
+}
+
 void w2a(uint32_t w, char *out, size_t n) {
     size_t i = 0; uint16_t ch;
     for (; i < n - 1; i++) { memcpy(&ch, MEM + w + 2 * i, 2); if (!ch) break; out[i] = ch < 0x80 ? (char)ch : '?'; }

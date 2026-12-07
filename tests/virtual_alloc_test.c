@@ -27,5 +27,18 @@ int main(int argc,char **argv){
     else if(!strcmp(mode,"spanning-future")){uint32_t r=allocate(0x20000000,0x40000000,0x2000);uint32_t p=gmalloc(4096);ok=r==0x20000000&&p>=0x60000000;printf("large fixed=%#x host=%#x\n",r,p);}
     else if(!strcmp(mode,"spanning-occupied")){uint32_t p=gmalloc(4096);MEM[p]=0x5a;ok=allocate(0x20000000,0x40000000,0x2000)==0&&MEM[p]==0x5a;}
     else if(!strcmp(mode,"adjacent")){assert(allocate(0x41400000,4<<20,0x2000)==0x41400000);assert(allocate(0x41000000,4<<20,0x2000)==0x41000000);uint32_t p=gmalloc(24<<20);ok=p>=0x41800000;}
+#ifndef FNV_KERNEL_SOURCE_REF
+    else if(!strcmp(mode,"host-fixed-pre-pe")){
+        // Simulate FME's fme_macbeth_pre_load() reserving 0x21000000 BEFORE load_pe() sets host_image_base.
+        uint32_t saved_base=host_image_base;host_image_base=0;
+        assert(host_vm_reserve_fixed(0x21000000u,0x21120000u)==1);
+        host_image_base=saved_base;
+        // VirtualAlloc at 0x21000000 (below HEAP_LO) must fail, and PE range must still be protected.
+        uint32_t r_fme=allocate(0x21000000u,0x100000u,0x2000);
+        uint32_t r_pe=allocate(0x00400000u,0x100000u,0x2000);
+        uint32_t r_ok=allocate(0x22000000u,0x100000u,0x2000);
+        ok=(r_fme==0 && r_pe==0 && r_ok==0x22000000u);
+    }
+#endif
     printf("%s: %s\n",ok?"PASS":"FAIL",mode);return ok?0:1;
 }

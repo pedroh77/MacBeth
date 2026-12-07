@@ -8,6 +8,7 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
 #include "shims.h"
+#include "fme_macbeth_shim.h"   // in-process FME script-compatibility scanner (FNV FME builds)
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -29,10 +30,12 @@ static NSArray<NSString *> *FNVKnownDataDirNames(void) {
     static NSArray<NSString *> *names;
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        // "fme" is the native extension's folder (Data/FME/Plugins/*.dylib), so an archive whose
+        // only content is a native FME plugin still normalises to a Data root and installs.
         names = @[@"textures", @"meshes", @"sound", @"music", @"menus", @"scripts", @"shaders",
                   @"video", @"strings", @"interface", @"lodsettings", @"distantlod", @"facegen",
                   @"config", @"nvse", @"fose", @"obse", @"skse", @"trees", @"grass", @"lsdata",
-                  @"seq", @"dialogueviews"];
+                  @"seq", @"dialogueviews", @"fme"];
     });
     return names;
 }
@@ -40,7 +43,9 @@ static NSArray<NSString *> *FNVKnownDataDirNames(void) {
 static NSArray<NSString *> *FNVKnownDataExtensions(void) {
     static NSArray<NSString *> *exts;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ exts = @[@"esm", @"esp", @"bsa", @"bsl"]; });
+    // "dylib" is FME's native plugin form (Data/FME/Plugins/*.dylib): an archive that ships only
+    // those is still a mod with usable Data content, not an empty folder.
+    dispatch_once(&once, ^{ exts = @[@"esm", @"esp", @"bsa", @"bsl", @"dylib"]; });
     return exts;
 }
 
@@ -459,14 +464,88 @@ static void FNVEnumerateFiles(NSString *root, void (^block)(NSString *relPath, N
     FNVEnumerateFilesEx(root, NO, block);
 }
 
-static BOOL FNVTreeContainsDLL(NSString *root) {
-    __block BOOL found = NO;
-    FNVEnumerateFiles(root, ^(NSString *relPath, NSString *fullPath) {
-        (void)fullPath;
-        if (found) return;
-        if ([[relPath pathExtension] caseInsensitiveCompare:@"dll"] == NSOrderedSame) found = YES;
+// ---- Phase 3: the native code a mod ships ---------------------------------------------------------
+// A Gamebryo mod can carry three kinds of native code:
+//   * a Windows x86 DLL/EXE plugin, loader or injector - cannot load on ARM64 macOS at all;
+//   * an extender DLL the FNV-Mac-Extension already supplies natively (xNVSE's loader, JIP LN,
+//     JohnnyGuitar, MCM, UIO), so shipping it costs nothing: FME registers those commands itself;
+//   * a native ARM64 FME plugin, Data/FME/Plugins/*.dylib, which is exactly what FME loads.
+// Classifying them apart is what lets the mod list warn only about what really will not run.
+
+// The extender DLLs FME stands in for: lowercase leaf -> the component it replaces. Callers only
+// consult this when fme_macbeth_compat_available() is set, so Fallout 3, Oblivion, Skyrim and
+// --legacy-script-ext builds keep treating every .dll as an x86 binary.
+static NSDictionary<NSString *, NSString *> *FNVFmeProvidedDlls(void) {
+    static NSDictionary<NSString *, NSString *> *table;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        table = @{
+            @"nvse_1_4.dll": @"xNVSE",
+            @"nvse_steam_loader.dll": @"xNVSE",
+            @"nvse_loader.exe": @"xNVSE",
+            @"nvse_editor_1_4.dll": @"xNVSE",
+            @"jip_nvse.dll": @"JIP LN NVSE (partial)",
+            @"johnnyguitar.dll": @"JohnnyGuitar NVSE (partial)",
+            @"mcm.dll": @"The Mod Configuration Menu",
+            @"ui_organizer.dll": @"UI Organizer (menu extensions)",
+        };
     });
-    return found;
+    return table;
+}
+
+// Walks one mod (or an archive's normalised Data root) once. `outUnprovided` collects the DLL/ASI/EXE
+// paths that cannot run here, `outProvided` the ones FME supplies natively (annotated with the
+// component), and *outHasNativeFmeDylib reports Data/FME/Plugins/*.dylib plugins. Hidden (.mohidden)
+// files are skipped, exactly as the game's VFS skips them.
+static void FNVClassifyModBinaries(NSString *root,
+                                   NSArray<NSString *> **outProvided,
+                                   NSArray<NSString *> **outUnprovided,
+                                   BOOL *outHasNativeFmeDylib) {
+    NSMutableArray<NSString *> *provided = [NSMutableArray array];
+    NSMutableArray<NSString *> *unprovided = [NSMutableArray array];
+    __block BOOL hasNativeDylib = NO;
+    BOOL fmeAvailable = fme_macbeth_compat_available() != 0;
+    NSDictionary<NSString *, NSString *> *fmeProvided = fmeAvailable ? FNVFmeProvidedDlls() : @{};
+
+    if (FNVIsDirectory(root)) {
+        FNVEnumerateFiles(root, ^(NSString *relPath, NSString *fullPath) {
+            (void)fullPath;
+            NSString *lowerRel = relPath.lowercaseString;
+            NSString *lowerLeaf = lowerRel.lastPathComponent;
+            NSString *ext = lowerLeaf.pathExtension;
+            if ([ext isEqualToString:@"dylib"]) {
+                // Only the extension's own plugin folder is loaded from .dylib files, and only when
+                // FME itself is compiled into this build.
+                if (!fmeAvailable || ![lowerRel hasPrefix:@"fme/plugins/"]) return;
+                hasNativeDylib = YES;
+                return;
+            }
+            BOOL isBinary = [ext isEqualToString:@"dll"] || [ext isEqualToString:@"asi"] ||
+                            [ext isEqualToString:@"exe"];
+            if (!isBinary) return;
+            NSString *component = fmeProvided[lowerLeaf];
+            if (component.length) {
+                // nvse_loader.exe sits in the same table: FME starts the game itself.
+                [provided addObject:[NSString stringWithFormat:@"%@  (%@)", relPath.lastPathComponent,
+                                                               component]];
+                return;
+            }
+            // Anything else that is not a DLL/ASI is an unrelated tool (a patcher, an installer);
+            // it never loads into the game, so it is not an incompatible plugin either.
+            if ([ext isEqualToString:@"exe"]) return;
+            [unprovided addObject:relPath];
+        });
+    }
+    if (outProvided) *outProvided = provided;
+    if (outUnprovided) *outUnprovided = unprovided;
+    if (outHasNativeFmeDylib) *outHasNativeFmeDylib = hasNativeDylib;
+}
+
+// The single boolean the modlist persists: "this mod ships native Windows code that cannot run here".
+static BOOL FNVTreeContainsDLL(NSString *root) {
+    NSArray<NSString *> *unprovided = nil;
+    FNVClassifyModBinaries(root, nil, &unprovided, NULL);
+    return unprovided.count > 0;
 }
 
 // Counts tracked files under a directory (overwrite/), skipping macOS metadata noise.
@@ -842,9 +921,24 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 @property (nonatomic) BOOL missing;     // listed in plugins.txt but not provided by any source
 @property (nonatomic, copy) NSString *note;      // validation tooltip
 @property (nonatomic, copy) NSString *path;      // absolute resolve path (empty: not found)
+// Phase 3: FME script compatibility (only ever populated when fme_macbeth_compat_available()).
+@property (nonatomic) NSInteger compatStatus;    // FME_MACBETH_COMPAT_* (UNAVAILABLE until scanned)
+@property (nonatomic) NSInteger compatScripts;
+@property (nonatomic) NSInteger compatCommands;
+@property (nonatomic) NSInteger compatCalls;
+@property (nonatomic) NSInteger compatMissing;
+@property (nonatomic) NSInteger compatMissingCalls;
+@property (nonatomic, copy) NSString *compatReport;   // the scanner's text report
+@property (nonatomic, copy) NSString *compatLastRun;  // fme_missing.tsv lines for this plugin
+@property (nonatomic) BOOL compatScanned;
 @end
 
 @implementation FNVPluginRow
+- (instancetype)init {
+    self = [super init];
+    if (self) _compatStatus = FME_MACBETH_COMPAT_UNAVAILABLE;
+    return self;
+}
 @end
 
 #pragma mark - Phase 3C: file browser source
@@ -938,6 +1032,18 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 @property (nonatomic, strong) NSMutableDictionary<NSString *, FNVModEntry *> *modsById;
 @property (nonatomic, strong) NSMutableArray<NSArray<NSString *> *> *modFileLists;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, FNVTes4Info *> *pluginInfoCache;
+// Phase 3: FME script-compatibility scans. Keyed by plugin path + file size + mtime, so reordering
+// or toggling plugins never re-reads an unchanged .esp/.esm; scanned on a serial background queue
+// with a generation counter so a slow scan cannot overwrite a newer refresh. Each entry is a plain
+// dictionary (status/scripts/commands/calls/missing/report/lastRun), so the cache holds Foundation
+// objects only.
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *compatCache;
+@property (nonatomic) dispatch_queue_t compatQueue;
+@property (nonatomic) NSUInteger compatGeneration;
+@property (nonatomic) BOOL compatColumnAdded;
+// Phase 3: mod identifier -> native-binary classification, so painting a status row does not walk
+// the mod's tree again. Dropped whenever the mod set or a mod's files change (reloadMods).
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSDictionary *> *binaryReportCache;
 @property (nonatomic, copy) NSDictionary<NSString *, NSString *> *lootNotes;  // lowercase plugin -> LOOT notes
 @property (nonatomic, copy) NSDictionary<NSString *, NSDictionary *> *lootUserRules;  // userlist.json cache
 @property (nonatomic) NSInteger renameRow;
@@ -986,6 +1092,12 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     _modsById = [NSMutableDictionary dictionary];
     _modFileLists = [NSMutableArray array];
     _pluginInfoCache = [NSMutableDictionary dictionary];
+    // Phase 3: one serial queue for compatibility scans, so the extension's lazily built command
+    // registry is only ever walked by one thread (fme_macbeth_compat_scan_plugin serialises too).
+    _compatCache = [NSMutableDictionary dictionary];
+    _binaryReportCache = [NSMutableDictionary dictionary];
+    _compatQueue = dispatch_queue_create("com.macbeth.modmanager.fme-compat",
+                                         DISPATCH_QUEUE_SERIAL);
     _renameRow = -1;
     _filteredModIndices = @[];
     _filteredPluginIndices = @[];
@@ -1368,12 +1480,21 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     [pane addSubview:search];
     self.pluginsSearchField = search;
 
-    NSTableView *table = [self makeTableWithColumns:@[
+    // Phase 3: the script-compatibility column only exists in a build that can actually scan plugins
+    // (Fallout: New Vegas without --legacy-script-ext). Every other game keeps this table exactly as
+    // it was: same columns, same widths, same behaviour.
+    BOOL hasCompat = fme_macbeth_compat_available() != 0;
+    NSMutableArray<NSArray *> *pluginColumns = [@[
         @[@"check", @"✓", @30.0],
-        @[@"index", @"Index", @46.0],
-        @[@"name", @"Plugin", @190.0],
-        @[@"origin", @"Origin", @120.0],
-    ]];
+        @[@"index", @"Index", @42.0],
+        @[@"name", @"Plugin", hasCompat ? @136.0 : @190.0],
+        @[@"origin", @"Origin", hasCompat ? @84.0 : @120.0],
+    ] mutableCopy];
+    if (hasCompat) {
+        [pluginColumns addObject:@[@"compat", @"Scripts", @64.0]];
+        self.compatColumnAdded = YES;
+    }
+    NSTableView *table = [self makeTableWithColumns:pluginColumns];
     table.tag = 2;
     table.allowsMultipleSelection = NO;
     [table registerForDraggedTypes:@[kFNVPluginRowDragType]];
@@ -1382,11 +1503,13 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 
     NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(12, 54, frame.size.width - 24, frame.size.height - 26 - 54 - 6)];
     scroll.hasVerticalScroller = YES;
+    scroll.hasHorizontalScroller = YES;
     scroll.autohidesScrollers = YES;
     scroll.borderType = NSBezelBorder;
     scroll.documentView = table;
     table.autoresizingMask = NSViewWidthSizable;
     scroll.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+    [table sizeToFit];
     [pane addSubview:scroll];
 
     // Two compact rows: everything fits at the 760pt minimum window width (right pane ~289pt).
@@ -1825,7 +1948,24 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
     return row;
 }
 
+// Classification of one mod's native binaries, cached per identifier. An installed mod's files only
+// change through install/reinstall/overwrite, all of which reload the list (and clear this cache).
+- (NSDictionary *)binaryReportForModEntry:(FNVModEntry *)entry {
+    NSString *key = entry.identifier.lowercaseString;
+    NSDictionary *cached = key ? self.binaryReportCache[key] : nil;
+    if (cached) return cached;
+    NSArray<NSString *> *provided = nil;
+    NSArray<NSString *> *unprovided = nil;
+    BOOL nativeDylib = NO;
+    FNVClassifyModBinaries([self modPathForEntry:entry], &provided, &unprovided, &nativeDylib);
+    NSDictionary *report = @{@"provided": provided ?: @[], @"unprovided": unprovided ?: @[],
+                             @"dylib": @(nativeDylib)};
+    if (key) self.binaryReportCache[key] = report;
+    return report;
+}
+
 - (void)reloadMods {
+    [self.binaryReportCache removeAllObjects];   // a mod's files may have just changed
     [self recomputeConflicts];
     [self rebuildFilteredIndices];
     [self.modsTable reloadData];
@@ -1939,6 +2079,156 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
     [self rebuildFilteredIndices];
     [self.pluginsTable reloadData];
     [self updateSummary];
+    [self startCompatibilityScan];
+}
+
+#pragma mark - Phase 3: FME script compatibility
+
+// Where FME writes the commands scripts called but the extension does not implement yet. It lives
+// with the port's other per-user state (see fme_set_dirs in fme_macbeth_shim.c), not under Data/.
+- (NSString *)fmeMissingTsvPath {
+    NSString *user = self.userDir.path;
+    if (user.length == 0) return nil;
+    return [[user stringByAppendingPathComponent:@"My Games"]
+        stringByAppendingPathComponent:[NSString stringWithFormat:@"%@/fme_missing.tsv",
+                                                                  self.gameDir ?: @"FalloutNV"]];
+}
+
+// Cache key for one plugin file: identity, content stamp, and fme_missing.tsv stamp so editing or
+// reinstalling a plugin — or finishing a game run that updates fme_missing.tsv — rescans it while a
+// mere reorder or toggle does not.
+- (NSString *)compatCacheKeyForPluginPath:(NSString *)path {
+    if (path.length == 0) return nil;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSDictionary *attributes = [fm attributesOfItemAtPath:path error:NULL];
+    if (!attributes) return [path.lowercaseString stringByAppendingString:@"|?"];
+    NSString *tsvPath = [self fmeMissingTsvPath];
+    NSDictionary *tsvAttr = tsvPath.length ? [fm attributesOfItemAtPath:tsvPath error:NULL] : nil;
+    unsigned long long tsvSize = tsvAttr ? tsvAttr.fileSize : 0;
+    long long tsvMtime = tsvAttr ? (long long)tsvAttr.fileModificationDate.timeIntervalSince1970 : 0;
+    return [NSString stringWithFormat:@"%@|%llu|%lld|%llu|%lld", path.lowercaseString,
+            attributes.fileSize, (long long)attributes.fileModificationDate.timeIntervalSince1970,
+            tsvSize, tsvMtime];
+}
+
+// The scan itself, as a pure function of its arguments: no `self`, no UI state, so it is safe on the
+// background queue. Returns nil when the file cannot be read (that result is never cached, so putting
+// the plugin in place is noticed on the next reload).
+static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSString *tsvPath) {
+    if (path.length == 0) return nil;
+    FmeMacbethCompat scan;
+    memset(&scan, 0, sizeof scan);
+    scan.status = FME_MACBETH_COMPAT_UNAVAILABLE;
+    if (!fme_macbeth_compat_scan_plugin(path.fileSystemRepresentation, &scan)) return nil;
+
+    // What the last run actually called and did not get: FME writes it at run time, per mod.
+    char lastRun[2048];
+    lastRun[0] = 0;
+    if (tsvPath.length > 0 && name.length > 0) {
+        fme_macbeth_compat_last_run(tsvPath.fileSystemRepresentation, name.UTF8String,
+                                    lastRun, sizeof lastRun);
+    }
+    return @{
+        @"status": @(scan.status),
+        @"scripts": @(scan.scripts),
+        @"commands": @(scan.commands),
+        @"calls": @(scan.calls),
+        @"missing": @(scan.missing),
+        @"missingCalls": @(scan.missing_calls),
+        @"report": scan.report[0] ? @(scan.report) : @"",
+        @"lastRun": lastRun[0] ? @(lastRun) : @"",
+        @"scanned": @YES,
+    };
+}
+
+// Foreground wrapper: cache hit, else scan and remember the verdict.
+- (NSDictionary *)compatEntryForPluginPath:(NSString *)path name:(NSString *)name {
+    NSString *key = [self compatCacheKeyForPluginPath:path];
+    NSDictionary *cached = key ? self.compatCache[key] : nil;
+    if (cached) return cached;
+    NSDictionary *entry = FNVScanPluginCompat(path, name, [self fmeMissingTsvPath]);
+    if (key && entry) self.compatCache[key] = entry;
+    return entry;
+}
+
+// Copies one cached verdict onto a row; cheap, so unchanged plugins stay instant on every reload.
+- (void)applyCompatEntry:(NSDictionary *)entry toRow:(FNVPluginRow *)row {
+    row.compatStatus = entry ? [entry[@"status"] integerValue] : FME_MACBETH_COMPAT_UNAVAILABLE;
+    row.compatScripts = [entry[@"scripts"] integerValue];
+    row.compatCommands = [entry[@"commands"] integerValue];
+    row.compatCalls = [entry[@"calls"] integerValue];
+    row.compatMissing = [entry[@"missing"] integerValue];
+    row.compatMissingCalls = [entry[@"missingCalls"] integerValue];
+    row.compatReport = entry[@"report"];
+    row.compatLastRun = entry[@"lastRun"];
+    row.compatScanned = [entry[@"scanned"] boolValue];
+}
+
+// Shows whatever is already cached (so a reorder never flickers back to "…") and scans the rest on
+// the serial background queue, applying the results on the main queue. A generation counter makes a
+// superseded batch a no-op, so a quick toggle cannot leave a stale verdict on screen.
+- (void)startCompatibilityScan {
+    if (self.closed || !fme_macbeth_compat_available()) return;
+
+    self.compatGeneration++;
+    NSUInteger generation = self.compatGeneration;
+
+    NSMutableArray<NSArray<NSString *> *> *pending = [NSMutableArray array];
+    NSMutableSet<NSString *> *queued = [NSMutableSet set];
+    for (FNVPluginRow *row in self.plugins) {
+        if (row.path.length == 0) continue;
+        NSString *key = [self compatCacheKeyForPluginPath:row.path];
+        NSDictionary *cached = key ? self.compatCache[key] : nil;
+        if (cached) {
+            [self applyCompatEntry:cached toRow:row];
+            continue;
+        }
+        // Several load-order entries can resolve to one file; scan it once.
+        NSString *dedupe = key ?: [NSString stringWithFormat:@"%@|%@", row.name ?: @"",
+                                                             row.path ?: @""];
+        if ([queued containsObject:dedupe]) continue;
+        [queued addObject:dedupe];
+        [pending addObject:@[row.name ?: @"", row.path ?: @"", key ?: @""]];
+    }
+    if (self.compatColumnAdded) [self.pluginsTable reloadData];
+    if (pending.count == 0) return;
+
+    // Everything the background queue needs is captured here: it never reads `self` off the main
+    // thread. The results come back as (key -> entry) and are cached on the main queue.
+    NSString *tsvPath = [self fmeMissingTsvPath] ?: @"";
+    NSArray<NSArray<NSString *> *> *jobs = pending;
+    __weak FNVModManagerWindow *weakSelf = self;
+    dispatch_async(self.compatQueue, ^{
+        NSMutableDictionary<NSString *, NSDictionary *> *scanned = [NSMutableDictionary dictionary];
+        NSMutableSet<NSString *> *failedKeys = [NSMutableSet set];
+        for (NSArray<NSString *> *job in jobs) {
+            NSDictionary *entry = FNVScanPluginCompat(job[1], job[0], tsvPath);
+            NSString *key = job[2].length ? job[2] : [NSString stringWithFormat:@"?%@", job[1]];
+            if (entry) scanned[key] = entry;
+            else [failedKeys addObject:key];
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            FNVModManagerWindow *mainSelf = weakSelf;
+            if (!mainSelf) return;
+            // A newer refresh superseded this batch: its results are already unwanted.
+            if (mainSelf.closed || generation != mainSelf.compatGeneration) return;
+            for (NSString *key in scanned) {
+                if (!key.length || [key hasPrefix:@"?"]) continue;
+                mainSelf.compatCache[key] = scanned[key];
+            }
+            for (FNVPluginRow *row in mainSelf.plugins) {
+                NSString *key = [mainSelf compatCacheKeyForPluginPath:row.path];
+                NSDictionary *entry = key ? mainSelf.compatCache[key] : nil;
+                if (entry) {
+                    [mainSelf applyCompatEntry:entry toRow:row];
+                } else if (key && [failedKeys containsObject:key]) {
+                    row.compatStatus = FME_MACBETH_COMPAT_UNAVAILABLE;
+                    row.compatScanned = YES;
+                }
+            }
+            if (mainSelf.compatColumnAdded) [mainSelf.pluginsTable reloadData];
+        });
+    });
 }
 
 - (FNVTes4Info *)pluginInfoForPath:(NSString *)path {
@@ -2055,6 +2345,15 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
 
     self.plugins = rows;
     [self.pluginInfoCache removeAllObjects];
+    // Phase 3: fresh rows start from whatever the compatibility cache already knows for their file,
+    // so moving a plugin up or down never re-reads it (startCompatibilityScan fills the gaps).
+    if (fme_macbeth_compat_available()) {
+        for (FNVPluginRow *row in self.plugins) {
+            NSString *key = [self compatCacheKeyForPluginPath:row.path];
+            NSDictionary *cached = key ? self.compatCache[key] : nil;
+            if (cached) [self applyCompatEntry:cached toRow:row];
+        }
+    }
     self.lootNotes = @{};   // stale once the discovered plugin set changes
     self.lootUserRules = [FNVPluginSorter loadUserRulesForGameDir:self.gameDir];
 }
@@ -2207,11 +2506,26 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
             return label;
         }
         // status
+        // Phase 3: classify the mod's native code once, so the badge reflects what can really load:
+        // x86 DLLs FME does not provide are a warning, FME-provided extender DLLs and native
+        // Data/FME/Plugins/*.dylib are a green "FME" badge, and pure asset mods show neither.
+        NSDictionary *binaryReport = [self binaryReportForModEntry:entry];
+        NSArray<NSString *> *providedDlls = binaryReport[@"provided"];
+        NSArray<NSString *> *unprovidedDlls = binaryReport[@"unprovided"];
+        BOOL hasNativeFmeDylib = [binaryReport[@"dylib"] boolValue];
+        BOOL fmeAvailable = fme_macbeth_compat_available() != 0;
+        BOOL hasUnprovided = unprovidedDlls.count > 0 || (!fmeAvailable && entry.hasX86Dll);
+        BOOL hasFmeNative = fmeAvailable && (providedDlls.count > 0 || hasNativeFmeDylib);
+
         NSMutableString *status = [NSMutableString string];
         if (entry.overwriteCount > 0 && entry.overwrittenCount > 0) [status appendString:@"◆ "];
         else if (entry.overwriteCount > 0) [status appendString:@"▲ "];
         else if (entry.overwrittenCount > 0) [status appendString:@"▼ "];
-        if (entry.hasX86Dll) [status appendString:@"⚠️ DLL"];
+        if (hasUnprovided) {
+            [status appendString:@"⚠️ DLL"];
+        } else if (hasFmeNative) {
+            [status appendString:@"✓ FME"];
+        }
         BOOL updateAvailable = entry.latestVersion.length > 0 &&
             [FNVNexusClient isRemoteVersion:entry.latestVersion newerThanLocal:entry.version];
         if (updateAvailable) {
@@ -2228,9 +2542,38 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
         }
         if (entry.overwriteCount) [tips addObject:[NSString stringWithFormat:@"Overwrites %ld file(s) from lower-priority mods", (long)entry.overwriteCount]];
         if (entry.overwrittenCount) [tips addObject:[NSString stringWithFormat:@"%ld file(s) are overridden by higher-priority mods", (long)entry.overwrittenCount]];
-        if (entry.hasX86Dll) [tips addObject:@"Contains Windows x86 .dll plugins that cannot load natively on Apple silicon"];
+        if (hasUnprovided) {
+            if (unprovidedDlls.count) {
+                [tips addObject:[NSString stringWithFormat:
+                    @"Windows x86 binaries that cannot load natively on Apple silicon:\n  %@",
+                    [unprovidedDlls componentsJoinedByString:@"\n  "]]];
+            } else {
+                [tips addObject:@"Contains Windows x86 .dll plugins that cannot load natively on Apple silicon"];
+            }
+            if (hasFmeNative) {
+                if (providedDlls.count) {
+                    [tips addObject:[NSString stringWithFormat:
+                        @"The other extender files are supplied natively by FME:\n  %@",
+                        [providedDlls componentsJoinedByString:@"\n  "]]];
+                }
+                if (hasNativeFmeDylib) {
+                    [tips addObject:@"Also ships a native ARM64 FME plugin under Data/FME/Plugins/."];
+                }
+            }
+        } else if (hasFmeNative) {
+            if (providedDlls.count) {
+                [tips addObject:[NSString stringWithFormat:
+                    @"These extender DLLs are supplied natively by FME, so they need no x86 loading:\n  %@",
+                    [providedDlls componentsJoinedByString:@"\n  "]]];
+            }
+            if (hasNativeFmeDylib) {
+                [tips addObject:@"Ships a native ARM64 FME plugin under Data/FME/Plugins/, which the "
+                                   @"extension loads directly."];
+            }
+        }
         label.toolTip = tips.count ? [tips componentsJoinedByString:@"\n"] : nil;
-        if (entry.hasX86Dll) label.textColor = NSColor.systemOrangeColor;
+        if (hasUnprovided) label.textColor = NSColor.systemOrangeColor;
+        else if (hasFmeNative) label.textColor = NSColor.systemGreenColor;
         return label;
     }
 
@@ -2278,10 +2621,68 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
         }
         return label;
     }
+    if ([identifier isEqualToString:@"compat"]) {
+        return [self compatibilityBadgeForPlugin:plugin];
+    }
     NSTextField *label = [NSTextField labelWithString:plugin.origin ?: @""];
     label.font = [NSFont systemFontOfSize:11];
     label.textColor = plugin.enabled ? NSColor.secondaryLabelColor : NSColor.tertiaryLabelColor;
     label.lineBreakMode = NSLineBreakByTruncatingTail;
+    return label;
+}
+
+// The 'compat' column: one crisp word per plugin, coloured by how much of what its scripts call the
+// extension can actually run. The tooltip carries the scanner's full report plus last run's misses.
+- (NSTextField *)compatibilityBadgeForPlugin:(FNVPluginRow *)plugin {
+    NSString *text = @"—";
+    NSColor *color = NSColor.tertiaryLabelColor;
+    switch (plugin.compatStatus) {
+    case FME_MACBETH_COMPAT_PLAIN:
+        text = @"Vanilla";
+        color = NSColor.tertiaryLabelColor;
+        break;
+    case FME_MACBETH_COMPAT_OK:
+        text = @"Ready";
+        color = NSColor.systemGreenColor;
+        break;
+    case FME_MACBETH_COMPAT_PARTIAL:
+        text = @"Partial";
+        color = NSColor.systemOrangeColor;
+        break;
+    case FME_MACBETH_COMPAT_NO:
+        text = @"Not yet";
+        color = NSColor.systemRedColor;
+        break;
+    case FME_MACBETH_COMPAT_UNAVAILABLE:
+    default:
+        // Either not scanned yet ("…") or missing/unreadable ("—").
+        text = (plugin.path.length && !plugin.compatScanned) ? @"…" : @"—";
+        color = NSColor.tertiaryLabelColor;
+        break;
+    }
+    NSMutableString *tip = [NSMutableString string];
+    if (plugin.compatStatus == FME_MACBETH_COMPAT_UNAVAILABLE) {
+        if (!plugin.path.length) {
+            [tip appendString:@"No plugin file found for this load-order entry, so there is nothing to scan."];
+        } else if (plugin.compatScanned) {
+            [tip appendString:@"Could not read this plugin's compiled scripts."];
+        } else {
+            [tip appendString:@"Scanning this plugin's compiled scripts…"];
+        }
+    } else if (plugin.compatReport.length) {
+        [tip appendString:plugin.compatReport];
+    }
+    if (plugin.compatLastRun.length) {
+        if (tip.length) [tip appendString:@"\n"];
+        [tip appendString:@"Called last run and not implemented yet:\n"];
+        [tip appendString:plugin.compatLastRun];
+    }
+
+    NSTextField *label = [NSTextField labelWithString:text];
+    label.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
+    label.textColor = plugin.enabled ? color : [color colorWithAlphaComponent:0.5];
+    label.lineBreakMode = NSLineBreakByTruncatingTail;
+    label.toolTip = tip.length ? tip : nil;
     return label;
 }
 
@@ -2457,6 +2858,39 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
     [alert runModal];
 }
 
+// Phase 3: the install-time warning now only fires for x86 binaries FME does not provide. A mod whose
+// DLLs are all extender components the native FME extension supplies (or that ships a native
+// Data/FME/Plugins/*.dylib) is stated as fine instead of being told it cannot run.
+- (void)reportInstalledBinariesForMod:(FNVModEntry *)entry {
+    NSString *root = [self modPathForEntry:entry];
+    NSArray<NSString *> *providedDlls = nil;
+    NSArray<NSString *> *unprovidedDlls = nil;
+    BOOL hasNativeFmeDylib = NO;
+    FNVClassifyModBinaries(root, &providedDlls, &unprovidedDlls, &hasNativeFmeDylib);
+
+    if (unprovidedDlls.count > 0) {
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = [NSString stringWithFormat:@"%@ ships Windows binaries", entry.name];
+        alert.informativeText = [NSString stringWithFormat:
+            @"This mod contains x86 binaries that cannot load natively on ARM64 macOS:\n  %@\n\n"
+            @"Its assets, .esp/.esm plugins and loose files still install and load normally.%@",
+            [unprovidedDlls componentsJoinedByString:@"\n  "],
+            providedDlls.count || hasNativeFmeDylib
+                ? @"\n\nThe rest of its native code is covered by the FNV-Mac-Extension."
+                : @""];
+        alert.alertStyle = NSAlertStyleInformational;
+        [alert addButtonWithTitle:@"OK"];
+        [alert runModal];
+        return;
+    }
+    // Nothing to warn about: the mod's native code is either covered by FME or not game code at all.
+    // Install stays frictionless; the mod list's green "✓ FME" badge is where this is surfaced.
+    if (!providedDlls.count && !hasNativeFmeDylib) return;
+    fprintf(stderr, "[modmgr] %s: native code covered by FME (%lu extender DLL(s)%s)\n",
+            entry.identifier.UTF8String, (unsigned long)providedDlls.count,
+            hasNativeFmeDylib ? ", native FME plugin" : "");
+}
+
 // Resolves <fileDependency file="..."> states for the FOMOD wizard:
 // - Active: provided by an enabled mod, the overwrite folder, or a loose file in gameRoot/Data
 // - Inactive: shipped by the archive/another disabled mod but not currently winning
@@ -2606,16 +3040,9 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
             [self.mods addObject:entry];
             self.modsById[identifier.lowercaseString] = entry;
 
-            if (hasDll) {
-                NSAlert *alert = [[NSAlert alloc] init];
-                alert.messageText = [NSString stringWithFormat:@"%@ ships Windows plugins", entry.name];
-                alert.informativeText = @"This mod contains x86 .dll files (NVSE/FOSE/OBSE/SKSE plugins or "
-                                        @"native code). Windows binaries cannot run natively on ARM64 macOS, "
-                                        @"but its assets, .esp/.esm plugins and loose files still load normally.";
-                alert.alertStyle = NSAlertStyleInformational;
-                [alert addButtonWithTitle:@"OK"];
-                [alert runModal];
-            }
+            // Only warn about native code that really cannot load; FME-provided extender DLLs and
+            // native Data/FME/Plugins/*.dylib are reported as ready instead.
+            [self reportInstalledBinariesForMod:entry];
 
             [fm removeItemAtPath:temp error:NULL];
             [self saveState];
@@ -2729,16 +3156,9 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
     [self.mods addObject:entry];
     self.modsById[identifier.lowercaseString] = entry;
 
-    if (hasDll) {
-        NSAlert *alert = [[NSAlert alloc] init];
-        alert.messageText = [NSString stringWithFormat:@"%@ ships Windows plugins", entry.name];
-        alert.informativeText = @"This mod contains x86 .dll files (NVSE/FOSE/OBSE/SKSE plugins or "
-                                @"native code). Windows binaries cannot run natively on ARM64 macOS, "
-                                @"but its assets, .esp/.esm plugins and loose files still load normally.";
-        alert.alertStyle = NSAlertStyleInformational;
-        [alert addButtonWithTitle:@"OK"];
-        [alert runModal];
-    }
+    // Only warn about native code that really cannot load; FME-provided extender DLLs and native
+    // Data/FME/Plugins/*.dylib are reported as ready instead.
+    [self reportInstalledBinariesForMod:entry];
 
     [fm removeItemAtPath:temp error:NULL];
     [self saveState];
@@ -3689,10 +4109,13 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
     scroll.borderType = NSBezelBorder;
 
     // Only cached, ARM64-compatible mods of a Nexus Collection can be installed in one click.
+    // Phase 3: an item the native FME extension stands in for counts as compatible too.
     NSMutableArray<FNVExternalModItem *> *importable = [NSMutableArray array];
     if ([report.sourceFormat isEqualToString:@"Nexus Collection"]) {
         for (FNVExternalModItem *item in report.items) {
-            if (item.compatibility == FNVModCompatCompatible && item.localArchivePath.length) {
+            BOOL compatible = item.compatibility == FNVModCompatCompatible ||
+                              item.compatibility == FNVModCompatProvidedByFme;
+            if (compatible && item.localArchivePath.length) {
                 [importable addObject:item];
             }
         }
@@ -4599,6 +5022,67 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
     if ([self storeUserRules:rules]) [self reloadAfterUserRuleChange];
 }
 
+#pragma mark Script compatibility report (Phase 3)
+
+// "Script Compatibility Report…": the plugin's full scan report plus what the last run actually
+// called and did not get, in a scrollable sheet with a Copy Report button.
+- (void)showCompatibilityReportClicked:(id)sender {
+    (void)sender;
+    FNVPluginRow *plugin = [self targetedPlugin];
+    if (!plugin) return;
+
+    // A row can be selected before the background scan reaches it: make sure its verdict exists.
+    if (!plugin.compatScanned && plugin.path.length) {
+        NSDictionary *entry = [self compatEntryForPluginPath:plugin.path name:plugin.name];
+        [self applyCompatEntry:entry toRow:plugin];
+    }
+
+    NSString *headline = @"Unavailable";
+    switch (plugin.compatStatus) {
+    case FME_MACBETH_COMPAT_PLAIN: headline = @"Vanilla — no script-extender commands"; break;
+    case FME_MACBETH_COMPAT_OK: headline = @"Ready — every extender command is implemented"; break;
+    case FME_MACBETH_COMPAT_PARTIAL: headline = @"Partial — some extender commands are missing"; break;
+    case FME_MACBETH_COMPAT_NO: headline = @"Not yet — most extender commands are missing"; break;
+    case FME_MACBETH_COMPAT_UNAVAILABLE:
+    default: headline = plugin.path.length ? @"Not scanned" : @"Plugin file not found"; break;
+    }
+
+    NSMutableString *text = [NSMutableString string];
+    [text appendFormat:@"%@\n%@\n\n", plugin.name ?: @"", headline];
+    if (plugin.compatReport.length) [text appendString:plugin.compatReport];
+    if (plugin.compatLastRun.length) {
+        [text appendString:@"\nCalled last run and not implemented yet:\n"];
+        [text appendString:plugin.compatLastRun];
+    }
+    if (plugin.compatReport.length == 0 && plugin.compatLastRun.length == 0) {
+        [text appendString:plugin.path.length
+            ? @"No compiled scripts to analyse, or the file could not be read.\n"
+            : @"This load-order entry has no plugin file (it is listed in plugins.txt but missing).\n"];
+    }
+    [text appendFormat:@"\nPlugin file: %@\n", plugin.path.length ? plugin.path : @"(not found)"];
+    NSString *tsv = [self fmeMissingTsvPath];
+    if (tsv.length) [text appendFormat:@"Run-time misses: %@\n", tsv];
+
+    NSTextView *textView = [self monospacedTextView:text frame:NSMakeRect(0, 0, 620, 380)];
+    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 620, 380)];
+    scroll.hasVerticalScroller = YES;
+    scroll.documentView = textView;
+    scroll.borderType = NSBezelBorder;
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = [NSString stringWithFormat:@"Script compatibility — %@", plugin.name ?: @""];
+    alert.informativeText = @"What this plugin's compiled scripts call, and whether the native "
+                            @"FNV-Mac-Extension implements it.";
+    alert.accessoryView = scroll;
+    [alert addButtonWithTitle:@"Close"];
+    [alert addButtonWithTitle:@"Copy Report"];
+    if ([alert runModal] == NSAlertSecondButtonReturn) {
+        NSPasteboard *pasteboard = NSPasteboard.generalPasteboard;
+        [pasteboard clearContents];
+        [pasteboard setString:text forType:NSPasteboardTypeString];
+    }
+}
+
 - (void)addManualPluginClicked:(id)sender {
     (void)sender;
     NSAlert *alert = [[NSAlert alloc] init];
@@ -4713,6 +5197,16 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
     groupItem.tag = 111;
     groupItem.target = self;
     [menu addItemWithTitle:@"Clear LOOT User Rules" action:@selector(clearLootUserRulesClicked:) keyEquivalent:@""].target = self;
+    // Phase 3: the scanner's full verdict only exists where the extension can scan (FNV + FME).
+    if (fme_macbeth_compat_available()) {
+        [menu addItem:[NSMenuItem separatorItem]];
+        NSMenuItem *compatItem =
+            [menu addItemWithTitle:@"Script Compatibility Report…"
+                            action:@selector(showCompatibilityReportClicked:)
+                     keyEquivalent:@""];
+        compatItem.tag = 112;
+        compatItem.target = self;
+    }
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"Remove Manual Entry" action:@selector(removeManualPluginClicked:) keyEquivalent:@""].target = self;
     return menu;
@@ -5009,6 +5503,7 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
         if (item.tag == 101) item.enabled = (entry != nil) && !entry.isSeparator && entry.nexusModId > 0;
         if (item.tag == 102) item.enabled = (entry != nil) && !entry.isSeparator;
         if (item.tag == 110 || item.tag == 111) item.enabled = (plugin != nil) && !plugin.pinned;
+        if (item.tag == 112) item.enabled = (plugin != nil);
     }
 }
 

@@ -35,6 +35,27 @@ Work on a separate analysis project so earlier evidence remains available.
    python3 tools/game_inputs.py pack --generated /private/generated --exe /private/FalloutNV.exe --generator tools/translate/emit.py --out /private/fnv-game-inputs.zip
    ```
 
+   `--hooks <path>` (repeatable) adds declarative hooks from a `hooks.txt` file — one
+   `<hex addr> <C body>` per line, `#` comments — to the corresponding guest
+   instructions, and `--hook-gate <expr>` guards them with
+   `if (__builtin_expect(<expr>, 0))`. Hook bodies use the `hooks.txt` dialect
+   (`R_EAX`, `c->ecx`, `rd32(addr)`, `goto L_<hex>;`, `return;`), every register is
+   spilled around them, and translation fails closed if a hook address or `goto`
+   target is not emitted. Translation units that carry a hook include
+   `fme_hook_rt.h`; all other TUs are byte-identical to a run without hooks.
+
+   Fallout: New Vegas translations are generated with the hooks the native script
+   extension needs:
+
+   ```sh
+   --hooks upstream/fme/hooks.txt \
+   --hooks upstream/recomp/host/fme_shim/fnv_host_hooks.txt \
+   --hook-gate host_fme_hooks_enabled
+   ```
+
+   The gate is `fme_macbeth_shim.c`'s flag, which the extension raises only once it
+   has installed itself; with the extension off every gated block is dead code.
+
 4. Use `startup.yml` for strict native execution, a separate optional Mac
    discovery reference and selected original-x86 differential comparisons.
    Optional `--fixtures` on the pack command adds a small diagnostic caller-state

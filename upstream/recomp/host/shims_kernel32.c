@@ -8,6 +8,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "host.h"
+#include "fme_macbeth_shim.h"   // fme_macbeth_thread_bind: FME follows the guest thread per host thread
 
 const char *host_saved_cmdline;
 _Thread_local uint32_t host_last_error;
@@ -99,6 +100,9 @@ void host_thread_init(CPU *c, uint32_t stack_size) {
     { uint16_t fcw = 0x037Fu; uint32_t mxcsr = 0x1F80u; memcpy(c->r + 4256, &fcw, 2); memcpy(c->r + 4244, &mxcsr, 4); }
     if (!teb_main) teb_main = teb;
     tls_register_teb(teb);
+    // The native script extension (upstream/fme/) keeps a per-thread CPU + TEB record, exactly as its
+    // own runtime would; hand it the thread that is about to enter guest code.
+    fme_macbeth_thread_bind(c, teb, G32(teb + 0x24));
 }
 
 // ---- shims -----------------------------------------------------------------------------------
@@ -286,23 +290,37 @@ SHIM(HeapSize_) { RET(c, gsize(ARG(c, 2)), 3); }
 #define MAXRES 4096
 static struct { uint32_t lo, hi; } res[MAXRES];
 static int nres;
+static int base_reserved;
 static int overlaps(uint32_t lo, uint32_t hi) {
     for (int i = 0; i < nres; i++) if (lo < res[i].hi && res[i].lo < hi) return i;
     return -1;
 }
 static void reserve(uint32_t lo, uint32_t hi) { if (nres < MAXRES) { res[nres].lo = lo; res[nres].hi = hi; nres++; } }
+static void ensure_base_reserved(void) {
+    if (!base_reserved && host_image_base) {
+        base_reserved = 1;
+        reserve(0, 0x10000);
+        reserve(host_image_base, host_image_base + G32(host_image_base + G32(host_image_base + 0x3C) + 24 + 56));
+    }
+}
 #include <pthread.h>
 static pthread_mutex_t va_lk = PTHREAD_MUTEX_INITIALIZER;
 int gheap_reserve_fixed(uint32_t lo,uint32_t hi);
+int host_vm_reserve_fixed(uint32_t lo, uint32_t hi) {
+    if (lo >= hi) return 0;
+    pthread_mutex_lock(&va_lk);
+    ensure_base_reserved();
+    int ok = overlaps(lo, hi) < 0 && nres < MAXRES && gheap_reserve_fixed(lo, hi);
+    if (ok) reserve(lo, hi);
+    pthread_mutex_unlock(&va_lk);
+    return ok;
+}
 static void VirtualAlloc_locked(CPU *c);
 SHIM(VirtualAlloc_) { pthread_mutex_lock(&va_lk); VirtualAlloc_locked(c); pthread_mutex_unlock(&va_lk); }
 static void VirtualAlloc_locked(CPU *c) {
     uint32_t a = ARG(c, 0), n = ARG(c, 1), type = ARG(c, 2);
     if(!n || (uint64_t)a+n>0x100000000ull || !(type&0x3000)){last_error=87;RET(c,0,4);return;}
-    if (!nres) {    // first call: the image and the low 64 KB are taken
-        reserve(0, 0x10000);
-        reserve(host_image_base, host_image_base + G32(host_image_base + G32(host_image_base + 0x3C) + 24 + 56));
-    }
+    ensure_base_reserved();
     uint64_t end=((uint64_t)a+n+4095)&~4095ull;
     if(end>0xffffffffu || n>0xeffff000u){last_error=87;RET(c,0,4);return;}
     if (!a) { if(nres==MAXRES){last_error=8;RET(c,0,4);return;}uint32_t p = gpages(n); reserve(p, p + ((n + 0xFFF) & ~0xFFFu)); RET(c, p, 4); return; }

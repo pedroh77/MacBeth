@@ -50,6 +50,9 @@ typedef NS_ENUM(NSInteger, FNVModCompatStatus) {
     FNVModCompatCompatible = 0,
     FNVModCompatWarningX86Dll = 1,        // ships a Windows x86 DLL / script extender / injector
     FNVModCompatWarningPatchOrTool = 2,   // binary patch or external tool required
+    // Ships native code that the FNV-Mac-Extension already supplies itself (xNVSE, MCM, UIO, or a
+    // native Data/FME/Plugins/*.dylib). Only produced when fme_macbeth_compat_available() is set.
+    FNVModCompatProvidedByFme = 3,
 };
 
 // One mod of an external list, with its ARM64 verdict.
@@ -65,6 +68,9 @@ typedef NS_ENUM(NSInteger, FNVModCompatStatus) {
 @property (nonatomic, copy) NSString *localArchivePath;       // non-empty when already cached locally
 @property (nonatomic) FNVModCompatStatus compatibility;
 @property (nonatomic, copy) NSString *compatReason;
+// Set when the verdict rests on the native FNV-Mac-Extension standing in for the mod's DLLs: the
+// report text then says so instead of implying the mod cannot run.
+@property (nonatomic) BOOL providedByFme;
 @end
 
 // The whole inspected list.

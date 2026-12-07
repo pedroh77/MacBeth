@@ -329,7 +329,7 @@ On MacBooks with a camera housing (notch), the app opts out of macOS's compatibi
   * **`LSFG 3.1 2x (Perf)` / `LSFG 3.1 2x (Quality)`**: optional third-party mode using `libLSFGBridge.dylib` (`lsfg-metal`) and your own `Lossless.dll` from Steam (auto-detected from `~/Library/Application Support/MacBeth/LosslessScaling/Lossless.dll` via `./quick-install.sh --download-lossless`, or chosen with `DLL…`).
 * **Field of View:** Presets `Original (75° / 55°)`, `Expanded (90° / 60°)`, `Wide (100° / 65°)`, `Custom`, or `Keep FALLOUT.INI`, synchronized with **World FOV** (`75°–105°`, `fDefaultWorldFOV`) and **1st-Person FOV** (`55°–75°`, `fDefault1stPersonFOV`).
 * **Window / Mouse:** Display Mode (`Fullscreen`, opt-in `Borderless Fullscreen`, or `Windowed`), Vertical Sync, and Disable macOS mouse acceleration toggle (on by default).
-* **NVSE mode (experimental, Fallout: New Vegas only):** Off by default. Enables a built-in native script-extender subset (no x86 DLL loader) for pure-script mods; **Sprint Mod** is confirmed working, alongside initial work on **The Mod Configuration Menu (MCM 1.5)** (clean-room native support, no `MCM.dll` required) and **Project Nevada**. Can also be toggled via `FNV_SCRIPT_EXT=1` / `0`.
+* **NVSE mode (experimental, Fallout: New Vegas only):** Off by default. Enables the built-in native script extension (no x86 DLL loader) for pure-script mods. By default this is the vendored [FNV-Mac-Extension](https://github.com/bmbowdish/FNV-Mac-Extension) (`upstream/fme/`: NVSE, JIP LN NVSE and JohnnyGuitar NVSE commands, the NVSE script language and compiler, a co-save, and an API for native arm64 plugins in `Data/FME/Plugins/`); build with `--legacy-script-ext` for the older `script_ext.c` subset instead. Can also be toggled via `FNV_SCRIPT_EXT=1` / `0`.
 * **Environment overrides:** `FNV_PRESET=keep|low|medium|high|ultra`, `FNV_RENDER_SCALE=50..100`, `FNV_UPSCALER=temporal|metalfx|bilinear`, `FNV_AA=off|smaa|fxaa|msaa2x|msaa4x|msaa8x`, `FNV_SHARPNESS=0..3`, `FNV_SCENE_GTAO=0..2`, `FNV_SCENE_TONEMAP=0..2`, `FNV_SCENE_BLOOM=0|1`, `FNV_SCENE_GODRAYS=0|1`, `FNV_SCENE_CONTACT_SHADOWS=0|1`, `FNV_SCENE_DOF=0|1`, `FNV_MAX_FPS=0|60|80|90|120`, `FNV_NO_TICKFIX=1`, `FNV_LSFG=0|1|2|3|4|5`, `FNV_APPLE_FG_ENGINE=auto|ane|metalfx|vision`, `FNV_RENDERER=mtld3d|legacy`, `FNV_MTLD3D_CACHE_DIR`, `FNV_RECORD=<file.mov>`, `FNV_RECORD_SIZE=WxH`, `LSFG_DLL`, `LSFG_BRIDGE_DYLIB`, `FNV_FOV=75..105`, `FNV_1ST_PERSON_FOV=55..75`, `FNV_MOUSE_ACCEL=0|1`, `FNV_SCRIPT_EXT=0|1`, `FNV_WINDOWED=1`, `FNV_BORDERLESS=1`, `FNV_NOVSYNC=1`, `FNV_OUTPUT_WIDTH`/`FNV_OUTPUT_HEIGHT`, `FNV_SKIP_LAUNCHER=1`, `FNV_STEAM_NO_OVERLAY=1`, `FNV_STEAM_DISABLE=1`, `FNV_USER_DIR`, `FNV_ROOT`.
 
 ### Skyrim (`OptionsSkyrim.m`)
@@ -425,7 +425,8 @@ If you only installed Apple Command Line Tools (`sudo rm -rf /Library/Developer/
 
 ```sh
 # Compile host-only check for any target (no game files required)
-python3 tools/build.py host-check --game fnv
+python3 tools/build.py host-check --game fnv        # native FNV-Mac-Extension (WITH_FME, default)
+python3 tools/build.py host-check --game fnv --legacy-script-ext   # older script_ext.c shim
 python3 tools/build.py host-check --game fallout3
 python3 tools/build.py host-check --game skyrim
 python3 tools/build.py host-check --game oblivion
@@ -450,6 +451,15 @@ python3 tests/fomod_parser_test.py     # FOMOD ModuleConfig/info parser, depende
 python3 tests/plugin_sorter_test.py    # TES4 header parsing, LOOT v0.26 masterlist, topological sort
 python3 tests/nexus_client_test.py     # nxm:// parsing, API key store, JSON parsers, nexus.json permissions
 python3 tests/modlist_io_test.py       # .macbethlist.json schema, SHA-256 scan, Wabbajack/Collection inspector
+python3 tests/vfs_resolve_test.py      # Data/-relative VFS helpers the script extension calls
+python3 tests/fme_binary_classify_test.py  # x86 DLL vs FME-provided extender DLL vs Data/FME/Plugins/*.dylib
+
+# Script extension (does not apply to Fallout 3 / Oblivion / Skyrim)
+python3 tests/fme_shim_test.py         # MacBeth <-> FNV-Mac-Extension bridge: register file, x87 pop, host fns
+python3 tests/fme_compat_bridge_test.py  # in-process plugin compatibility scans (all four verdicts) + last-run
+python3 tests/input_tap_buffered_test.py  # script taps seen by GetDeviceState and the buffered queue
+python3 tests/script_ext_patch_test.py    # ScriptCommands relocation patching (legacy and FME profiles)
+python3 tests/emit_hooks_test.py          # hooks.txt expansion in tools/translate/emit.py
 ```
 
 The mtld3d dylib itself is built by the [`Build mtld3d Native Dylib`](.github/workflows/build-mtld3d.yml) workflow (arm64 runner, Rust stable): it clones `pedroh77/mtld3d` (`feat/native-d3d-port`) at the pinned commit, builds with `MACOSX_DEPLOYMENT_TARGET=14.0`, verifies the exported C symbols (`Direct3DCreate9`, `Direct3DCreate9Ex`, `mtld3d_set_present_hook`, `mtld3d_set_scene_color_capture_enabled`, `mtld3d_get_present_scene_color`) and the `minos 14.0` load command, and attaches `libmtld3d-macos-arm64.dylib` plus its `.sha256` to a GitHub release.
@@ -458,7 +468,8 @@ The mtld3d dylib itself is built by the [`Build mtld3d Native Dylib`](.github/wo
 
 * `quick-install.sh` — Interactive & CLI builder/packager for all four games (`--game fnv|fallout3|skyrim|oblivion`), including the mtld3d dylib download/verification and `--no-mtld3d` / `--mtld3d-dylib` overrides.
 * `macos/` — AppKit/Metal window & input host (`FNVApp.m`), modular Options launchers (`FNVOptions.h`, `OptionsFallout.m`, `OptionsSkyrim.m`, `OptionsOblivion.m`), the shared present/post-process hook (`FNVPostProcess.h`, `FNVPostProcess.m`: SMAA/FXAA, MetalFX Spatial/Temporal, **CAS**, LSFG 3.1, hardware recording), **native Metal ReShade** (`FNVReShade.{h,m}`, `FNVReShadeBridge.h`), 2×/4× Frame Generation (`FNVLSFG.h`, `FNVLSFG.m`, and the native engines in `FNVAppleFG.h`, `FNVAppleFG.m` — ANE Performance + MetalFX Quality · GPU), native audio/XAudio2 mixers (`FNVAudioMixer.c`, `FNVXAudioMixer.c`), AVFoundation video (`FNVNativeVideo.m`), `GameController` gamepad bridge (`FNVPad.c`), Steam Overlay launcher (`FNVSteamLauncher.c`), the **native mod manager** (`FNVModManager.{h,m}`, `FNVFomodInstaller.{h,m}`, `FNVPluginSorter.{h,m}`, `FNVNexusClient.{h,m}`, `FNVModlistIO.{h,m}`), and app icons (`Assets/`).
-* `upstream/recomp/` — Static recompiler runtime (`rt_dispatch.c`, `rt_tickfix.h`), **the mtld3d bridge (`host/d3d9_mtld3d.c`) and 3D camera extractor (`host/scene_camera.{c,h}` for FO3/FNV/Oblivion/Skyrim) plus the legacy D3D9 → Metal renderer & SM 1–3 translator (`host/d3d9.c`, `host/d3d9_metal.m`, `host/d3dx9.c`, `host/sm2msl.c`)**, Win32/COM/DirectSound/XAudio2/GFWL/Steam/Winsock shims (`host/shims_*.c`, `host/dsound.c`, `host/xaudio2.c`), and Unicorn fallback (`host/fallback.c`).
+* `upstream/fme/` — The vendored [FNV-Mac-Extension](https://github.com/bmbowdish/FNV-Mac-Extension) script extension (GPL-3.0-or-later, see its `UPSTREAM.md`): NVSE/JIP/JohnnyGuitar script commands, the NVSE language compiler, a co-save, and the native-plugin API. It is built for Fallout: New Vegas only, and is what `--legacy-script-ext` opts out of.
+* `upstream/recomp/` — Static recompiler runtime (`rt_dispatch.c`, `rt_tickfix.h`), **the mtld3d bridge (`host/d3d9_mtld3d.c`) and 3D camera extractor (`host/scene_camera.{c,h}` for FO3/FNV/Oblivion/Skyrim) plus the legacy D3D9 → Metal renderer & SM 1–3 translator (`host/d3d9.c`, `host/d3d9_metal.m`, `host/d3dx9.c`, `host/sm2msl.c`)**, Win32/COM/DirectSound/XAudio2/GFWL/Steam/Winsock shims (`host/shims_*.c`, `host/dsound.c`, `host/xaudio2.c`), the script extension's isolated runtime view (`host/fme_shim/`, `host/fme_macbeth_shim.{h,c}`), and Unicorn fallback (`host/fallback.c`).
 * `patches/mtld3d/` — Pinned patch series applied on top of `athei/mtld3d` PR #1276 (shader-cache relocation, macOS 14 `setMathMode:` guard, optional C present hook) plus the rebuild recipe.
 * `tools/` — Apple Clang bundle builder & icon/codec helpers (`build.py`, `app_icon.py`, `build_codecs.py`, `game_inputs.py`), opt-in Steam Play / Steam Cloud manager (`steam_play.py`), P-code → C translator (`tools/translate/emit.py`), Ghidra scripts (`tools/ghidra/*.java`), the Oblivion SteamStub helper (`tools/steamless/OblivionUnpack.cs`), and profiling harness (`tools/bench/`).
 * `symbols/` — Precomputed function & jump-table symbol maps (`fallout3/`, `fallout3-steam/`, `fnv/`, `fnv-steam/`, `skyrim/`, `oblivion-steam/`, `oblivion-gog/`).
@@ -470,6 +481,7 @@ The mtld3d dylib itself is built by the [`Build mtld3d Native Dylib`](.github/wo
 ## Credits
 
 * **[mtld3d](https://github.com/athei/mtld3d)** (by **[athei](https://github.com/athei)**, native macOS library build from PR [#1276](https://github.com/athei/mtld3d/pull/1276) by **kanapitsas**) — the **Direct3D 9 → Metal backend that replaced our own renderer** as the default: D3D9/D3D9Ex device and format coverage, SM 1–3 + fixed-function translation, disk shader cache, and hardware MSAA 2×/4×/8×. Bundled as a prebuilt `libmtld3d.dylib` built from the pinned commit + patch series in `patches/mtld3d/` (Zlib license).
+* **[FNV-Mac-Extension](https://github.com/bmbowdish/FNV-Mac-Extension)** (by **bmbowdish**) — The native replacement for the New Vegas Script Extender that this port builds in by default: NVSE/JIP LN NVSE/JohnnyGuitar NVSE script commands, the NVSE script language compiler, a co-save and a native plugin API (GPL-3.0-or-later; vendored unmodified apart from two `#ifdef MACBETH_HOST` x87 reads, in `upstream/fme/`).
 * **[Fallout-NV-MacOS](https://github.com/thetheoryofR/Fallout-NV-MacOS)** (by **thetheoryofR**) — Original x86→C/ARM64 static recompiler, legacy D3D9→Metal renderer, Win32/COM host, and Unicorn fallback (MIT license in `upstream/LICENSE`).
 * **[FNV-iOS-Shim](https://github.com/arjuk95-dot/FNV-iOS-Shim)** (by **arjuk95-dot**) — Native audio mixer (`AVAudioEngine`), Ogg/Vorbis bridge, `AVFoundation` video, DirectShow pull-source, and heap/texture/sync fixes.
 * **[macIV](https://github.com/tanmayisdumb/macIV)** — App bundle packaging and `quick-install.sh` UX inspiration.

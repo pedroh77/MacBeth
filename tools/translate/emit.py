@@ -9,6 +9,7 @@ outdir/emit_report.json (which functions were skipped and why).
 import argparse
 import json
 import os
+import re
 import sys
 from collections import Counter
 
@@ -40,12 +41,26 @@ class Unsupported(Exception):
     pass
 
 
+class HookError(Exception):
+    """A declarative hook (hooks.txt) could not be emitted; never degrade silently."""
+    pass
+
+
 def hx(v):
     return format(v, "x")
 
 
 # x86 registers kept in C locals (fast path): the 8 GPRs (offsets 0..31) and the flag bytes.
 GPR_NAMES = ["eax", "ecx", "edx", "ebx", "esp", "ebp", "esi", "edi"]
+GPR_OFFS = {g: 4 * i for i, g in enumerate(GPR_NAMES)}
+
+# hooks.txt dialect: R_EAX / c->eax / `goto L_<hex>;` / `return;`. String literals are opaque.
+_HOOK_LITERAL = re.compile(r'("(?:\\.|[^"\\])*"|\'(?:\\.|[^\'\\])*\')')
+_HOOK_RREG = re.compile(r"\bR_(eax|ecx|edx|ebx|esp|ebp|esi|edi)\b", re.I)
+_HOOK_CREG = re.compile(r"\bc\s*->\s*(eax|ecx|edx|ebx|esp|ebp|esi|edi)\b", re.I)
+_HOOK_RETURN = re.compile(r"\breturn\s*;")
+_HOOK_GOTO = re.compile(r"\bgoto\s+L_([0-9A-Fa-f]+)\s*;")
+
 FLAG_OFFS = {512: "fCF", 514: "fPF", 516: "fAF", 518: "fZF", 519: "fSF", 522: "fDF", 523: "fOF"}
 ST_OFFS = {4352 + 16 * i: f"st{i}" for i in range(8)}      # x87 stack, carried as doubles
 ST_NAMES = list(ST_OFFS.values())
@@ -53,6 +68,27 @@ X87_ABI = False   # --x87-abi: carry only ST0/ST1 across calls (measured SLOWER:
 FLOAT_OPS = {"COPY", "LOAD", "STORE", "FLOAT_ADD", "FLOAT_SUB", "FLOAT_MULT", "FLOAT_DIV", "FLOAT_EQUAL",
              "FLOAT_NOTEQUAL", "FLOAT_LESS", "FLOAT_LESSEQUAL", "FLOAT_NAN", "FLOAT_NEG", "FLOAT_ABS",
              "FLOAT_SQRT", "INT2FLOAT", "FLOAT2FLOAT", "TRUNC", "ROUND", "FLOAT_CEIL", "FLOAT_FLOOR"}
+
+
+def load_hooks(paths):
+    """Parse hooks.txt files: '<hex addr> <C body>' per line, '#' comments, order preserved."""
+    hooks = {}
+    for path in paths:
+        with open(path) as f:
+            for lineno, line in enumerate(f, 1):
+                s = line.strip()
+                if not s or s.startswith("#"):
+                    continue
+                parts = s.split(None, 1)
+                if len(parts) != 2:
+                    raise HookError(f"{path}:{lineno}: expected '<hex addr> <C body>', got {s!r}")
+                addr, body = parts
+                try:
+                    a = int(addr[2:] if addr.lower().startswith("0x") else addr, 16)
+                except ValueError:
+                    raise HookError(f"{path}:{lineno}: bad hook address {addr!r}") from None
+                hooks.setdefault(a, []).append(body.strip())
+    return hooks
 
 
 def f80_to_hexfloat(b):
@@ -79,6 +115,9 @@ class FnEmitter:
     extras = {}         # function entry -> [secondary entry addresses] (FixEntries.java)
     jump_targets = set()  # addresses entered by a jump from another function (pass 1)
     userops = []        # CALLOTHER index -> name (from <in>.userops.json)
+    hooks = {}          # guest address -> [C body] from --hooks hooks.txt files
+    hook_gate = None    # --hook-gate: C expression guarding every emitted hook
+    hooked = set()      # hook addresses emitted inside a translation unit
 
     def __init__(self, fn):
         self.fn = fn
@@ -86,6 +125,13 @@ class FnEmitter:
         self.addrs = {i["a"] for i in fn["insns"]}
         self.ulocal, self.umap, self.usize = self.layout_uniques(fn)
         self.gw, self.gr = set(), set()          # cached registers written / read
+        self.hook_addrs = sorted(a for a in self.addrs if a in self.hooks)
+        self.hooked_here = []
+        if self.hook_addrs:
+            # a hook reads and writes arbitrary registers through c->r: keep all 8 GPRs in
+            # locals so SAVE_REGS / LOAD_REGS spill and reload them around the hook
+            self.gr.update(GPR_NAMES)
+            self.gw.update(GPR_NAMES)
         # stack accesses (thread-private) skip the x86 memory-ordering fences: ESP-based always,
         # EBP-based only when the function sets EBP up as its frame pointer
         ins0 = sorted(fn["insns"], key=lambda i: i["a"])[:3]
@@ -241,6 +287,46 @@ class FnEmitter:
     def save_all(self):
         # a jump (not a call) into other code: the x87 stack may be deep there, so carry all of it
         return "SAVE_ALL;"
+
+    # ---- declarative hooks (hooks.txt) ---------------------------------------------------------
+    def translate_hook(self, body):
+        """Translate one hooks.txt body into C; string/char literals are left untouched."""
+        out = []
+        for k, part in enumerate(_HOOK_LITERAL.split(body)):
+            if k % 2:                      # a literal, verbatim
+                out.append(part)
+                continue
+            part = _HOOK_CREG.sub(lambda m: f"RT_HREG(c, {GPR_OFFS[m.group(1).lower()]})", part)
+            part = _HOOK_RREG.sub(lambda m: m.group(1).lower(), part)
+            part = _HOOK_GOTO.sub(self.hook_goto, part)
+            part = _HOOK_RETURN.sub("{ " + self.ret_epilogue() + " }", part)
+            out.append(part)
+        return "".join(out)
+
+    def hook_goto(self, m):
+        """Normalize `goto L_<hex>;` to the emitter's label spelling; target must be local."""
+        t = int(m.group(1), 16)
+        if t not in self.addrs:
+            raise HookError(f"hook goto target 0x{hx(t)} is not an instruction of function "
+                            f"g_{hx(self.fn['entry'])}")
+        return f"goto L_{hx(t)};"
+
+    def ret_epilogue(self):
+        """The function's own RETURN epilogue, for an early `return;` inside a hook."""
+        return "X87_RET;" + self.flag_store(self.producers.get(self.fn["entry"], 0)) + self.save() + "return;"
+
+    def hook_block(self, a):
+        """The gated hook for instruction address a, as one C block (cold path)."""
+        inner = []
+        for body in self.hooks[a]:
+            inner.extend(self.translate_hook(body).splitlines())
+        head = (f"if (__builtin_expect({self.hook_gate}, 0)) {{ SAVE_REGS; {{" if self.hook_gate
+                else "{ SAVE_REGS; {")
+        lines = [f"  /* hooks.txt @ 0x{hx(a)} */", f"  {head}"]
+        lines.extend("    " + ln for ln in inner)
+        lines.append("  } }" + ("" if self.hook_gate else ""))
+        self.hooked_here.append(a)
+        return "\n".join(lines)
 
     # ---- one op --------------------------------------------------------------------------------
     def is_stack_addr(self, v):
@@ -574,6 +660,8 @@ class FnEmitter:
             else:
                 opl = [self.op(insn, j, o) for j, o in enumerate(insn["ops"])]
             body.append(f"L_{hx(a)}: /* {insn['m']} */")
+            if a in self.hook_addrs:
+                body.append(self.hook_block(a))
             if any(v and v[0] == "register" and v[1] <= FPUSW < v[1] + v[2] for o in insn["ops"] for v in o[2]):
                 body.append("  SYNC_FPUSW(R);")
             if mn in X87_RESET:
@@ -653,6 +741,7 @@ class FnEmitter:
         name = f"g_{hx(e0)}"
         extra = [x for x in self.extras.get(e0, []) if x in self.addrs and x != e0 and x not in self.primary_entries]
         self.extra_emitted = extra
+        FnEmitter.hooked.update(self.hooked_here)
         if not extra:
             return name, (f"/* {fn['name']} */\n{macros}void {name}(CPU *c){{uint8_t *R=c->r;{decl}RT_ENTER(0x{hx(e0)}u);LOAD_ENTRY;{entry_flags}\n"
                           + "\n".join(body) + f"\n}}\n{undef}")
@@ -722,9 +811,18 @@ def main():
     ap.add_argument("--per-tu", type=int, default=400)
     ap.add_argument("--extra", help="extra_entries.json from FixEntries.java")
     ap.add_argument("--x87-abi", action="store_true", help="carry only ST0/ST1 across calls (experimental, slower)")
+    ap.add_argument("--hooks", action="append", default=[], metavar="PATH",
+                    help="declarative hook list: '<hex addr> <C body>' per line (repeatable)")
+    ap.add_argument("--hook-gate", default=None, metavar="EXPR",
+                    help="C expression guarding every emitted hook (e.g. host_fme_hooks_enabled)")
     args = ap.parse_args()
     global X87_ABI
     X87_ABI = args.x87_abi
+    try:
+        FnEmitter.hooks = load_hooks(args.hooks)
+    except HookError as e:
+        sys.exit(f"emit.py: {e}")
+    FnEmitter.hook_gate = args.hook_gate
     os.makedirs(args.outdir, exist_ok=True)
 
     up = args.inp + ".userops.json"
@@ -782,16 +880,20 @@ def main():
     tu, tu_idx, chunk = [], 0, []
     chunk_key = None
     refs = set()
+    chunk_hooked = False
 
     def flush():
-        nonlocal tu_idx, chunk, refs
+        nonlocal tu_idx, chunk, refs, chunk_hooked
         if not chunk:
             return
-        text = ('#include "rt.h"\n#pragma clang diagnostic ignored "-Wunused-label"\n'
+        # only TUs that actually carry a hook include fme_hook_rt.h, so the object cache key of
+        # every other translation unit stays byte-identical
+        inc = '#include "rt.h"\n' + ('#include "fme_hook_rt.h"\n' if chunk_hooked else '')
+        text = (inc + '#pragma clang diagnostic ignored "-Wunused-label"\n'
                 + "".join(f"void g_{hx(t)}(CPU *);\n" for t in sorted(refs)) + "\n".join(chunk))
         write_if_changed(os.path.join(args.outdir, f"tu_{chunk_key:05x}.c"), text)
         tu_idx += 1
-        chunk, refs = [], set()
+        chunk, refs, chunk_hooked = [], set(), False
 
     for line in open(args.inp):
         fn = sanitize_fn(json.loads(line))
@@ -803,6 +905,9 @@ def main():
             why[reason] += 1
             skipped.append({"entry": fn["entry"], "reason": reason})
             continue
+        except HookError as e:
+            # a hook never silently degrades: it either emits or fails the whole translation
+            raise ValueError(f"hooks.txt: {e}") from None
         # translation units are keyed by address range, not by count: a newly discovered function
         # then changes one TU instead of shifting every later boundary (incremental rebuilds)
         key = fn["entry"] >> 15
@@ -813,7 +918,16 @@ def main():
         ok.extend((x, f"g_{hx(x)}") for x in em.extra_emitted)
         refs |= em.refs
         chunk.append(code)
+        chunk_hooked = chunk_hooked or bool(em.hooked_here)
     flush()
+
+    # Fail closed: a hook that silently never runs would look like a working build.
+    missing = sorted(set(FnEmitter.hooks) - FnEmitter.hooked)
+    if missing:
+        raise ValueError("hooks.txt address(es) not found in any emitted function: "
+                         + ", ".join("0x" + hx(a) for a in missing))
+    if FnEmitter.hooked:
+        print(f"hooks: {len(FnEmitter.hooked)} site(s) emitted", file=sys.stderr)
 
     # A skipped function referenced directly would be an undefined symbol. Route it through the
     # Unicorn fallback instead of trapping: the host interprets the whole function with a real

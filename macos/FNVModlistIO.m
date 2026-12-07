@@ -1,5 +1,16 @@
 #import "FNVModlistIO.h"
 
+// Phase 3: whether the native FNV-Mac-Extension is compiled in. tools/build.py puts
+// upstream/recomp/host on the include path (as FNVModManager.m already relies on); a bare source-only
+// build (tests/modlist_io_test.py) has no such header, and there the extension is simply absent, which
+// is exactly what the fallback below says.
+#if __has_include("fme_macbeth_shim.h")
+#include "fme_macbeth_shim.h"
+static int FNVModlistFmeAvailable(void) { return fme_macbeth_compat_available() != 0; }
+#else
+static int FNVModlistFmeAvailable(void) { return 0; }
+#endif
+
 #include <CommonCrypto/CommonCrypto.h>
 
 #include <stdio.h>
@@ -97,6 +108,43 @@ static id FNVMLValueIgnoringCase(NSDictionary *dictionary, NSString *key) {
 
 #pragma mark - ARM64 compatibility rules
 
+// Phase 3: with the native FNV-Mac-Extension compiled in (Fallout: New Vegas, no --legacy-script-ext)
+// the port supplies xNVSE's command surface itself, plus MCM and UIO, and partial JIP LN and
+// JohnnyGuitar. A modlist analysis that called those "cannot run" was wrong for this build, so the
+// keyword families below are re-explained (and, for the fully covered ones, re-classified).
+#define FNV_FME_AVAILABLE() (FNVModlistFmeAvailable() != 0)
+
+// Name families, not single keywords: "kNVSE", "xNVSE" and "NVSE Extender" all match the NVSE rule.
+// Anything FME has nothing to say about - FOSE/OBSE/SKSE, ENB, tick fixes, kNVSE's animation DLL,
+// Stewie's tweaks, a generic "dll plugin" - is deliberately left out of both tables so it keeps its
+// original x86 warning.
+static BOOL FNVNvseKeyword(NSString *k) {
+    return [k isEqualToString:@"nvse"] || [k isEqualToString:@"xnvse"] ||
+           [k isEqualToString:@"script extender"] || [k isEqualToString:@"command extender"];
+}
+static BOOL FNVJipOrJohnnyGuitarKeyword(NSString *k) {
+    return [k isEqualToString:@"jip ln"] || [k isEqualToString:@"jip_ln"] ||
+           [k isEqualToString:@"johnnyguitar"] || [k isEqualToString:@"johnny guitar"];
+}
+static BOOL FNVMcMKeyword(NSString *k) {
+    return [k isEqualToString:@"the mod configuration menu"];
+}
+static BOOL FNVUioKeyword(NSString *k) {
+    return [k isEqualToString:@"ui organizer"] || [k isEqualToString:@"uio - user interface organizer"] ||
+           [k isEqualToString:@"ui_organizer"];
+}
+
+// Keywords whose whole capability FME provides natively: the mod's DLLs are redundant, not blocking.
+static BOOL FNVKeywordProvidedByFme(NSString *keyword) {
+    return FNVNvseKeyword(keyword) || FNVMcMKeyword(keyword) || FNVUioKeyword(keyword);
+}
+
+// Keywords FME covers only partly (JIP LN / JohnnyGuitar commands it has not implemented yet): the
+// mod still installs and mostly works, so the verdict stays a warning but the text says why.
+static BOOL FNVKeywordPartiallyProvidedByFme(NSString *keyword) {
+    return FNVJipOrJohnnyGuitarKeyword(keyword);
+}
+
 // Windows-only native code: x86 DLLs, script extenders, memory/tick fixers, injectors and
 // GPU-level post-processors. Matched as case-insensitive substrings against the mod name; the
 // archive name is only checked for bare Windows binaries ("Texture-Pack-ENB.7z" is a mislabel
@@ -111,17 +159,42 @@ static NSArray<NSString *> *FNVX86DllKeywords(void) {
             @"enbseries", @"enb binary", @"reshade", @"dxvk", @"d3d9.dll", @"command extender",
             @"knvse", @"showoff", @"engine fixes", @"address library", @"mcm helper", @"skyui",
             @"obge", @"4gb patch", @"mod limit fix", @"script extender", @"dll plugin",
+            // Phase 3: the two NVSE plugin frameworks FME stands in for.
+            @"the mod configuration menu", @"ui organizer", @"uio - user interface organizer",
         ];
     });
     return keywords;
 }
 
-// A short, user-facing explanation per keyword family.
+// A short, user-facing explanation per keyword family. With FME available, the NVSE/MCM/UIO families
+// are described as provided natively and the JIP/JohnnyGuitar ones as partially provided, so an
+// external modlist reads accurately instead of claiming the whole mod cannot run.
 static NSString *FNVX86DllExplanation(NSString *keyword) {
-    if ([keyword isEqualToString:@"nvse"] || [keyword isEqualToString:@"xnvse"] ||
-        [keyword isEqualToString:@"fose"] || [keyword isEqualToString:@"obse"] ||
-        [keyword isEqualToString:@"xobse"] || [keyword isEqualToString:@"skse"] ||
-        [keyword isEqualToString:@"script extender"]) {
+    BOOL fme = FNV_FME_AVAILABLE();
+    if (FNVNvseKeyword(keyword)) {
+        if (fme) {
+            return @"Ships xNVSE or a plugin built against it. MacBeth's FNV-Mac-Extension provides "
+                   @"the xNVSE command surface natively, so the .dll is unnecessary rather than "
+                   @"blocking: assets, .esp/.esm plugins and NVSE-scripted mods install and run.";
+        }
+        return @"Ships a Windows x86 script extender (or a plugin for one). MacBeth uses its own "
+               @"native runtime, so the .dll is skipped; assets and .esp/.esm plugins still install.";
+    }
+    if (fme && FNVMcMKeyword(keyword)) {
+        return @"Ships The Mod Configuration Menu. The FNV-Mac-Extension provides MCM natively, so "
+               @"the .dll is redundant: menus and their settings work without loading it.";
+    }
+    if (fme && FNVUioKeyword(keyword)) {
+        return @"Ships UI Organizer. The FNV-Mac-Extension provides UIO's menu extensions natively, "
+               @"so the .dll is redundant: menu sorting and the Mod Configuration Menu entry work.";
+    }
+    if (fme && FNVKeywordPartiallyProvidedByFme(keyword)) {
+        return @"JIP LN NVSE / JohnnyGuitar support is partial in the FNV-Mac-Extension: the many "
+               @"commands it implements work, and the rest are reported as missing at run time. "
+               @"Install it; the Scripts column flags any plugin that leans on unimplemented calls.";
+    }
+    if ([keyword isEqualToString:@"fose"] || [keyword isEqualToString:@"obse"] ||
+        [keyword isEqualToString:@"xobse"] || [keyword isEqualToString:@"skse"]) {
         return @"Ships a Windows x86 script extender (or a plugin for one). MacBeth uses its own "
                @"native runtime, so the .dll is skipped; assets and .esp/.esm plugins still install.";
     }
@@ -467,11 +540,50 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
                                           archiveName:(NSString *)archiveName
                                                reason:(NSString **)outReason {
     NSString *haystack = [(name ?: @"") lowercaseString];
+    BOOL fme = FNV_FME_AVAILABLE();
+
+    // Third-party x86 DLL plugins (including NVSE plugins like ShowOff/kNVSE/SUP/Stewie whose names
+    // contain "nvse" or "xnvse") and other games' script extenders are never replaced by FME. Check
+    // those first so the NVSE-family rules below cannot misclassify them as FME-provided.
+    if (fme) {
+        static NSString *const notFmeFamilies[] = {
+            @"knvse", @"showoff", @"stewie", @"sup nvse", @"nvse extender", @"improved console",
+            @"climate control nvse", @"nvtf", @"tick fix", @"nvhr", @"heap replacer",
+            @"crash logger", @"enbseries", @"enb binary", @"reshade", @"dxvk", @"d3d9.dll",
+            @"engine fixes", @"address library", @"mcm helper", @"skyui", @"obge",
+            @"4gb patch", @"mod limit fix", @"dll plugin",
+            @"f4se", @"sfse", @"fose", @"xobse", @"obse", @"skse",
+        };
+        for (size_t i = 0; i < sizeof notFmeFamilies / sizeof notFmeFamilies[0]; i++) {
+            if (![haystack containsString:notFmeFamilies[i]]) continue;
+            if (outReason) *outReason = FNVX86DllExplanation(notFmeFamilies[i]);
+            return FNVModCompatWarningX86Dll;
+        }
+        // JIP LN / JohnnyGuitar: partial support, still worth a (softer) warning.
+        static NSString *const partialFamilies[] = {@"jip ln", @"jip_ln", @"johnnyguitar",
+                                                    @"johnny guitar"};
+        for (size_t i = 0; i < sizeof partialFamilies / sizeof partialFamilies[0]; i++) {
+            if (![haystack containsString:partialFamilies[i]]) continue;
+            if (outReason) *outReason = FNVX86DllExplanation(@"jip ln");
+            return FNVModCompatWarningX86Dll;
+        }
+        // Fully covered by the native extension: xNVSE itself, The Mod Configuration Menu, UIO.
+        static NSString *const providedFamilies[] = {
+            @"xnvse", @"script extender", @"command extender",
+            @"the mod configuration menu", @"ui organizer", @"uio - user interface organizer",
+        };
+        for (size_t i = 0; i < sizeof providedFamilies / sizeof providedFamilies[0]; i++) {
+            if (![haystack containsString:providedFamilies[i]]) continue;
+            if (outReason) *outReason = FNVX86DllExplanation(providedFamilies[i]);
+            return FNVModCompatProvidedByFme;
+        }
+    }
 
     for (NSString *keyword in FNVX86DllKeywords()) {
         if (![haystack containsString:keyword]) continue;
         if (outReason) *outReason = FNVX86DllExplanation(keyword);
-        return FNVModCompatWarningX86Dll;
+        return fme && FNVKeywordProvidedByFme(keyword) ? FNVModCompatProvidedByFme
+                                                       : FNVModCompatWarningX86Dll;
     }
 
     // A download that *is* a Windows binary (no archive wrapper) can never be installed.
@@ -627,7 +739,10 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
 
         switch (item.compatibility) {
             case FNVModCompatCompatible:
+            case FNVModCompatProvidedByFme:
+                // FME stands in for the mod's x86 component, so it installs and runs here.
                 compatible++;
+                if (item.compatibility == FNVModCompatProvidedByFme) item.providedByFme = YES;
                 break;
             case FNVModCompatWarningPatchOrTool:
                 patch++;
@@ -811,6 +926,7 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
         NSString *badge = @"  OK   ";
         if (item.compatibility == FNVModCompatWarningX86Dll) badge = @" X86   ";
         else if (item.compatibility == FNVModCompatWarningPatchOrTool) badge = @" PATCH ";
+        else if (item.compatibility == FNVModCompatProvidedByFme) badge = @" FME   ";
         NSString *detail = item.archiveName.length ? item.archiveName : (item.version ?: @"");
         [text appendFormat:@"[%@] %@", badge, item.name ?: @"(unnamed)"];
         if (detail.length) [text appendFormat:@"  (%@)", detail];
@@ -822,6 +938,12 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
     }
 
     if (report.totalCount == 0) [text appendString:@"(the list contains no downloadable mods)\n"];
+    // Only worth a footer line when the analysis relied on the extension.
+    if (FNV_FME_AVAILABLE()) {
+        [text appendString:@"\nNote: this build's native FNV-Mac-Extension provides xNVSE, MCM and UIO,\n"
+                            @"with partial JIP LN NVSE / JohnnyGuitar support, so mods built on those\n"
+                            @"are marked FME rather than incompatible.\n"];
+    }
     return text;
 }
 

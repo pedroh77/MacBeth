@@ -14,6 +14,20 @@ extern _Thread_local uint32_t host_last_error;
 // Windows path -> host path (backslashes, drive letters, the game root)
 void host_path(const char *win, char *out, size_t n);
 
+// Data/-relative VFS entry points, for callers that build the path themselves rather than passing a
+// Win32 path (the native script extension in upstream/fme/). Same precedence as the file shims:
+// overwrite/ -> mod layers (highest priority first) -> vanilla Data/, case-insensitively, with
+// MO2's ".mohidden" files hidden.
+void host_vfs_resolve_read(const char *rel_data_path, char *out, size_t n);
+// Write target below Data/ (overwrite/ when the overlay is active, else vanilla Data/), parent
+// directories created. copy_existing != 0 copies the readable copy there first (copy-on-write, for
+// INI edits and appends that must start from what the game would have read).
+void host_vfs_resolve_write(const char *rel_data_path, char *out, size_t n, int copy_existing);
+// Merged listing of a Data/-relative directory across every layer, case-insensitively deduplicated
+// (the highest-priority spelling wins), .mohidden skipped. cb runs once per entry.
+void host_vfs_list_dir(const char *rel_data_dir, void (*cb)(const char *name, int is_dir, void *ctx), void *ctx);
+int host_vm_reserve_fixed(uint32_t lo, uint32_t hi);
+
 // Native mod manager, stage 1: a read overlay over Data/ plus a write redirect into the
 // manager's overwrite directory. Configuration is expected before the game starts.
 void host_path_for_write(const char *win, char *out, size_t n);   // same, but Data/ writes land in overwrite

@@ -7,6 +7,7 @@
 #include <stdlib.h>
 #include <unicorn/unicorn.h>
 #include "host.h"
+#include "fme_macbeth_shim.h"   // FME_HOSTFN_BASE / FME_HOSTFN_END and the host-function dispatch
 
 extern int rt_has_fn(uint32_t a);
 #define MAXDEPTH 32
@@ -76,12 +77,15 @@ static void on_block(uc_engine *uc, uint64_t address, uint32_t size, void *user)
     r->prev_end = a + size;
     int is_import = a >= IMPORT_THUNK_BASE && a < IMPORT_THUNK_BASE + 0x10000;
     int is_script = a >= SCRIPT_THUNK_BASE && a < SCRIPT_THUNK_END;
-    if (!is_import && !is_script && (a == r->cur_ip || !rt_has_fn(a))) return;
+    // FME's host functions (the script extension's execute/parse entries) run natively: stop here so
+    // rt_call can run them on the same CPU state instead of interpreting their address.
+    int is_hostfn = a >= FME_HOSTFN_BASE && a < FME_HOSTFN_END;
+    if (!is_import && !is_script && !is_hostfn && (a == r->cur_ip || !rt_has_fn(a))) return;
     uint32_t esp; uc_reg_read(uc, UC_X86_REG_ESP, &esp);
     uint32_t ret = G32(esp);
-    if (!is_import && !is_script && ret != came_from) return;
+    if (!is_import && !is_script && !is_hostfn && ret != came_from) return;
     r->has_pending = 1;
-    r->pending_kind = is_import ? 1 : is_script ? 2 : 0;
+    r->pending_kind = is_import ? 1 : is_script ? 2 : is_hostfn ? 3 : 0;
     r->pending_target = a;
     r->pending_ret = ret;
     uc_emu_stop(uc);
@@ -146,6 +150,7 @@ void rt_fallback(CPU *c, uint32_t a) {
             depth++;
             if (run.pending_kind == 1) rt_import_call(c, run.pending_target);
             else if (run.pending_kind == 2) rt_script_call(c, run.pending_target);
+            else if (run.pending_kind == 3) fme_macbeth_hostfn_call(c, run.pending_target);
             else rt_call(c, run.pending_target);
             depth--;
             if (run.pending_ret == root_ret) return;

@@ -7,6 +7,9 @@
 #include <assert.h>
 uint8_t *MEM;uint32_t host_image_base=0x400000;
 uint8_t *host_tls_template;uint32_t host_tls_template_size,host_tls_block_size;
+// host_thread_init also tells the native script extension (host/fme_macbeth_shim.c) which guest
+// thread this host thread is running; that unit is not part of this harness.
+void fme_macbeth_thread_bind(CPU *c,uint32_t teb,uint32_t tid){(void)c;(void)teb;(void)tid;}
 
 // stdcall into a shim with n dword arguments, returning EAX; checks the shim popped its arguments
 static uint32_t call(CPU *c,void(*fn)(CPU*),int n,uint32_t a0,uint32_t a1){

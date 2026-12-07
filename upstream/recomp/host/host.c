@@ -17,6 +17,7 @@
 #include "../rt.h"
 #include "host.h"
 #include "script_ext.h"
+#include "fme_macbeth_shim.h"
 int host_run_guest(CPU *c, uint32_t entry);
 
 uint8_t *MEM;
@@ -221,6 +222,9 @@ int fnv_run_game(int argc, char **argv) {
     void *p = fnv_reserve_guest();
     if (p == MAP_FAILED) { perror("reserve 4 GiB guest address space"); return 1; }
     MEM = p;
+    // FNV-Mac-Extension: reserve its address ranges while the window is still empty (WITH_FME builds;
+    // a no-op otherwise). It chains onto the runtime's own rt_guest_window_hook.
+    fme_macbeth_pre_load(MEM, 1ull << 32);
     // the game's main thread runs the frame: keep it on performance cores ahead of the game's workers
     // (a CLI process otherwise starts at default QoS and can land on efficiency cores)
     if (!getenv("FNV_NO_QOS")) pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
@@ -228,13 +232,24 @@ int fnv_run_game(int argc, char **argv) {
     host_init_args(argc - 1, argv + 1);
     uint32_t entry = load_pe(argv[1]);
     bind_imports(host_image_base);
+#if defined(WITH_FME) && !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_FALLOUT3) && !defined(FNV_GAME_OBLIVION)
+    // The native script extension (upstream/fme/) replaces script_ext.c entirely; tools/build.py
+    // compiles exactly one of the two. It is initialised below, once the guest thread exists.
+#else
     script_ext_init();
+#endif
     fprintf(stderr, "[host] image @%#x, entry %#x, %d imports (%d shimmed)\n", host_image_base, entry,
             host_import_count, host_shimmed_count());
 
     static CPU cpu;
     CPU *c = &cpu;
     host_thread_init(c, 1 << 20);
+#if !defined(WITH_FME) || defined(FNV_GAME_SKYRIM) || defined(FNV_GAME_FALLOUT3) || defined(FNV_GAME_OBLIVION)
+    // script_ext.c is initialised above, before the main thread exists (its own long-standing order).
+#else
+    // FME needs both the image (bind_imports) and this thread's TEB, so it starts here.
+    fme_macbeth_post_init(c);
+#endif
     ST(c->r + 4256, 0x027F, 2);              // FPU control word as the MSVC CRT expects
     // push a return address that ends the run cleanly
     uint32_t esp = (uint32_t)LD(c->r + 16, 4) - 4;
