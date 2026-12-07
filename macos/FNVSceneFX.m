@@ -130,7 +130,7 @@ _Static_assert(sizeof(SFXDofState) == 16, "SFXDofState must match struct SFXDof 
 // by its 8 taps, so a fully-facing sun still lands around 0.15 linear before this scale (the 512-tap
 // cascade is normalised to the same range as the old single-pass 14-tap version).
 #define SFX_GODRAY_INTENSITY 0.65f
-// Screen-space contact shadows: occlusion strength (the pass clamps the result to >= 0.42).
+// Screen-space contact shadows: occlusion strength (the pass clamps the result to >= 0.60).
 #define SFX_CONTACT_STRENGTH 1.0f
 
 // ---- Shader source -------------------------------------------------------------------------------
@@ -300,26 +300,15 @@ static NSString *const kSFXShaderSource =
     @"    out_mask.write(float4(sky * 0.25f + fp * 0.5f, 0.0f, 0.0f, 1.0f), gid);\n"
     @"}\n"
     @"\n"
-    @"// Screen-space GTAO at half resolution. Normals come from the minimum of the two one-sided depth\n"
-    @"// derivatives per axis, which stops silhouettes from smearing their own depth into a halo, and any\n"
-    @"// pixel whose neighbour is sky or first person falls back to a camera-facing normal.\n"
-    @"kernel void fx_gtao(texture2d<float, access::read> lin_depth [[texture(0)]],\n"
-    @"                    texture2d<float, access::read> mask [[texture(1)]],\n"
-    @"                    texture2d<float, access::write> out_ao [[texture(2)]],\n"
-    @"                    constant SFXU &u [[buffer(0)]],\n"
-    @"                    uint2 gid [[thread_position_in_grid]]) {\n"
-    @"    uint w = out_ao.get_width(), h = out_ao.get_height();\n"
-    @"    if (gid.x >= w || gid.y >= h) return;\n"
-    @"    uint2 hi = uint2(w - 1u, h - 1u);\n"
-    @"    float m0 = mask.read(gid).r;\n"
-    @"    if (m0 > 0.15f) {                       // sky and first-person geometry never self-occlude\n"
-    @"        out_ao.write(float4(1.0f, 1.0f, 1.0f, 1.0f), gid);\n"
-    @"        return;\n"
-    @"    }\n"
-    @"    float2 uv = (float2(gid) + 0.5f) * u.half_texel;\n"
-    @"    float d0 = lin_depth.read(gid).r;\n"
-    @"    float3 p0 = sfx_view_pos(uv, d0, u);\n"
-    @"\n"
+    @"// Shared view-space normal reconstruction: the minimum of the two one-sided depth derivatives per\n"
+    @"// axis, which stops silhouettes from smearing their own depth into a halo, and a camera-facing\n"
+    @"// fallback whenever a neighbour is sky or first person. The result points outward toward the camera\n"
+    @"// (n.z <= 0), so dot(n, ray) is positive for a surface the sun direction leaves and negative for a\n"
+    @"// backlit one.\n"
+    @"static inline float3 sfx_reconstruct_normal(texture2d<float, access::read> lin_depth,\n"
+    @"                                            texture2d<float, access::read> mask,\n"
+    @"                                            uint2 gid, uint2 hi, float2 uv, float d0,\n"
+    @"                                            float3 p0, constant SFXU &u) {\n"
     @"    uint2 gl = uint2(gid.x > 0u ? gid.x - 1u : 0u, gid.y);\n"
     @"    uint2 gr = min(gid + uint2(1u, 0u), hi);\n"
     @"    uint2 gu = uint2(gid.x, gid.y > 0u ? gid.y - 1u : 0u);\n"
@@ -344,6 +333,27 @@ static NSString *const kSFXShaderSource =
     @"            if (n.z > 0.0f) n = -n;\n"
     @"        }\n"
     @"    }\n"
+    @"    return n;\n"
+    @"}\n"
+    @"\n"
+    @"// Screen-space GTAO at half resolution, built on the shared normal reconstruction above.\n"
+    @"kernel void fx_gtao(texture2d<float, access::read> lin_depth [[texture(0)]],\n"
+    @"                    texture2d<float, access::read> mask [[texture(1)]],\n"
+    @"                    texture2d<float, access::write> out_ao [[texture(2)]],\n"
+    @"                    constant SFXU &u [[buffer(0)]],\n"
+    @"                    uint2 gid [[thread_position_in_grid]]) {\n"
+    @"    uint w = out_ao.get_width(), h = out_ao.get_height();\n"
+    @"    if (gid.x >= w || gid.y >= h) return;\n"
+    @"    uint2 hi = uint2(w - 1u, h - 1u);\n"
+    @"    float m0 = mask.read(gid).r;\n"
+    @"    if (m0 > 0.15f) {                       // sky and first-person geometry never self-occlude\n"
+    @"        out_ao.write(float4(1.0f, 1.0f, 1.0f, 1.0f), gid);\n"
+    @"        return;\n"
+    @"    }\n"
+    @"    float2 uv = (float2(gid) + 0.5f) * u.half_texel;\n"
+    @"    float d0 = lin_depth.read(gid).r;\n"
+    @"    float3 p0 = sfx_view_pos(uv, d0, u);\n"
+    @"    float3 n = sfx_reconstruct_normal(lin_depth, mask, gid, hi, uv, d0, p0, u);\n"
     @"\n"
     @"    half occ = 0.0h;\n"
     @"    float ign = fract(52.9829189f * fract(0.06711056f * float(gid.x) + 0.00583715f * float(gid.y)));\n"
@@ -732,8 +742,13 @@ static NSString *const kSFXShaderSource =
     @"    dst.write(float4(acc * scale, 1.0f), gid);\n"
     @"}\n"
     @"\n"
-    @"// 3d. Half-res screen-space contact shadows: a 10-step raymarch towards the sun in view space with a\n"
+    @"// 3d. Half-res screen-space contact shadows: a 12-step raymarch towards the sun in view space with a\n"
     @"// tight occlusion window, so a distant silhouette behind the ray can never paint a false dark halo.\n"
+    @"// The march is gated by the reconstructed normal: a backlit surface (dot(n, ray) <= 0) receives no\n"
+    @"// direct sunlight at all and is skipped outright, so a character can never cast its own head/torso\n"
+    @"// shadow onto its already-shadowed face. The origin is pushed out along the normal and the depth\n"
+    @"// bias grows with distance and grazing angle, which kills the self-intersection acne that made\n"
+    @"// foreheads, noses and brows crawl on curved meshes.\n"
     @"kernel void fx_contact_shadows(texture2d<float, access::read> lin_depth [[texture(0)]],\n"
     @"                               texture2d<float, access::read> mask [[texture(1)]],\n"
     @"                               texture2d<float, access::write> dst [[texture(2)]],\n"
@@ -748,6 +763,7 @@ static NSString *const kSFXShaderSource =
     @"        dst.write(float4(1.0f, 1.0f, 1.0f, 1.0f), gid);\n"
     @"        return;\n"
     @"    }\n"
+    @"    uint2 hi = uint2(w - 1u, h - 1u);\n"
     @"    float2 uv = (float2(gid) + 0.5f) * u.half_texel;\n"
     @"    float3 p0 = sfx_view_pos(uv, d0, u);\n"
     @"    float3 sd = float3(u.sun_dx, u.sun_dy, u.sun_dz);\n"
@@ -756,13 +772,28 @@ static NSString *const kSFXShaderSource =
     @"    float3 D = float3(u.cam_dx, u.cam_dy, u.cam_dz);\n"
     @"    float3 ray = float3(dot(sd, R), dot(sd, U), dot(sd, D));\n"
     @"\n"
+    @"    // A surface the sun direction leaves is sunlit (ndotl > 0); a backlit face or body is already\n"
+    @"    // inside its own shadow, so contacting it again with screen-space depth only adds acne.\n"
+    @"    float3 n = sfx_reconstruct_normal(lin_depth, mask, gid, hi, uv, d0, p0, u);\n"
+    @"    float ndotl = dot(n, ray);\n"
+    @"    float sun_facing = smoothstep(0.12f, 0.45f, ndotl);\n"
+    @"    if (sun_facing <= 0.001f) {\n"
+    @"        dst.write(float4(1.0f, 1.0f, 1.0f, 1.0f), gid);\n"
+    @"        return;\n"
+    @"    }\n"
+    @"\n"
     @"    // The contact-shadow family lives within about a metre of the surface; the length grows gently\n"
     @"    // with distance so close props (cobblestones, chicken feet, grass, wheels) get crisp grounding.\n"
     @"    float ray_len = clamp(0.45f + d0 * 0.035f, 0.45f, 1.25f);\n"
+    @"    // Start the march off the surface so curvature (foreheads, noses, brows, rounded props) never\n"
+    @"    // re-finds its own depth in the first taps.\n"
+    @"    float3 p_start = p0 + n * (0.018f + d0 * 0.003f);\n"
+    @"    float bias = 0.028f + d0 * 0.0045f + (1.0f - saturate(ndotl)) * 0.020f;\n"
+    @"    float far_bias = max(0.42f - bias, 0.10f);\n"
     @"    float ign = fract(52.9829189f * fract(0.06711056f * float(gid.x) + 0.00583715f * float(gid.y)));\n"
     @"    float occ = 0.0f;\n"
     @"    for (uint s = 1u; s <= 12u; s++) {\n"
-    @"        float3 ps = p0 + ray * (ray_len * (float(s) - 0.5f + (ign - 0.5f) * 0.7f) / 12.0f);\n"
+    @"        float3 ps = p_start + ray * (ray_len * (float(s) - 0.5f + (ign - 0.5f) * 0.7f) / 12.0f);\n"
     @"        if (ps.z <= u.near_z * u.u2m) break;\n"
     @"        float2 suv = sfx_project_uv(ps, u);\n"
     @"        if (suv.x <= 0.0f || suv.x >= 1.0f || suv.y <= 0.0f || suv.y >= 1.0f) break;\n"
@@ -770,14 +801,14 @@ static NSString *const kSFXShaderSource =
     @"        float sm = mask.read(sp).r;\n"
     @"        if (sfx_mask_sky(sm) > 0.5f || sfx_mask_fp(sm) > 0.5f) break;\n"
     @"        float dz = ps.z - lin_depth.read(sp).r;\n"
-    @"        if (dz > 0.015f && dz < 0.45f) {\n"
+    @"        if (dz > bias && dz < 0.45f) {\n"
     @"            float fall = 1.0f - (float(s) - 1.0f) / 12.0f;\n"
-    @"            occ = max(occ, saturate(1.0f - (dz - 0.015f) / 0.40f) * fall);\n"
+    @"            occ = max(occ, saturate(1.0f - (dz - bias) / far_bias) * fall);\n"
     @"            break;\n"
     @"        }\n"
     @"    }\n"
     @"    float fade = 1.0f - saturate((d0 - 28.0f) / 17.0f);   // 28 m .. 45 m\n"
-    @"    float sh = max(1.0f - occ * u.contact_strength * fade * sun.exterior, 0.42f);\n"
+    @"    float sh = max(1.0f - occ * sun_facing * u.contact_strength * fade * sun.exterior, 0.60f);\n"
     @"    dst.write(float4(sh, sh, sh, 1.0f), gid);\n"
     @"}\n"
     @"\n"
@@ -980,7 +1011,7 @@ static NSString *const kSFXShaderSource =
     @"    // in-game without the rest of the composite. Magenta marks a contact-shadowed pixel, the\n"
     @"    // emissive shafts and the crosshair mark where the resolved sun position sits.\n"
     @"    if (u.debug_mode > 2.5f) {\n"
-    @"        float cs = saturate((1.0f - sscs) / 0.42f);\n"
+    @"        float cs = saturate((1.0f - sscs) / 0.40f);\n"
     @"        float3 vis = gr * (u.godray_intensity * 6.0f);\n"
     @"        vis += float3(cs * 0.9f, cs * 0.1f, cs * 0.8f);\n"
     @"        float2 d = abs(in.uv - sun.sun_uv);\n"
@@ -1021,11 +1052,13 @@ static NSString *const kSFXShaderSource =
     @"    col *= sfx_ao_multibounce(max(col, 1e-3f), ao);\n"
     @"\n"
     @"    // Contact shadows (SSCS) represent direct sunlight occlusion, so apply them directly after\n"
-    @"    // GTAO without lifting them through multi-bounce or wiping them out on bright sunlit stone.\n"
-    @"    // Only preserve saturated bright emissives (fire / spells).\n"
+    @"    // GTAO without lifting them through multi-bounce. Only preserve saturated bright emissives\n"
+    @"    // (fire / spells), and surfaces already sitting deep inside the engine shadow map (an NPC under a\n"
+    @"    // roof or gatehouse) keep their shading untouched instead of being darkened twice.\n"
     @"    float sat = max(col.r, max(col.g, col.b)) - min(col.r, min(col.g, col.b));\n"
     @"    float fire_guard = saturate((lum - 0.88f) / 0.12f) * saturate((sat - 0.25f) / 0.25f);\n"
-    @"    col *= mix(sscs, 1.0f, fire_guard);\n"
+    @"    float sunlit_guard = smoothstep(0.025f, 0.14f, lum);\n"
+    @"    col *= mix(1.0f, mix(sscs, 1.0f, fire_guard), sunlit_guard);\n"
     @"\n"
     @"    // God rays are additive light, so they land in linear space right before grading and stay\n"
     @"    // under the tone curve instead of clipping to white.\n"
@@ -1657,6 +1690,21 @@ void fnv_mtld3d_scene_hook(void *device_p, void *cb_p,
                 [e setTexture:sfx_sscs_out atIndex:2];
                 [e setBuffer:sfx_sun_state_buf offset:0 atIndex:0];
                 [e setBytes:&u length:sizeof u atIndex:1];
+            });
+            // 3e. Edge-aware bilateral denoise, reusing the GTAO blur pipelines and the scratch texture
+            //     GTAO already released: the IGN stipple that keeps the raymarch from banding dissolves
+            //     into a clean penumbra on moving characters, while depth edges stay perfectly sharp.
+            sfx_dispatch(cb, sfx_pso_blur_h, hw, hh, ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_sscs_out atIndex:0];
+                [e setTexture:sfx_depth_m atIndex:1];
+                [e setTexture:sfx_mask_m atIndex:2];
+                [e setTexture:sfx_ao_tmp atIndex:3];
+            });
+            sfx_dispatch(cb, sfx_pso_blur_v, hw, hh, ^(id<MTLComputeCommandEncoder> e) {
+                [e setTexture:sfx_ao_tmp atIndex:0];
+                [e setTexture:sfx_depth_m atIndex:1];
+                [e setTexture:sfx_mask_m atIndex:2];
+                [e setTexture:sfx_sscs_out atIndex:3];
             });
         }
         // 4a / 4b. Optional subtle depth of field. Both passes are skipped outright when cfg.dof == 0, so
