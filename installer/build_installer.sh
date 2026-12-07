@@ -83,7 +83,8 @@ for d in macos tools symbols upstream patches; do
 	fi
 done
 
-COMMIT_SHA="$(git -C "$REPO_ROOT" rev-parse --short HEAD 2>/dev/null || echo 'dev')"
+COMMIT_FULL="$(git -C "$REPO_ROOT" rev-parse HEAD 2>/dev/null || echo 'dev')"
+COMMIT_SHA="$(git -C "$REPO_ROOT" rev-parse --short=7 HEAD 2>/dev/null || echo 'dev')"
 
 cat >"$CONTENTS/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
@@ -110,6 +111,8 @@ cat >"$CONTENTS/Info.plist" <<PLIST
 	<string>1.0</string>
 	<key>CFBundleVersion</key>
 	<string>${COMMIT_SHA}</string>
+	<key>MacBethCommitSHA</key>
+	<string>${COMMIT_FULL}</string>
 	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.utilities</string>
 	<key>LSMinimumSystemVersion</key>

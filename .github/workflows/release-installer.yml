@@ -40,6 +40,9 @@ jobs:
           vtool -show-build "${BIN}" | grep -q "minos 14.0"
 
       - name: Package DMG and SHA-256 checksum
+        env:
+          TAG: ${{ inputs.release_tag || env.DEFAULT_RELEASE_TAG }}
+          FULL_SHA: ${{ github.sha }}
         run: |
           mkdir -p dist
           STAGE="$(mktemp -d "${RUNNER_TEMP}/macbeth-dmg.XXXXXX")"
@@ -53,6 +56,23 @@ jobs:
           rm -rf "${STAGE}"
           (cd dist && shasum -a 256 MacBeth-Installer.dmg > MacBeth-Installer.dmg.sha256)
           cat dist/MacBeth-Installer.dmg.sha256
+          python3 - <<'PY'
+          import json, os
+          tag = os.environ["TAG"]
+          full_sha = os.environ["FULL_SHA"]
+          with open("dist/MacBeth-Installer.dmg.sha256", "r", encoding="utf-8") as fh:
+              dmg_sha = fh.read().split()[0]
+          manifest = {
+              "commit": full_sha,
+              "short_sha": full_sha[:7],
+              "dmg_sha256": dmg_sha,
+              "dmg_url": f"https://github.com/pedroh77/MacBeth/releases/download/{tag}/MacBeth-Installer.dmg",
+          }
+          with open("dist/installer-version.json", "w", encoding="utf-8") as fh:
+              json.dump(manifest, fh, indent=2)
+              fh.write("\n")
+          PY
+          cat dist/installer-version.json
 
       - name: Upload workflow artifact
         uses: actions/upload-artifact@v7
@@ -61,6 +81,7 @@ jobs:
           path: |
             dist/MacBeth-Installer.dmg
             dist/MacBeth-Installer.dmg.sha256
+            dist/installer-version.json
 
       - name: Publish GitHub Release
         env:
@@ -72,7 +93,9 @@ jobs:
           NOTES="Native Apple Silicon (macOS 14+) GUI installer for MacBeth (Fallout 3, Fallout: New Vegas, Skyrim 32-bit LE, and Oblivion), built from \`pedroh77/MacBeth@${SHA7}\`.
 
           ### Always up to date
-          Every time you click **Install**, MacBeth Installer automatically fetches the latest \`main\` commit of MacBeth from GitHub into \`~/Library/Caches/MacBeth/repo\` (falling back to the bundled payload only if offline). You do not need to re-download the installer for game/engine updates — only when the GUI itself changes.
+          Every time you click **Install**, MacBeth Installer automatically fetches the latest \`main\` commit of MacBeth from GitHub into \`~/Library/Caches/MacBeth/repo\` (falling back to the bundled payload only if offline). You do not need to re-download the installer for game/engine updates.
+
+          MacBeth Installer also checks for GUI updates automatically on launch (and on demand via **MacBeth Installer → Check for Updates...**). When a newer build is published here, it offers to download and install the updated app in place, so you stay current without visiting this page.
 
           ### First launch (ad-hoc signed)
           Because this app is ad-hoc signed without an Apple Developer ID certificate, macOS Gatekeeper may block it on first launch. After dragging **MacBeth Installer.app** to \`/Applications\`, run:
@@ -97,6 +120,7 @@ jobs:
               gh release upload "${TAG}" \
                 dist/MacBeth-Installer.dmg \
                 dist/MacBeth-Installer.dmg.sha256 \
+                dist/installer-version.json \
                 --clobber
               gh release edit "${TAG}" \
                 --title "MacBeth Installer (macOS Apple Silicon)" \
@@ -107,6 +131,7 @@ jobs:
           gh release create "${TAG}" \
             dist/MacBeth-Installer.dmg \
             dist/MacBeth-Installer.dmg.sha256 \
+            dist/installer-version.json \
             --title "MacBeth Installer (macOS Apple Silicon)" \
             --notes "${NOTES}" \
             --target "${SHORT_SHA}" \

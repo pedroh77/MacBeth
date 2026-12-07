@@ -2,6 +2,9 @@
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "MBTaskRunner.h"
 
+#include <string.h>
+#include <unistd.h>
+
 typedef NS_ENUM(NSInteger, MBSourceTab) {
     MBSourceTabLocal = 0,
     MBSourceTabSteam = 1,
@@ -192,6 +195,532 @@ static NSString *MBDetectGameAtPath(NSString *rawPath) {
 static NSString *const kMacBethRepoURL = @"https://github.com/pedroh77/MacBeth.git";
 static NSString *const kMacBethBranch  = @"main";
 
+#pragma mark - Self-Update Helpers
+
+static NSString *const kMacBethUpdateManifestURL =
+    @"https://github.com/pedroh77/MacBeth/releases/download/installer-latest/installer-version.json";
+static NSString *const kMacBethReleasesURL =
+    @"https://github.com/pedroh77/MacBeth/releases/tag/installer-latest";
+static NSString *const kMacBethInstallerAppName = @"MacBeth Installer.app";
+static NSString *const kMacBethInstallerBinaryRelPath = @"Contents/MacOS/MacBethInstaller";
+
+static NSString *MBTrimmedString(NSString *value) {
+    if (![value isKindOfClass:[NSString class]]) return @"";
+    return [value stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+}
+
+static BOOL MBIsHexString(NSString *value, NSUInteger length) {
+    if (value.length != length) return NO;
+    for (NSUInteger i = 0; i < value.length; i++) {
+        unichar c = [value characterAtIndex:i];
+        BOOL isDigit = (c >= '0' && c <= '9');
+        BOOL isLower = (c >= 'a' && c <= 'f');
+        BOOL isUpper = (c >= 'A' && c <= 'F');
+        if (!isDigit && !isLower && !isUpper) return NO;
+    }
+    return YES;
+}
+
+static NSString *MBUpdateEnvValue(NSString *key) {
+    return MBTrimmedString([NSProcessInfo processInfo].environment[key]);
+}
+
+static BOOL MBUpdateManifestOverrideEnabled(void) {
+    return MBUpdateEnvValue(@"MACBETH_UPDATE_MANIFEST_URL").length > 0;
+}
+
+// Only GitHub release URLs are trusted, unless a manifest override is set (local testing
+// may then use loopback HTTP).
+static BOOL MBAllowedUpdateURL(NSString *urlString) {
+    NSString *trimmed = MBTrimmedString(urlString);
+    if (!trimmed.length) return NO;
+    NSURL *url = [NSURL URLWithString:trimmed];
+    if (!url) return NO;
+    NSString *scheme = url.scheme.lowercaseString ?: @"";
+    NSString *host = url.host.lowercaseString ?: @"";
+    if ([scheme isEqualToString:@"https"] && [host isEqualToString:@"github.com"]) {
+        NSString *path = url.path ?: @"";
+        return [path hasPrefix:@"/pedroh77/MacBeth/releases/"];
+    }
+    if (MBUpdateManifestOverrideEnabled() && [scheme isEqualToString:@"http"] &&
+        ([host isEqualToString:@"127.0.0.1"] || [host isEqualToString:@"localhost"])) {
+        return YES;
+    }
+    return NO;
+}
+
+static NSString *MBUpdateManifestURLString(void) {
+    NSString *override = MBUpdateEnvValue(@"MACBETH_UPDATE_MANIFEST_URL");
+    NSString *candidate = override.length ? override : kMacBethUpdateManifestURL;
+    return MBAllowedUpdateURL(candidate) ? candidate : nil;
+}
+
+static NSString *MBLocalCommitSHA(void) {
+    NSDictionary<NSString *, id> *info = [[NSBundle mainBundle] infoDictionary];
+    NSString *full = MBTrimmedString(info[@"MacBethCommitSHA"]);
+    if (!full.length) full = MBTrimmedString(info[@"CFBundleVersion"]);
+    return full;
+}
+
+static NSString *MBLocalShortSHA(void) {
+    NSDictionary<NSString *, id> *info = [[NSBundle mainBundle] infoDictionary];
+    return MBTrimmedString(info[@"CFBundleVersion"]);
+}
+
+static NSString *MBManifestRemoteShortSHA(NSDictionary *manifest) {
+    NSString *remoteShort = MBTrimmedString(manifest[@"short_sha"]).lowercaseString;
+    if (!remoteShort.length) {
+        NSString *remoteFull = MBTrimmedString(manifest[@"commit"]).lowercaseString;
+        if (MBIsHexString(remoteFull, 40)) remoteShort = [remoteFull substringToIndex:7];
+    }
+    return remoteShort;
+}
+
+static BOOL MBManifestIndicatesUpdate(NSDictionary *manifest, NSString *localFull, NSString *localShort) {
+    if (![manifest isKindOfClass:[NSDictionary class]]) return NO;
+    NSString *remoteFull = MBTrimmedString(manifest[@"commit"]).lowercaseString;
+    NSString *remoteShort = MBManifestRemoteShortSHA(manifest);
+    NSString *localFullLower = MBTrimmedString(localFull).lowercaseString;
+    NSString *localShortLower = MBTrimmedString(localShort).lowercaseString;
+    if (MBIsHexString(localFullLower, 40) && MBIsHexString(remoteFull, 40)) {
+        return ![remoteFull isEqualToString:localFullLower];
+    }
+    if (!remoteShort.length || !localShortLower.length) return NO;
+    return ![remoteShort isEqualToString:localShortLower];
+}
+
+static NSString *MBShellSingleQuoted(NSString *value) {
+    if (!value.length) return @"''";
+    return [NSString stringWithFormat:@"'%@'",
+            [value stringByReplacingOccurrencesOfString:@"'" withString:@"'\\''"]];
+}
+
+static NSString *MBAppleScriptQuoted(NSString *value) {
+    NSMutableString *out = [NSMutableString stringWithString:@"\""];
+    for (NSUInteger i = 0; i < value.length; i++) {
+        unichar c = [value characterAtIndex:i];
+        if (c == '"' || c == '\\') [out appendString:@"\\"];
+        [out appendFormat:@"%C", c];
+    }
+    [out appendString:@"\""];
+    return out;
+}
+
+static BOOL MBRunTool(NSString *executable, NSArray<NSString *> *args, NSString **output) {
+    if (![[NSFileManager defaultManager] isExecutableFileAtPath:executable]) {
+        if (output) *output = [NSString stringWithFormat:@"missing executable: %@", executable];
+        return NO;
+    }
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:executable];
+    task.arguments = args ?: @[];
+    NSPipe *pipe = [NSPipe pipe];
+    task.standardOutput = pipe;
+    task.standardError = pipe;
+    NSError *launchError = nil;
+    if (![task launchAndReturnError:&launchError]) {
+        if (output) *output = launchError.localizedDescription ?: @"failed to launch";
+        return NO;
+    }
+    NSData *data = [[pipe fileHandleForReading] readDataToEndOfFile];
+    [task waitUntilExit];
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding] ?: @"";
+    if (output) *output = text;
+    return task.terminationStatus == 0;
+}
+
+static BOOL MBVerifySHA256(NSString *filePath, NSString *expectedLowerHex, NSString **errorMsg) {
+    NSString *expected = MBTrimmedString(expectedLowerHex).lowercaseString;
+    if (!expected.length) return YES;
+    if (!MBIsHexString(expected, 64)) {
+        if (errorMsg) *errorMsg = @"invalid SHA-256 checksum in update manifest (expected 64 hex characters).";
+        return NO;
+    }
+    NSString *output = nil;
+    if (!MBRunTool(@"/usr/bin/shasum", @[@"-a", @"256", filePath], &output)) {
+        if (errorMsg) *errorMsg = [NSString stringWithFormat:@"shasum failed: %@", MBTrimmedString(output)];
+        return NO;
+    }
+    NSString *actual = MBTrimmedString([output componentsSeparatedByString:@" "].firstObject).lowercaseString;
+    if (![actual isEqualToString:expected]) {
+        if (errorMsg) *errorMsg = [NSString stringWithFormat:@"SHA-256 mismatch (expected %@, got %@).",
+                                   expected, actual.length ? actual : @"(none)"];
+        return NO;
+    }
+    return YES;
+}
+
+static NSString *MBUpdateTargetAppPath(void) {
+    NSString *bundlePath = [[NSBundle mainBundle] bundlePath];
+    if (!bundlePath.length) return @"/Applications/MacBeth Installer.app";
+    if ([bundlePath hasPrefix:@"/Volumes/"] || [bundlePath containsString:@"/AppTranslocation/"]) {
+        return [@"/Applications" stringByAppendingPathComponent:kMacBethInstallerAppName];
+    }
+    return bundlePath;
+}
+
+// Atomically swaps the staged app bundle into place, elevating via AppleScript when the
+// destination directory is not writable by the current user.
+static BOOL MBReplaceAppBundle(NSString *stagedApp, NSString *targetAppPath, NSString **errorMsg) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *parent = [targetAppPath stringByDeletingLastPathComponent];
+    BOOL targetExists = [fm fileExistsAtPath:targetAppPath];
+    BOOL writable = (access(parent.fileSystemRepresentation, W_OK) == 0) &&
+                    (!targetExists || access(targetAppPath.fileSystemRepresentation, W_OK) == 0);
+
+    if (writable) {
+        NSString *token = NSUUID.UUID.UUIDString;
+        NSString *siblingNew = [parent stringByAppendingPathComponent:
+            [NSString stringWithFormat:@".MacBeth-Installer-%@.new", token]];
+        NSString *siblingBackup = [parent stringByAppendingPathComponent:
+            [NSString stringWithFormat:@".MacBeth-Installer-%@.bak", token]];
+        NSString *output = nil;
+        if (!MBRunTool(@"/usr/bin/ditto", @[stagedApp, siblingNew], &output)) {
+            [fm removeItemAtPath:siblingNew error:nil];
+            if (errorMsg) *errorMsg = [NSString stringWithFormat:@"could not stage update: %@", MBTrimmedString(output)];
+            return NO;
+        }
+        NSError *moveError = nil;
+        if (targetExists) {
+            if (![fm moveItemAtPath:targetAppPath toPath:siblingBackup error:&moveError]) {
+                [fm removeItemAtPath:siblingNew error:nil];
+                if (errorMsg) *errorMsg = [NSString stringWithFormat:@"could not move current app aside: %@",
+                                           moveError.localizedDescription];
+                return NO;
+            }
+        }
+        if (![fm moveItemAtPath:siblingNew toPath:targetAppPath error:&moveError]) {
+            if (targetExists) [fm moveItemAtPath:siblingBackup toPath:targetAppPath error:nil];
+            [fm removeItemAtPath:siblingNew error:nil];
+            if (errorMsg) *errorMsg = [NSString stringWithFormat:@"could not install update: %@",
+                                       moveError.localizedDescription];
+            return NO;
+        }
+        if (targetExists) [fm removeItemAtPath:siblingBackup error:nil];
+        return YES;
+    }
+
+    NSString *target = MBShellSingleQuoted(targetAppPath);
+    NSString *staged = MBShellSingleQuoted(stagedApp);
+    NSString *token = NSUUID.UUID.UUIDString;
+    NSString *siblingNew = MBShellSingleQuoted([parent stringByAppendingPathComponent:
+        [NSString stringWithFormat:@".MacBeth-Installer-%@.new", token]]);
+    NSString *siblingBak = MBShellSingleQuoted([parent stringByAppendingPathComponent:
+        [NSString stringWithFormat:@".MacBeth-Installer-%@.bak", token]]);
+    NSString *command = [NSString stringWithFormat:
+        @"set -e; "
+        @"/usr/bin/ditto %@ %@; "
+        @"/usr/bin/xattr -cr %@ || true; "
+        @"if [ -e %@ ]; then /bin/mv %@ %@; fi; "
+        @"if ! /bin/mv %@ %@; then "
+        @"  if [ -e %@ ]; then /bin/mv %@ %@; fi; "
+        @"  /bin/rm -rf %@; exit 1; "
+        @"fi; "
+        @"/bin/rm -rf %@",
+        staged, siblingNew,
+        siblingNew,
+        target, target, siblingBak,
+        siblingNew, target,
+        siblingBak, siblingBak, target,
+        siblingNew,
+        siblingBak];
+    NSString *script = [NSString stringWithFormat:@"do shell script %@ with administrator privileges",
+                        MBAppleScriptQuoted(command)];
+    NSString *output = nil;
+    if (!MBRunTool(@"/usr/bin/osascript", @[@"-e", script], &output)) {
+        if (errorMsg) *errorMsg = [NSString stringWithFormat:@"administrator install failed: %@",
+                                   MBTrimmedString(output)];
+        return NO;
+    }
+    return YES;
+}
+
+static BOOL MBInstallUpdatedAppFromDMG(NSString *dmgPath, NSString *expectedSHA256,
+                                       NSString *targetAppPath, NSString **errorMsg) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:dmgPath]) {
+        if (errorMsg) *errorMsg = [NSString stringWithFormat:@"update DMG not found: %@", dmgPath];
+        return NO;
+    }
+    if (!MBVerifySHA256(dmgPath, expectedSHA256, errorMsg)) return NO;
+
+    NSString *target = MBTrimmedString(targetAppPath).length ? targetAppPath : MBUpdateTargetAppPath();
+    NSString *workDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"macbeth-self-update-%@", NSUUID.UUID.UUIDString]];
+    NSString *mountPoint = [workDir stringByAppendingPathComponent:@"mnt"];
+    NSString *stageDir = [workDir stringByAppendingPathComponent:@"stage"];
+    NSError *dirError = nil;
+    BOOL dirsOK = [fm createDirectoryAtPath:mountPoint withIntermediateDirectories:YES attributes:nil error:&dirError] &&
+                  [fm createDirectoryAtPath:stageDir withIntermediateDirectories:YES attributes:nil error:&dirError];
+    if (!dirsOK) {
+        if (errorMsg) *errorMsg = [NSString stringWithFormat:@"could not create update workspace: %@",
+                                   dirError.localizedDescription];
+        [fm removeItemAtPath:workDir error:nil];
+        return NO;
+    }
+
+    BOOL attached = NO;
+    BOOL installed = NO;
+    NSString *failure = nil;
+    NSString *output = nil;
+
+    if (!MBRunTool(@"/usr/bin/hdiutil",
+                   @[@"attach", @"-nobrowse", @"-readonly", @"-noverify", @"-mountpoint", mountPoint, dmgPath],
+                   &output)) {
+        failure = [NSString stringWithFormat:@"could not mount update DMG: %@", MBTrimmedString(output)];
+    } else {
+        attached = YES;
+    }
+
+    if (attached) {
+        NSString *sourceApp = [mountPoint stringByAppendingPathComponent:kMacBethInstallerAppName];
+        NSString *sourceBinary = [sourceApp stringByAppendingPathComponent:kMacBethInstallerBinaryRelPath];
+        if (![fm isExecutableFileAtPath:sourceBinary]) {
+            failure = @"update DMG does not contain an executable MacBeth Installer.app.";
+        } else {
+            NSString *stagedApp = [stageDir stringByAppendingPathComponent:kMacBethInstallerAppName];
+            if (!MBRunTool(@"/usr/bin/ditto", @[sourceApp, stagedApp], &output)) {
+                failure = [NSString stringWithFormat:@"could not copy updated app: %@", MBTrimmedString(output)];
+            } else {
+                (void)MBRunTool(@"/usr/bin/xattr", @[@"-cr", stagedApp], NULL);
+                NSString *replaceError = nil;
+                if (MBReplaceAppBundle(stagedApp, target, &replaceError)) {
+                    installed = YES;
+                } else {
+                    failure = replaceError ?: @"could not replace the installed app.";
+                }
+            }
+        }
+    }
+
+    if (attached) {
+        (void)MBRunTool(@"/usr/bin/hdiutil", @[@"detach", mountPoint, @"-force"], NULL);
+    }
+    [fm removeItemAtPath:workDir error:nil];
+
+    if (!installed && errorMsg) {
+        *errorMsg = (failure.length ? failure : @"installing the update failed.");
+    }
+    return installed;
+}
+
+static NSDictionary *MBFetchManifestSync(NSString *urlString, NSString **errorMsg) {
+    NSURL *url = [NSURL URLWithString:MBTrimmedString(urlString)];
+    if (!url) {
+        if (errorMsg) *errorMsg = @"invalid update manifest URL.";
+        return nil;
+    }
+    NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    config.timeoutIntervalForRequest = 10.0;
+    config.timeoutIntervalForResource = 30.0;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
+                                                          cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                      timeoutInterval:10.0];
+    __block NSDictionary *manifest = nil;
+    __block NSString *failure = nil;
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:request
+                                           completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSInteger status = 0;
+        if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+            status = [(NSHTTPURLResponse *)response statusCode];
+        }
+        if (error) {
+            failure = error.localizedDescription ?: @"network error";
+        } else if (status < 200 || status > 299) {
+            failure = [NSString stringWithFormat:@"manifest request returned HTTP %ld.", (long)status];
+        } else if (!data.length) {
+            failure = @"manifest response was empty.";
+        } else {
+            NSError *jsonError = nil;
+            id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
+            if ([parsed isKindOfClass:[NSDictionary class]]) {
+                manifest = parsed;
+            } else {
+                failure = jsonError.localizedDescription ?: @"manifest JSON was not a dictionary.";
+            }
+        }
+        dispatch_semaphore_signal(semaphore);
+    }];
+    [task resume];
+    dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, (int64_t)15 * NSEC_PER_SEC));
+    [session finishTasksAndInvalidate];
+    if (!manifest && errorMsg) *errorMsg = failure ?: @"manifest request timed out.";
+    return manifest;
+}
+
+static BOOL MBDownloadFileSync(NSString *urlString, NSString *destinationPath, NSString **errorMsg) {
+    NSURL *url = [NSURL URLWithString:MBTrimmedString(urlString)];
+    if (!url || !destinationPath.length) {
+        if (errorMsg) *errorMsg = @"invalid download URL or destination.";
+        return NO;
+    }
+    NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    config.timeoutIntervalForRequest = 60.0;
+    config.timeoutIntervalForResource = 1800.0;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
+                                                          cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                      timeoutInterval:60.0];
+    __block BOOL saved = NO;
+    __block NSString *failure = nil;
+    dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+    NSString *destination = [destinationPath copy];
+    NSURLSessionDownloadTask *task = [session downloadTaskWithRequest:request
+                                                    completionHandler:^(NSURL *location, NSURLResponse *response, NSError *error) {
+        NSInteger status = 0;
+        if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+            status = [(NSHTTPURLResponse *)response statusCode];
+        }
+        if (error) {
+            failure = error.localizedDescription ?: @"download error";
+        } else if (status < 200 || status > 299) {
+            failure = [NSString stringWithFormat:@"download returned HTTP %ld.", (long)status];
+        } else if (!location) {
+            failure = @"download produced no file.";
+        } else {
+            NSFileManager *fm = [NSFileManager defaultManager];
+            [fm removeItemAtPath:destination error:nil];
+            NSError *moveError = nil;
+            if ([fm moveItemAtURL:location toURL:[NSURL fileURLWithPath:destination] error:&moveError]) {
+                saved = YES;
+            } else {
+                failure = moveError.localizedDescription ?: @"could not save downloaded file.";
+            }
+        }
+        dispatch_semaphore_signal(semaphore);
+    }];
+    [task resume];
+    dispatch_semaphore_wait(semaphore, dispatch_time(DISPATCH_TIME_NOW, (int64_t)1800 * NSEC_PER_SEC));
+    [session finishTasksAndInvalidate];
+    if (!saved) {
+        if (errorMsg) *errorMsg = failure ?: @"download failed.";
+        return NO;
+    }
+    return YES;
+}
+
+static void MBSpawnRelaunchHelper(NSString *targetAppPath) {
+    static NSTask *relaunchTask = nil;
+    NSString *script = [NSString stringWithFormat:
+        @"i=0; while kill -0 %d 2>/dev/null && [ $i -lt 50 ]; do sleep 0.2; i=$((i+1)); done; exec /usr/bin/open -n %@",
+        (int)getpid(), MBShellSingleQuoted(targetAppPath)];
+    NSTask *task = [[NSTask alloc] init];
+    task.executableURL = [NSURL fileURLWithPath:@"/bin/sh"];
+    task.arguments = @[@"-c", script];
+    NSFileHandle *devNull = [NSFileHandle fileHandleWithNullDevice];
+    task.standardInput = devNull;
+    task.standardOutput = devNull;
+    task.standardError = devNull;
+    NSError *launchError = nil;
+    if (![task launchAndReturnError:&launchError]) {
+        NSLog(@"[MacBeth Installer] could not spawn relaunch helper: %@", launchError.localizedDescription);
+        return;
+    }
+    relaunchTask = task;
+    (void)relaunchTask;
+}
+
+#pragma mark - Update Download
+
+@interface MBUpdateDownloader : NSObject <NSURLSessionDownloadDelegate>
+@property (nonatomic, copy) void (^progressBlock)(double fraction);
+@property (nonatomic, copy) void (^completionBlock)(NSString *downloadedPath, NSString *errorMessage);
+@property (nonatomic, strong) NSURLSession *session;
+@property (nonatomic, strong) NSURLSessionDownloadTask *task;
+@property (nonatomic, copy) NSString *destinationPath;
+@property (nonatomic, copy) NSString *downloadedPath;
+@property (nonatomic, copy) NSString *downloadError;
+- (BOOL)startWithURL:(NSURL *)url destinationPath:(NSString *)destinationPath error:(NSString **)errorMsg;
+- (void)cancel;
+@end
+
+@implementation MBUpdateDownloader
+
+- (BOOL)startWithURL:(NSURL *)url destinationPath:(NSString *)destinationPath error:(NSString **)errorMsg {
+    if (!url || !destinationPath.length) {
+        if (errorMsg) *errorMsg = @"invalid update download URL.";
+        return NO;
+    }
+    NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    config.timeoutIntervalForRequest = 60.0;
+    config.timeoutIntervalForResource = 1800.0;
+    self.session = [NSURLSession sessionWithConfiguration:config delegate:self delegateQueue:nil];
+    self.destinationPath = destinationPath;
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:url
+                                                          cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                      timeoutInterval:60.0];
+    self.task = [self.session downloadTaskWithRequest:request];
+    [self.task resume];
+    return YES;
+}
+
+- (void)cancel {
+    [self.task cancel];
+    [self.session invalidateAndCancel];
+}
+
+- (void)URLSession:(NSURLSession *)session
+              downloadTask:(NSURLSessionDownloadTask *)downloadTask
+              didWriteData:(int64_t)bytesWritten
+         totalBytesWritten:(int64_t)totalBytesWritten
+ totalBytesExpectedToWrite:(int64_t)totalBytesExpectedToWrite {
+    (void)session;
+    (void)downloadTask;
+    (void)bytesWritten;
+    double fraction = totalBytesExpectedToWrite > 0
+        ? (double)totalBytesWritten / (double)totalBytesExpectedToWrite
+        : -1.0;
+    void (^progress)(double) = self.progressBlock;
+    if (progress) progress(fraction);
+}
+
+- (void)URLSession:(NSURLSession *)session
+              downloadTask:(NSURLSessionDownloadTask *)downloadTask
+      didFinishDownloadingToURL:(NSURL *)location {
+    (void)session;
+    if ([downloadTask.response isKindOfClass:[NSHTTPURLResponse class]]) {
+        NSInteger status = [(NSHTTPURLResponse *)downloadTask.response statusCode];
+        if (status < 200 || status > 299) {
+            self.downloadError = [NSString stringWithFormat:@"download returned HTTP %ld.", (long)status];
+            return;
+        }
+    }
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *destination = self.destinationPath;
+    [fm removeItemAtPath:destination error:nil];
+    NSError *moveError = nil;
+    if ([fm moveItemAtURL:location toURL:[NSURL fileURLWithPath:destination] error:&moveError]) {
+        self.downloadedPath = destination;
+    } else {
+        self.downloadError = moveError.localizedDescription ?: @"could not save the downloaded DMG.";
+    }
+}
+
+- (void)URLSession:(NSURLSession *)session task:(NSURLSessionTask *)task didCompleteWithError:(NSError *)error {
+    (void)task;
+    [session finishTasksAndInvalidate];
+    void (^completion)(NSString *, NSString *) = self.completionBlock;
+    self.completionBlock = nil;
+    self.progressBlock = nil;
+    self.session = nil;
+    self.task = nil;
+    if (!completion) return;
+    if (error) {
+        completion(nil, error.localizedDescription ?: @"download failed.");
+    } else if (self.downloadedPath.length) {
+        completion(self.downloadedPath, nil);
+    } else {
+        completion(nil, self.downloadError ?: @"download failed.");
+    }
+}
+
+@end
+
 #pragma mark - AppDelegate
 
 @interface MBInstallerApp : NSObject <NSApplicationDelegate, NSWindowDelegate, NSTextFieldDelegate>
@@ -319,6 +848,11 @@ static NSString *const kMacBethBranch  = @"main";
 @property (atomic, strong) NSTask *activeSyncTask;
 @property (atomic, assign) BOOL syncCancelled;
 
+// Self-update state
+@property (nonatomic, assign) BOOL isUpdatingSelf;
+@property (nonatomic, strong) MBUpdateDownloader *updateDownloader;
+@property (nonatomic, copy) NSString *selfUpdateTargetPath;
+
 @end
 
 @implementation MBInstallerApp
@@ -352,6 +886,8 @@ static NSString *const kMacBethBranch  = @"main";
     [self.window center];
     [self.window makeKeyAndOrderFront:nil];
     [NSApp activateIgnoringOtherApps:YES];
+
+    [self checkForInstallerUpdateUserInitiated:NO];
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication *)sender {
@@ -363,6 +899,18 @@ static NSString *const kMacBethBranch  = @"main";
     (void)sender;
     if (!self.isRunning) return NSTerminateNow;
     NSAlert *alert = [[NSAlert alloc] init];
+    if (self.isUpdatingSelf) {
+        alert.messageText = @"Update in Progress";
+        alert.informativeText = @"MacBeth Installer is currently downloading or installing an update. Do you want to cancel and quit?";
+        [alert addButtonWithTitle:@"Quit & Cancel"];
+        [alert addButtonWithTitle:@"Continue Updating"];
+        if ([alert runModal] == NSAlertFirstButtonReturn) {
+            [self.updateDownloader cancel];
+            self.updateDownloader = nil;
+            return NSTerminateNow;
+        }
+        return NSTerminateCancel;
+    }
     alert.messageText = @"Installation in Progress";
     alert.informativeText = @"Stopping now will terminate the active build process. Do you want to quit?";
     [alert addButtonWithTitle:@"Quit & Stop"];
@@ -454,13 +1002,27 @@ static NSString *const kMacBethBranch  = @"main";
         if (isGitRepo) {
             if (logBlock) logBlock(@"==> Fetching latest MacBeth (main) from GitHub...");
             if ([self runSyncCommand:@"/usr/bin/git"
-                                args:@[@"-C", cacheRepo, @"fetch", @"--depth", @"1", @"origin", kMacBethBranch]
+                                args:@[@"-C", cacheRepo, @"fetch", @"--depth", @"1", @"origin",
+                                       @"+refs/heads/main:refs/remotes/origin/main"]
                               output:&cmdOut] &&
                 [self runSyncCommand:@"/usr/bin/git"
-                                args:@[@"-C", cacheRepo, @"reset", @"--hard", [@"origin/" stringByAppendingString:kMacBethBranch]]
+                                args:@[@"-C", cacheRepo, @"reset", @"--hard", @"FETCH_HEAD"]
                               output:&cmdOut]) {
                 [self runSyncCommand:@"/usr/bin/git" args:@[@"-C", cacheRepo, @"clean", @"-fd"] output:nil];
                 synced = YES;
+            } else if (!self.syncCancelled) {
+                NSString *trimmed = [cmdOut stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (logBlock) {
+                    logBlock(trimmed.length
+                        ? [NSString stringWithFormat:@"warning: cached repo update failed: %@", trimmed]
+                        : @"warning: cached repo update failed; retrying with a fresh clone...");
+                }
+                [fm removeItemAtPath:cacheRepo error:nil];
+                cmdOut = nil;
+                if (logBlock) logBlock(@"==> Re-cloning latest MacBeth (main) from GitHub...");
+                synced = [self runSyncCommand:@"/usr/bin/git"
+                                         args:@[@"clone", @"--depth", @"1", @"--branch", kMacBethBranch, kMacBethRepoURL, cacheRepo]
+                                       output:&cmdOut];
             }
         } else {
             if (logBlock) logBlock(@"==> Cloning latest MacBeth (main) from GitHub...");
@@ -475,7 +1037,7 @@ static NSString *const kMacBethBranch  = @"main";
         if (synced && [fm fileExistsAtPath:cachedScript]) {
             [fm setAttributes:@{NSFilePosixPermissions: @0755} ofItemAtPath:cachedScript error:nil];
             NSString *shaOut = nil;
-            if ([self runSyncCommand:@"/usr/bin/git" args:@[@"-C", cacheRepo, @"rev-parse", @"--short", @"HEAD"] output:&shaOut]) {
+            if ([self runSyncCommand:@"/usr/bin/git" args:@[@"-C", cacheRepo, @"rev-parse", @"--short=7", @"HEAD"] output:&shaOut]) {
                 NSString *sha = [shaOut stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
                 if (commitOut) *commitOut = sha;
             }
@@ -527,6 +1089,10 @@ static NSString *const kMacBethBranch  = @"main";
     [appMenu addItemWithTitle:@"About MacBeth Installer"
                        action:@selector(orderFrontStandardAboutPanel:)
                 keyEquivalent:@""];
+    NSMenuItem *checkUpdatesItem = [appMenu addItemWithTitle:@"Check for Updates…"
+                                                      action:@selector(onCheckForUpdates:)
+                                               keyEquivalent:@""];
+    checkUpdatesItem.target = self;
     [appMenu addItem:[NSMenuItem separatorItem]];
     [appMenu addItemWithTitle:@"Quit MacBeth Installer"
                        action:@selector(terminate:)
@@ -687,7 +1253,7 @@ static NSString *const kMacBethBranch  = @"main";
                                           tooltip:@"Default ON for FNV & Skyrim, OFF for Fallout 3 & Oblivion. Translates to --no-steam or --with-steam."
                                            action:@selector(onSteamIntegrationToggled:)];
 
-    self.optSteamCloud = [self makeCheckbox:@"Steam Cloud via Steam Play (--steam-cloud)"
+    self.optSteamCloud = [self makeCheckbox:@"Steam Cloud via Steam Play"
                                     checked:NO
                                     tooltip:@"Opt-in native Steam Cloud sync via Steam Play (creates stub appmanifest & symlinks Saves/ automatically; requires Bridgeplay/NotProton). Not available for Fallout 3 or GOG."
                                      action:@selector(onSteamCloudToggled:)];
@@ -695,11 +1261,11 @@ static NSString *const kMacBethBranch  = @"main";
                              checked:NO
                              tooltip:@"Passes --dmg to wrap the built app bundle in a compressed .dmg image."
                               action:@selector(onOptionChanged:)];
-    self.optKeepCache = [self makeCheckbox:@"Keep build cache (--keep-cache)"
+    self.optKeepCache = [self makeCheckbox:@"Keep build cache"
                                    checked:NO
                                    tooltip:@"Keeps ~/Library/Caches/MacBeth after building for faster rebuilds."
                                     action:@selector(onKeepCacheToggled:)];
-    self.optKeepGhidra = [self makeCheckbox:@"Keep Ghidra project & P-code (--keep-ghidra)"
+    self.optKeepGhidra = [self makeCheckbox:@"Keep Ghidra project & P-code"
                                     checked:NO
                                     tooltip:@"Keeps the Ghidra project and exported P-code JSONL after translation (implies --keep-cache)."
                                      action:@selector(onKeepGhidraToggled:)];
@@ -2000,7 +2566,7 @@ static NSString *const kMacBethBranch  = @"main";
 
 - (void)setControlsRunning:(BOOL)running usePTY:(BOOL)usePTY {
     self.isRunning = running;
-    self.installButton.enabled = !running;
+    self.installButton.enabled = !running && !self.isUpdatingSelf;
     self.stopButton.enabled = running;
     self.sourceTabs.enabled = !running;
     self.browseButton.enabled = !running;
@@ -2270,6 +2836,262 @@ static NSString *const kMacBethBranch  = @"main";
     [self.runner stop];
 }
 
+#pragma mark - Self-Update
+
+- (void)onCheckForUpdates:(id)sender {
+    (void)sender;
+    [self checkForInstallerUpdateUserInitiated:YES];
+}
+
+- (void)checkForInstallerUpdateUserInitiated:(BOOL)userInitiated {
+    if (self.isUpdatingSelf) return;
+
+    NSString *localFull = MBLocalCommitSHA();
+    NSString *localShort = MBLocalShortSHA();
+    if (!localShort.length) localShort = localFull.length ? localFull : @"dev";
+    BOOL skip = [MBUpdateEnvValue(@"MACBETH_NO_SELF_UPDATE") isEqualToString:@"1"];
+    if (!userInitiated && (skip || !localFull.length || [localFull isEqualToString:@"dev"])) return;
+
+    NSString *manifestString = MBUpdateManifestURLString();
+    if (!manifestString.length) {
+        if (!userInitiated) return;
+        [self showUpdateError:@"The update manifest URL is invalid or untrusted.\n\nExpected a https://github.com/pedroh77/MacBeth/releases/ URL."
+                allowReleases:NO];
+        return;
+    }
+    NSURL *manifestURL = [NSURL URLWithString:manifestString];
+    if (userInitiated) self.statusLabel.stringValue = @"Checking for MacBeth Installer updates...";
+
+    __weak typeof(self) weakSelf = self;
+    NSURLSessionConfiguration *config = [NSURLSessionConfiguration ephemeralSessionConfiguration];
+    config.requestCachePolicy = NSURLRequestReloadIgnoringLocalCacheData;
+    config.timeoutIntervalForRequest = 10.0;
+    NSURLSession *session = [NSURLSession sessionWithConfiguration:config];
+    NSMutableURLRequest *request = [NSMutableURLRequest requestWithURL:manifestURL
+                                                          cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                      timeoutInterval:10.0];
+    NSURLSessionDataTask *task = [session dataTaskWithRequest:request
+                                           completionHandler:^(NSData *data, NSURLResponse *response, NSError *error) {
+        NSInteger status = 0;
+        if ([response isKindOfClass:[NSHTTPURLResponse class]]) {
+            status = [(NSHTTPURLResponse *)response statusCode];
+        }
+        NSDictionary *manifest = nil;
+        NSString *failure = nil;
+        if (error) {
+            failure = error.localizedDescription ?: @"network error";
+        } else if (status < 200 || status > 299) {
+            failure = [NSString stringWithFormat:@"The update manifest could not be fetched (HTTP %ld).", (long)status];
+        } else if (!data.length) {
+            failure = @"The update manifest response was empty.";
+        } else {
+            NSError *jsonError = nil;
+            id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:&jsonError];
+            if ([parsed isKindOfClass:[NSDictionary class]]) {
+                manifest = parsed;
+            } else {
+                failure = jsonError.localizedDescription ?: @"The update manifest could not be parsed.";
+            }
+        }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [session finishTasksAndInvalidate];
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            [strongSelf handleUpdateManifest:manifest
+                                       error:failure
+                               userInitiated:userInitiated
+                                   localFull:localFull
+                                  localShort:localShort];
+        });
+    }];
+    [task resume];
+}
+
+- (void)handleUpdateManifest:(NSDictionary *)manifest
+                       error:(NSString *)failure
+               userInitiated:(BOOL)userInitiated
+                   localFull:(NSString *)localFull
+                  localShort:(NSString *)localShort {
+    if (!userInitiated && (self.isRunning || self.isUpdatingSelf)) return;
+    if (!manifest) {
+        if (userInitiated) {
+            self.statusLabel.stringValue = @"Ready.";
+            [self showUpdateError:[NSString stringWithFormat:@"Could not check for updates.\n\n%@", failure ?: @"Unknown error."]
+                    allowReleases:YES];
+        }
+        return;
+    }
+    if (!MBManifestIndicatesUpdate(manifest, localFull, localShort)) {
+        if (userInitiated) {
+            self.statusLabel.stringValue = @"Ready.";
+            NSAlert *alert = [[NSAlert alloc] init];
+            alert.messageText = @"You're Up to Date";
+            alert.informativeText = [NSString stringWithFormat:@"MacBeth Installer %@ is the latest version.",
+                                     localShort];
+            [alert addButtonWithTitle:@"OK"];
+            [alert runModal];
+        }
+        return;
+    }
+
+    NSString *remoteShort = MBManifestRemoteShortSHA(manifest);
+    NSString *dmgURLString = MBTrimmedString(manifest[@"dmg_url"]);
+    NSString *dmgSHA = MBTrimmedString(manifest[@"dmg_sha256"]).lowercaseString;
+    self.statusLabel.stringValue = @"Ready.";
+
+    if (!MBAllowedUpdateURL(dmgURLString)) {
+        [self showUpdateError:@"The update manifest pointed at an untrusted download URL, so the update was aborted."
+                allowReleases:YES];
+        return;
+    }
+    if (!MBIsHexString(dmgSHA, 64)) {
+        [self showUpdateError:@"The update manifest is missing a valid SHA-256 checksum, so the update was aborted."
+                allowReleases:YES];
+        return;
+    }
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"MacBeth Installer Update Available";
+    alert.informativeText = [NSString stringWithFormat:
+        @"Installed build: %@\nAvailable build: %@\n\nDownload and install the update now? MacBeth Installer will relaunch automatically.",
+        localShort, remoteShort.length ? remoteShort : @"(unknown)"];
+    [alert addButtonWithTitle:@"Update & Relaunch"];
+    [alert addButtonWithTitle:@"Later"];
+    if ([alert runModal] != NSAlertFirstButtonReturn) return;
+
+    [self beginSelfUpdateWithDMGURLString:dmgURLString sha256:dmgSHA];
+}
+
+- (void)beginSelfUpdateWithDMGURLString:(NSString *)dmgURLString sha256:(NSString *)dmgSHA {
+    if (self.isUpdatingSelf || self.isRunning) return;
+    self.isUpdatingSelf = YES;
+    self.selfUpdateTargetPath = MBUpdateTargetAppPath();
+    self.lastErrorMessage = nil;
+    [self setControlsRunning:YES usePTY:NO];
+    self.stopButton.enabled = NO;
+    [self setLogVisible:YES];
+    [self appendLogLine:[NSString stringWithFormat:@"==> Downloading MacBeth Installer update from %@", dmgURLString]];
+    self.statusLabel.stringValue = @"Downloading MacBeth Installer update...";
+    self.progressBar.indeterminate = NO;
+    self.progressBar.doubleValue = 0.0;
+
+    NSString *dmgPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+        [NSString stringWithFormat:@"MacBeth-Installer-%@.dmg", NSUUID.UUID.UUIDString]];
+    MBUpdateDownloader *downloader = [[MBUpdateDownloader alloc] init];
+    self.updateDownloader = downloader;
+
+    __weak typeof(self) weakSelf = self;
+    downloader.progressBlock = ^(double fraction) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf || !strongSelf.isUpdatingSelf) return;
+            if (fraction < 0.0) {
+                strongSelf.progressBar.indeterminate = YES;
+                [strongSelf.progressBar startAnimation:nil];
+                strongSelf.statusLabel.stringValue = @"Downloading MacBeth Installer update...";
+                return;
+            }
+            strongSelf.progressBar.indeterminate = NO;
+            [strongSelf.progressBar stopAnimation:nil];
+            strongSelf.progressBar.doubleValue = MIN(100.0, MAX(0.0, fraction * 100.0));
+            strongSelf.statusLabel.stringValue = [NSString stringWithFormat:
+                @"Downloading MacBeth Installer update... %.0f%%", fraction * 100.0];
+        });
+    };
+    downloader.completionBlock = ^(NSString *downloadedPath, NSString *errorMessage) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            strongSelf.updateDownloader = nil;
+            if (errorMessage.length || !downloadedPath.length) {
+                [strongSelf failSelfUpdate:[NSString stringWithFormat:@"Download failed: %@",
+                                            errorMessage ?: @"unknown error"]
+                                   dmgPath:nil];
+                return;
+            }
+            [strongSelf installSelfUpdateFromDMG:downloadedPath sha256:dmgSHA];
+        });
+    };
+
+    NSString *startError = nil;
+    if (![downloader startWithURL:[NSURL URLWithString:dmgURLString]
+                  destinationPath:dmgPath
+                            error:&startError]) {
+        self.updateDownloader = nil;
+        [self failSelfUpdate:startError ?: @"Could not start the update download." dmgPath:nil];
+    }
+}
+
+- (void)installSelfUpdateFromDMG:(NSString *)dmgPath sha256:(NSString *)expectedSHA256 {
+    self.statusLabel.stringValue = @"Verifying and installing MacBeth Installer update...";
+    self.progressBar.indeterminate = YES;
+    [self.progressBar startAnimation:nil];
+    [self appendLogLine:@"==> Verifying SHA-256 and installing update..."];
+
+    NSString *targetPath = self.selfUpdateTargetPath.length ? self.selfUpdateTargetPath : MBUpdateTargetAppPath();
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        NSString *installError = nil;
+        BOOL ok = MBInstallUpdatedAppFromDMG(dmgPath, expectedSHA256, targetPath, &installError);
+        [[NSFileManager defaultManager] removeItemAtPath:dmgPath error:nil];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) strongSelf = weakSelf;
+            if (!strongSelf) return;
+            if (!ok) {
+                [strongSelf failSelfUpdate:installError ?: @"Failed to install the update." dmgPath:dmgPath];
+                return;
+            }
+            [strongSelf.progressBar stopAnimation:nil];
+            strongSelf.progressBar.indeterminate = NO;
+            strongSelf.progressBar.doubleValue = 100.0;
+            strongSelf.statusLabel.stringValue = @"Update installed. Relaunching MacBeth Installer...";
+            [strongSelf appendLogLine:[NSString stringWithFormat:@"==> Installed updated app at %@; relaunching...",
+                                        targetPath]];
+            strongSelf.isRunning = NO;
+            strongSelf.isUpdatingSelf = NO;
+            MBSpawnRelaunchHelper(targetPath);
+            [NSApp terminate:nil];
+        });
+    });
+}
+
+- (void)failSelfUpdate:(NSString *)message dmgPath:(NSString *)dmgPath {
+    if (dmgPath.length) [[NSFileManager defaultManager] removeItemAtPath:dmgPath error:nil];
+    self.updateDownloader = nil;
+    self.selfUpdateTargetPath = nil;
+    [self.progressBar stopAnimation:nil];
+    self.progressBar.indeterminate = NO;
+    self.isUpdatingSelf = NO;
+    self.statusLabel.stringValue = @"Ready.";
+    [self setControlsRunning:NO usePTY:NO];
+    [self appendLogLine:[NSString stringWithFormat:@"warning: self-update failed: %@", message]];
+    self.lastErrorMessage = message;
+
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Update Failed";
+    alert.informativeText = message;
+    [alert addButtonWithTitle:@"OK"];
+    [alert addButtonWithTitle:@"Download Manually"];
+    if ([alert runModal] == NSAlertSecondButtonReturn) {
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:kMacBethReleasesURL]];
+    }
+}
+
+- (void)showUpdateError:(NSString *)message allowReleases:(BOOL)allowReleases {
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Update Check Failed";
+    alert.informativeText = message;
+    [alert addButtonWithTitle:@"OK"];
+    if (!allowReleases) {
+        [alert runModal];
+        return;
+    }
+    [alert addButtonWithTitle:@"Open Releases Page"];
+    if ([alert runModal] == NSAlertSecondButtonReturn) {
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:kMacBethReleasesURL]];
+    }
+}
+
 #pragma mark - Log & Output Actions
 
 - (void)clearLog { self.logTextView.string = @""; }
@@ -2312,9 +3134,107 @@ static NSString *const kMacBethBranch  = @"main";
 
 @end
 
+#pragma mark - Headless Self-Update Self Test
+
+// CLI entry point: --self-update-test
+// Env: MACBETH_UPDATE_TEST_TARGET (required app bundle path to replace),
+//      MACBETH_UPDATE_TEST_LOCAL_COMMIT (optional simulated local commit),
+//      MACBETH_UPDATE_MANIFEST_URL (optional manifest override).
+// Exit codes: 0 = updated, 2 = already up to date, 1 = failure.
+static int MBRunSelfUpdateSelfTest(void) {
+    @autoreleasepool {
+        NSString *targetPath = MBUpdateEnvValue(@"MACBETH_UPDATE_TEST_TARGET");
+        if (!targetPath.length) {
+            fprintf(stderr, "error: MACBETH_UPDATE_TEST_TARGET is required (app bundle to replace)\n");
+            return 1;
+        }
+        NSString *manifestString = MBUpdateManifestURLString();
+        if (!manifestString.length) {
+            fprintf(stderr, "error: update manifest URL is invalid or not trusted\n");
+            return 1;
+        }
+        NSString *envLocalCommit = MBUpdateEnvValue(@"MACBETH_UPDATE_TEST_LOCAL_COMMIT");
+        NSString *localCommit = envLocalCommit.length ? envLocalCommit : MBLocalCommitSHA();
+        NSString *localShort = nil;
+        if (envLocalCommit.length) {
+            localShort = (envLocalCommit.length >= 7) ? [envLocalCommit substringToIndex:7] : envLocalCommit;
+        } else {
+            localShort = MBLocalShortSHA();
+        }
+        if (!localShort.length) localShort = localCommit.length ? localCommit : @"dev";
+        printf("manifest: %s\n", manifestString.UTF8String);
+        printf("local_commit: %s\n", localCommit.length ? localCommit.UTF8String : "(none)");
+        printf("target: %s\n", targetPath.UTF8String);
+
+        NSString *fetchError = nil;
+        NSDictionary *manifest = MBFetchManifestSync(manifestString, &fetchError);
+        if (!manifest) {
+            fprintf(stderr, "error: manifest fetch failed: %s\n",
+                    (fetchError ?: @"unknown error").UTF8String);
+            return 1;
+        }
+        NSString *remoteCommit = MBTrimmedString(manifest[@"commit"]).lowercaseString;
+        NSString *remoteShort = MBManifestRemoteShortSHA(manifest);
+        printf("remote_commit: %s\n", remoteCommit.length ? remoteCommit.UTF8String : "(none)");
+        printf("remote_short_sha: %s\n", remoteShort.length ? remoteShort.UTF8String : "(none)");
+
+        if (!MBManifestIndicatesUpdate(manifest, localCommit, localShort)) {
+            printf("status: up-to-date\n");
+            return 2;
+        }
+        printf("status: update-available\n");
+
+        NSString *dmgURLString = MBTrimmedString(manifest[@"dmg_url"]);
+        NSString *dmgSHA = MBTrimmedString(manifest[@"dmg_sha256"]).lowercaseString;
+        if (!MBAllowedUpdateURL(dmgURLString)) {
+            fprintf(stderr, "error: dmg_url is not a trusted URL: %s\n", dmgURLString.UTF8String);
+            return 1;
+        }
+        if (!MBIsHexString(dmgSHA, 64)) {
+            fprintf(stderr, "error: dmg_sha256 is not a 64-character hex digest: %s\n", dmgSHA.UTF8String);
+            return 1;
+        }
+        printf("dmg_url: %s\n", dmgURLString.UTF8String);
+        printf("dmg_sha256: %s\n", dmgSHA.UTF8String);
+
+        NSString *dmgPath = [NSTemporaryDirectory() stringByAppendingPathComponent:
+            [NSString stringWithFormat:@"macbeth-self-update-test-%@.dmg", NSUUID.UUID.UUIDString]];
+        NSString *downloadError = nil;
+        if (!MBDownloadFileSync(dmgURLString, dmgPath, &downloadError)) {
+            fprintf(stderr, "error: download failed: %s\n",
+                    (downloadError ?: @"unknown error").UTF8String);
+            return 1;
+        }
+        printf("downloaded: %s\n", dmgPath.UTF8String);
+
+        NSString *shaError = nil;
+        if (!MBVerifySHA256(dmgPath, dmgSHA, &shaError)) {
+            fprintf(stderr, "error: %s\n", (shaError ?: @"checksum verification failed").UTF8String);
+            [[NSFileManager defaultManager] removeItemAtPath:dmgPath error:nil];
+            return 1;
+        }
+        printf("checksum: ok\n");
+
+        NSString *installError = nil;
+        BOOL installed = MBInstallUpdatedAppFromDMG(dmgPath, dmgSHA, targetPath, &installError);
+        [[NSFileManager defaultManager] removeItemAtPath:dmgPath error:nil];
+        if (!installed) {
+            fprintf(stderr, "error: install failed: %s\n",
+                    (installError ?: @"unknown error").UTF8String);
+            return 1;
+        }
+        printf("status: updated\n");
+        printf("installed_to: %s\n", targetPath.UTF8String);
+        return 0;
+    }
+}
+
 int main(int argc, const char *argv[]) {
-    (void)argc;
-    (void)argv;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--self-update-test") == 0) {
+            return MBRunSelfUpdateSelfTest();
+        }
+    }
     @autoreleasepool {
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
