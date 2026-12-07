@@ -102,7 +102,7 @@ static id<MTLTexture> pp_lsfg_real_copy;
 static int pp_lsfg_extra_count;
 static double pp_lsfg_second_min_dur;
 static uint64_t pp_lsfg_last_ns;
-static double pp_lsfg_ema_dt = 1.0 / 30.0;
+static double pp_lsfg_ema_dt = 1.0 / 60.0;
 static int pp_logged_active;
 static uint64_t pp_reshade_last_ns;
 static uint64_t pp_overlay_last_ns;
@@ -841,13 +841,22 @@ int fnv_mtld3d_present_hook(
         // When the cap lands exactly on a hardware cadence (60 / 80 / 120 Hz on a 60 / 120 / 240 Hz
         // panel, i.e. ref_hz % fps == 0, or on a half-rate divisor such as 90 fps on 240 Hz), a
         // duration of exactly 1/fps sits right on the VSync boundary and a little scheduling jitter
-        // makes the driver hold the drawable for a second scanout. Subtract a 0.5 ms margin so those
-        // presents always land inside the intended frame.
+        // makes the driver hold the drawable for a second scanout. Subtract a proportional margin
+        // (0.7 ms at 60 Hz, 0.58 ms at 120 Hz, 0.29 ms at 240 Hz) so those presents always land
+        // inside the intended frame.
+        //
+        // This is *not* gated on vsync_on: CoreAnimation's presentDrawable:afterMinimumDuration:
+        // still snaps to hardware vblanks on fixed-refresh and ProMotion panels even when
+        // displaySyncEnabled == NO, so a VSync Off + explicit FPS cap (e.g. 60 FPS on a 60 Hz panel)
+        // overshoots into a 2-VSync hold exactly the same way. A fixed 0.5 ms margin was also wrong
+        // for high refresh: it became a runaway small fraction of 8.33 ms at 120 Hz and 4.17 ms at
+        // 240 Hz, so the margin is now proportional to the slot.
         double present_dur = min_dur;
-        if (vsync_on && ref_hz > 0 && min_dur > 0.002) {
-            int eff_fps = (max_fps > 0 && max_fps < ref_hz) ? max_fps : ref_hz;
+        if (ref_hz > 0 && min_dur > 0.002) {
+            int eff_fps = (max_fps > 0 && (!vsync_on || max_fps < ref_hz)) ? max_fps : ref_hz;
             if (eff_fps > 0 && ((ref_hz % eff_fps) == 0 || ((2 * ref_hz) % eff_fps) == 0)) {
-                present_dur = (min_dur > 0.0005) ? (min_dur - 0.0005) : min_dur;
+                double margin = fmin(0.0007, min_dur * 0.07);
+                present_dur = (min_dur > margin) ? (min_dur - margin) : min_dur;
             }
         }
 
@@ -882,15 +891,24 @@ int fnv_mtld3d_present_hook(
             int fg_mult = (lsfg_mode == 4) ? 4 : 2;
             double slot_dur = 0.0;
             if (min_dur > 0.0) {
-                // Subtract a small VSync margin when targeting the panel refresh rate so
-                // presentDrawable:afterMinimumDuration: never overshoots a 60 Hz VSync boundary
-                // into a 2-VSync hold, and never inflate slot_dur above 1 VSync during loading hitches.
-                slot_dur = (vsync_on && ref_hz > 0 && fabs(min_dur - vsync_dur) < 0.0005)
-                    ? (1.0 / ((double)ref_hz + 2.0))
-                    : min_dur;
+                // Paced path (VSync On, or VSync Off with an explicit FPS cap): each generated slot
+                // gets exactly one present_dur, which already carries the proportional cadence
+                // margin (~0.70 ms at 60 Hz, ~0.58 ms at 120 Hz, ~0.29 ms at 240 Hz).
+                slot_dur = present_dur;
             } else {
-                slot_dur = pp_lsfg_ema_dt / (double)fg_mult;
-                if (slot_dur > 1.0 / 30.0) slot_dur = 1.0 / 30.0;
+                // VSync Off + Unlocked (min_dur == 0): present immediately, with zero artificial
+                // hold. This is critical.
+                //
+                // The old code fed pp_lsfg_ema_dt / fg_mult into afterMinimumDuration:. But
+                // pp_lsfg_ema_dt is measured from *this* present loop, which is itself paced by
+                // that same afterMinimumDuration: value. That is a closed feedback loop: any
+                // small stall inflates the measured dt, which inflates slot_dur, which stretches
+                // the next measured dt further, monotonically, until the clamp (1/30 for a 2x
+                // slot) locks the game at 30 FPS with only 15 real frames/s -- exactly the
+                // sluggish death spiral users hit with Frame Gen + Unlocked frame rate.
+                // With slot_dur == 0 we take the [cb presentDrawable:drawable] path below and
+                // let the compositor free-run.
+                slot_dur = 0.0;
             }
 
             // Modes 3 (ANE 2x), 4 (ANE 4x) and 5 (MetalFX Camera 2x) use the native Apple engines on macOS 26+;
@@ -947,13 +965,13 @@ int fnv_mtld3d_present_hook(
                     // No generated image this interval (the engine is warming up, the pair was a
                     // cut, or it is still busy): show the real frame the pipeline owes next, while
                     // preserving the base cadence (fg_mult slots) so the async engine keeps its
-                    // full budget instead of collapsing into a 1-frame-late drop loop.
+                    // full budget instead of collapsing into a 1-frame-late drop loop. When
+                    // min_dur == 0.0 (VSync Off + Unlocked) real_dur is 0.0 and the drawable is
+                    // presented immediately.
                     pp_blit(cb, fg.realTex, drawable.texture, 1);
                     drawOverlayIfNeeded();
-                    double base_slot = (slot_dur > 0.0 && (present_dur <= 0.0 || slot_dur < present_dur))
-                        ? slot_dur : present_dur;
-                    double real_dur = (min_dur > 0.0 && base_slot > 0.0)
-                        ? (base_slot * (double)fg_mult) : present_dur;
+                    double real_dur = (min_dur > 0.0 && slot_dur > 0.0)
+                        ? (slot_dur * (double)fg_mult) : present_dur;
                     if (real_dur > 0.0) {
                         [cb presentDrawable:drawable afterMinimumDuration:real_dur];
                         return 2;

@@ -2584,13 +2584,23 @@ static void d3d_backend_present_impl(D3DState *s) {
                     second_min_dur = 1.0 / ((double)max_fps + 1.0);
                 }
             } else {
-                double slot_dt = lsfg_ema_dt / (double)fg_mult;
+                // VSync Off. CoreAnimation's afterMinimumDuration: still snaps to hardware
+                // vblanks on fixed-refresh and ProMotion panels even with displaySyncEnabled == NO,
+                // so an explicit cap must carry the same proportional cadence margin as the paced
+                // path (0.7 ms at 60 Hz, ~0.35 ms at 120 Hz, ~0.18 ms at 240 Hz).
+                //
+                // Never derive this hold from lsfg_ema_dt / fg_mult: lsfg_ema_dt is measured from
+                // this very present loop, which the hold itself paces, so feeding it back is a
+                // monotonic positive-feedback lock (measured dt -> bigger hold -> bigger measured
+                // dt) that collapses the game to ~30 FPS with half as many real frames.
                 if (max_fps > 0) {
                     double cap_dt = 1.0 / (double)max_fps;
-                    if (slot_dt < cap_dt) slot_dt = cap_dt;
+                    double margin = fmin(0.0007, cap_dt * 0.07);
+                    second_min_dur = (cap_dt > margin) ? (cap_dt - margin) : cap_dt;
+                } else {
+                    // Unlocked: present immediately, zero artificial hold.
+                    second_min_dur = 0.0;
                 }
-                if (slot_dt > 1.0 / 24.0) slot_dt = 1.0 / 24.0;
-                second_min_dur = slot_dt;
             }
 
             ensure_cmd();
@@ -2606,9 +2616,11 @@ static void d3d_backend_present_impl(D3DState *s) {
                 } else if (fg.status == FNVAppleFGReal && fg.realTex) {
                     blit(fg.realTex, drawable.texture, 0, 0, 1);
                     if (layer && layer.displaySyncEnabled) {
+                        double ref_slot = 1.0 / (double)ref_hz;
+                        ref_slot -= fmin(0.0007, ref_slot * 0.07);
                         double real_dur = (second_min_dur > 0.0)
                             ? (second_min_dur * (double)fg_mult)
-                            : ((double)fg_mult / ((double)ref_hz + 2.0));
+                            : (ref_slot * (double)fg_mult);
                         [cmd presentDrawable:drawable afterMinimumDuration:real_dur];
                     } else {
                         [cmd presentDrawable:drawable];
