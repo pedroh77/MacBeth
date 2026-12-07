@@ -191,7 +191,7 @@ def host_deployment_target():
 def find_unicorn(explicit):
     if explicit:
         return explicit
-    for candidate in ['/opt/homebrew/opt/unicorn', '/opt/homebrew', '/usr/local/opt/unicorn', '/usr/local']:
+    for candidate in ['/opt/homebrew/opt/unicorn', '/opt/homebrew', '/opt/local', '/usr/local/opt/unicorn', '/usr/local']:
         p = Path(candidate)
         if (p / 'include/unicorn/unicorn.h').is_file() and (p / 'lib/libunicorn.a').is_file():
             return p

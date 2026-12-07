@@ -213,7 +213,8 @@ static NSString *const kMacBethBranch  = @"main";
 @property (nonatomic, strong) NSButton *toolsRefreshButton;
 @property (nonatomic, assign) BOOL hasCLT;
 @property (nonatomic, assign) BOOL hasBrew;
-@property (nonatomic, strong) NSArray<NSString *> *missingBrewFormulas;
+@property (nonatomic, assign) BOOL hasMacPorts;
+@property (nonatomic, strong) NSArray<NSString *> *missingTools;
 
 // Source tabs & box
 @property (nonatomic, strong) NSSegmentedControl *sourceTabs;
@@ -328,7 +329,7 @@ static NSString *const kMacBethBranch  = @"main";
     self.repoRoot = [self resolveRepoRoot];
     self.runner = [[MBTaskRunner alloc] init];
     self.lineBuffer = [NSMutableString string];
-    self.missingBrewFormulas = @[];
+    self.missingTools = @[];
     self.detectedCopies = @[];
 
     __weak typeof(self) weakSelf = self;
@@ -605,7 +606,7 @@ static NSString *const kMacBethBranch  = @"main";
 
     // 2. Toolchain Box
     self.toolsBox = [self makeCardBoxWithTitle:@"Build Toolchain"];
-    self.toolsStatusLabel = [NSTextField labelWithString:@"Checking Apple Command Line Tools & Homebrew..."];
+    self.toolsStatusLabel = [NSTextField labelWithString:@"Checking Apple Command Line Tools, Homebrew & MacPorts..."];
     self.toolsStatusLabel.font = [NSFont systemFontOfSize:12];
     self.toolsStatusLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     self.toolsActionButton = [NSButton buttonWithTitle:@"Install Missing Tools"
@@ -688,7 +689,7 @@ static NSString *const kMacBethBranch  = @"main";
 
     self.optSteamCloud = [self makeCheckbox:@"Steam Cloud via Steam Play (--steam-cloud)"
                                     checked:NO
-                                    tooltip:@"Opt-in native Steam Cloud sync via Steam Play (creates stub appmanifest; requires Bridgeplay/NotProton). Not available for Fallout 3 or GOG."
+                                    tooltip:@"Opt-in native Steam Cloud sync via Steam Play (creates stub appmanifest & symlinks Saves/ automatically; requires Bridgeplay/NotProton). Not available for Fallout 3 or GOG."
                                      action:@selector(onSteamCloudToggled:)];
     self.optDMG = [self makeCheckbox:@"Package as disk image (.dmg)"
                              checked:NO
@@ -1259,7 +1260,7 @@ static NSString *const kMacBethBranch  = @"main";
             self.optSteamCloud.toolTip = @"Fallout 3 does not support Steam Cloud on Steam.";
         } else {
             self.optSteamCloud.enabled = !self.isRunning;
-            self.optSteamCloud.toolTip = @"Opt-in native Steam Cloud sync via Steam Play (creates stub appmanifest; requires Bridgeplay/NotProton).";
+            self.optSteamCloud.toolTip = @"Opt-in native Steam Cloud sync via Steam Play (creates stub appmanifest & symlinks Saves/ automatically; requires Bridgeplay/NotProton).";
         }
     }
 }
@@ -1567,6 +1568,100 @@ static NSString *const kMacBethBranch  = @"main";
     return nil;
 }
 
+- (NSString *)macPortsExecutablePath {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if ([fm isExecutableFileAtPath:@"/opt/local/bin/port"]) return @"/opt/local/bin/port";
+    return nil;
+}
+
+- (BOOL)hasGhidraInstalledWithBrewPrefix:(NSString *)brewPrefix {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *candidates = [NSMutableArray array];
+    if (brewPrefix.length > 0) {
+        [candidates addObject:[brewPrefix stringByAppendingPathComponent:@"opt/ghidra/libexec/support/analyzeHeadless"]];
+    }
+    [candidates addObjectsFromArray:@[
+        @"/opt/homebrew/opt/ghidra/libexec/support/analyzeHeadless",
+        @"/usr/local/opt/ghidra/libexec/support/analyzeHeadless",
+        @"/opt/homebrew/bin/analyzeHeadless",
+        @"/opt/local/bin/analyzeHeadless",
+        @"/usr/local/bin/analyzeHeadless",
+    ]];
+    for (NSString *path in candidates) {
+        if ([fm isExecutableFileAtPath:path]) return YES;
+    }
+    // MacPorts installs Ghidra into /opt/local/share/java/ghidra-<ver>/support/analyzeHeadless.
+    for (NSString *base in @[@"/opt/local/share/java", @"/opt/local/libexec"]) {
+        NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:base error:nil];
+        for (NSString *entry in entries) {
+            if (![[entry lowercaseString] hasPrefix:@"ghidra"]) continue;
+            NSString *headless = [[base stringByAppendingPathComponent:entry]
+                stringByAppendingPathComponent:@"support/analyzeHeadless"];
+            if ([fm isExecutableFileAtPath:headless]) return YES;
+        }
+    }
+    return NO;
+}
+
+- (BOOL)hasUnicornInstalledWithBrewPrefix:(NSString *)brewPrefix {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *prefixes = [NSMutableArray array];
+    if (brewPrefix.length > 0) {
+        [prefixes addObject:[brewPrefix stringByAppendingPathComponent:@"opt/unicorn"]];
+        [prefixes addObject:brewPrefix];
+    }
+    [prefixes addObjectsFromArray:@[
+        @"/opt/homebrew/opt/unicorn",
+        @"/opt/homebrew",
+        @"/opt/local",
+        @"/usr/local/opt/unicorn",
+        @"/usr/local",
+    ]];
+    for (NSString *prefix in prefixes) {
+        NSString *lib = [prefix stringByAppendingPathComponent:@"lib/libunicorn.a"];
+        NSString *hdr = [prefix stringByAppendingPathComponent:@"include/unicorn/unicorn.h"];
+        if ([fm fileExistsAtPath:lib] && [fm fileExistsAtPath:hdr]) return YES;
+    }
+    return NO;
+}
+
+- (BOOL)hasCmakeInstalledWithBrewPrefix:(NSString *)brewPrefix {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (brewPrefix.length > 0) {
+        if ([fm isExecutableFileAtPath:[brewPrefix stringByAppendingPathComponent:@"bin/cmake"]]) return YES;
+        if ([fm isExecutableFileAtPath:[brewPrefix stringByAppendingPathComponent:@"opt/cmake/bin/cmake"]]) return YES;
+    }
+    for (NSString *path in @[@"/opt/homebrew/bin/cmake", @"/opt/local/bin/cmake", @"/usr/local/bin/cmake"]) {
+        if ([fm isExecutableFileAtPath:path]) return YES;
+    }
+    return NO;
+}
+
+- (BOOL)hasFfmpegInstalledWithBrewPrefix:(NSString *)brewPrefix {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSMutableArray<NSString *> *prefixes = [NSMutableArray array];
+    if (brewPrefix.length > 0) {
+        [prefixes addObject:[brewPrefix stringByAppendingPathComponent:@"opt/ffmpeg"]];
+        [prefixes addObject:brewPrefix];
+    }
+    [prefixes addObjectsFromArray:@[
+        @"/opt/homebrew/opt/ffmpeg",
+        @"/opt/homebrew",
+        @"/opt/local",
+        @"/usr/local/opt/ffmpeg",
+        @"/usr/local",
+    ]];
+    for (NSString *prefix in prefixes) {
+        NSString *bin = [prefix stringByAppendingPathComponent:@"bin/ffmpeg"];
+        NSString *lib = [prefix stringByAppendingPathComponent:@"lib/libavcodec.dylib"];
+        NSString *hdr = [prefix stringByAppendingPathComponent:@"include/libavcodec/avcodec.h"];
+        if ([fm isExecutableFileAtPath:bin] || ([fm fileExistsAtPath:lib] && [fm fileExistsAtPath:hdr])) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 - (BOOL)runQuickCheck:(NSString *)launchPath args:(NSArray<NSString *> *)args {
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:launchPath];
@@ -1580,7 +1675,7 @@ static NSString *const kMacBethBranch  = @"main";
 }
 
 - (void)checkToolchainAsync {
-    self.toolsStatusLabel.stringValue = @"Checking Apple Command Line Tools & Homebrew...";
+    self.toolsStatusLabel.stringValue = @"Checking Apple Command Line Tools, Homebrew & MacPorts...";
     self.toolsStatusLabel.textColor = [NSColor secondaryLabelColor];
     self.toolsActionButton.hidden = YES;
     [self layoutControlsForContentSize:self.rootView.bounds.size];
@@ -1590,45 +1685,67 @@ static NSString *const kMacBethBranch  = @"main";
                    [self runQuickCheck:@"/usr/bin/xcrun" args:@[@"--find", @"clang"]];
         NSString *brew = [self brewExecutablePath];
         BOOL hasBrew = (brew != nil);
+        BOOL hasMacPorts = ([self macPortsExecutablePath] != nil);
+        NSString *brewPrefix = hasBrew
+            ? [[brew stringByDeletingLastPathComponent] stringByDeletingLastPathComponent]
+            : nil;
+
         NSMutableArray<NSString *> *missing = [NSMutableArray array];
-        if (hasBrew) {
-            NSFileManager *fm = [NSFileManager defaultManager];
-            NSString *brewPrefix = [[brew stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
-            for (NSString *pkg in @[@"ghidra", @"unicorn", @"cmake", @"ffmpeg"]) {
-                NSString *optPath = [[brewPrefix stringByAppendingPathComponent:@"opt"] stringByAppendingPathComponent:pkg];
-                NSString *binPath = [[brewPrefix stringByAppendingPathComponent:@"bin"] stringByAppendingPathComponent:pkg];
-                if (![fm fileExistsAtPath:optPath] && ![fm isExecutableFileAtPath:binPath]) {
-                    if (![self runQuickCheck:brew args:@[@"list", @"--versions", pkg]]) {
-                        [missing addObject:pkg];
-                    }
-                }
+        if (![self hasGhidraInstalledWithBrewPrefix:brewPrefix]) {
+            if (!hasBrew || ![self runQuickCheck:brew args:@[@"list", @"--versions", @"ghidra"]]) {
+                [missing addObject:@"ghidra"];
+            }
+        }
+        if (![self hasUnicornInstalledWithBrewPrefix:brewPrefix]) {
+            if (!hasBrew || ![self runQuickCheck:brew args:@[@"list", @"--versions", @"unicorn"]]) {
+                [missing addObject:@"unicorn"];
+            }
+        }
+        if (![self hasCmakeInstalledWithBrewPrefix:brewPrefix]) {
+            if (!hasBrew || ![self runQuickCheck:brew args:@[@"list", @"--versions", @"cmake"]]) {
+                [missing addObject:@"cmake"];
+            }
+        }
+        if (![self hasFfmpegInstalledWithBrewPrefix:brewPrefix]) {
+            if (!hasBrew || ![self runQuickCheck:brew args:@[@"list", @"--versions", @"ffmpeg"]]) {
+                [missing addObject:@"ffmpeg"];
             }
         }
 
         dispatch_async(dispatch_get_main_queue(), ^{
             self.hasCLT = clt;
             self.hasBrew = hasBrew;
-            self.missingBrewFormulas = missing;
+            self.hasMacPorts = hasMacPorts;
+            self.missingTools = missing;
             if (!clt) {
                 self.toolsStatusLabel.stringValue = @"Missing: Apple Command Line Tools (required for Clang & Python)";
                 self.toolsStatusLabel.textColor = [NSColor systemOrangeColor];
                 self.toolsActionButton.title = @"Install CLT";
                 self.toolsActionButton.hidden = NO;
-            } else if (!hasBrew) {
-                self.toolsStatusLabel.stringValue = @"Missing: Homebrew (required for ghidra, unicorn, cmake, ffmpeg)";
-                self.toolsStatusLabel.textColor = [NSColor systemOrangeColor];
-                self.toolsActionButton.title = @"Open brew.sh...";
-                self.toolsActionButton.hidden = NO;
-            } else if (missing.count > 0) {
-                self.toolsStatusLabel.stringValue = [NSString stringWithFormat:@"Missing Homebrew tools: %@",
+            } else if (missing.count == 0) {
+                NSString *pm = (hasBrew && hasMacPorts) ? @"Homebrew + MacPorts"
+                    : (hasMacPorts ? @"MacPorts" : (hasBrew ? @"Homebrew" : @"System"));
+                self.toolsStatusLabel.stringValue = [NSString stringWithFormat:
+                    @"All build tools ready (Apple CLT · %@ · ghidra · unicorn · cmake · ffmpeg)", pm];
+                self.toolsStatusLabel.textColor = [NSColor systemGreenColor];
+                self.toolsActionButton.hidden = YES;
+            } else if (hasBrew) {
+                self.toolsStatusLabel.stringValue = [NSString stringWithFormat:@"Missing tools: %@",
                                                      [missing componentsJoinedByString:@", "]];
                 self.toolsStatusLabel.textColor = [NSColor systemOrangeColor];
                 self.toolsActionButton.title = @"Install Missing Tools";
                 self.toolsActionButton.hidden = NO;
+            } else if (hasMacPorts) {
+                self.toolsStatusLabel.stringValue = [NSString stringWithFormat:@"Missing tools (MacPorts): %@",
+                                                     [missing componentsJoinedByString:@", "]];
+                self.toolsStatusLabel.textColor = [NSColor systemOrangeColor];
+                self.toolsActionButton.title = @"Copy port Command";
+                self.toolsActionButton.hidden = NO;
             } else {
-                self.toolsStatusLabel.stringValue = @"All build tools ready (Apple CLT · Homebrew · ghidra · unicorn · cmake · ffmpeg)";
-                self.toolsStatusLabel.textColor = [NSColor systemGreenColor];
-                self.toolsActionButton.hidden = YES;
+                self.toolsStatusLabel.stringValue = @"Missing: Homebrew or MacPorts (required for ghidra, unicorn, cmake, ffmpeg)";
+                self.toolsStatusLabel.textColor = [NSColor systemOrangeColor];
+                self.toolsActionButton.title = @"Open brew.sh...";
+                self.toolsActionButton.hidden = NO;
             }
             [self layoutControlsForContentSize:self.rootView.bounds.size];
         });
@@ -1648,29 +1765,41 @@ static NSString *const kMacBethBranch  = @"main";
         [alert runModal];
         return;
     }
-    if (!self.hasBrew) {
-        NSAlert *alert = [[NSAlert alloc] init];
-        alert.messageText = @"Install Homebrew";
-        alert.informativeText = @"Homebrew is needed to install ghidra, unicorn, cmake, and ffmpeg. Open https://brew.sh to install it, then click Refresh here.";
-        [alert addButtonWithTitle:@"Open brew.sh"];
-        [alert addButtonWithTitle:@"Cancel"];
-        if ([alert runModal] == NSAlertFirstButtonReturn) {
-            [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://brew.sh"]];
-        }
-        return;
-    }
-    if (self.missingBrewFormulas.count > 0) {
+    if (self.missingTools.count == 0) return;
+    if (self.hasBrew) {
         NSString *brew = [self brewExecutablePath];
         if (!brew) return;
         [self setLogVisible:YES];
         [self clearLog];
         NSMutableArray<NSString *> *args = [NSMutableArray arrayWithObject:@"install"];
-        [args addObjectsFromArray:self.missingBrewFormulas];
+        [args addObjectsFromArray:self.missingTools];
         self.statusLabel.stringValue = [NSString stringWithFormat:@"Installing via Homebrew: %@...",
-                                        [self.missingBrewFormulas componentsJoinedByString:@", "]];
+                                        [self.missingTools componentsJoinedByString:@", "]];
         self.progressBar.indeterminate = YES;
         [self.progressBar startAnimation:nil];
         [self startRunnerWithExe:brew args:args workingDirectory:self.repoRoot extraEnv:@{} usePTY:NO isToolInstall:YES];
+        return;
+    }
+    if (self.hasMacPorts) {
+        NSString *cmd = [NSString stringWithFormat:@"sudo port install %@",
+                         [self.missingTools componentsJoinedByString:@" "]];
+        NSPasteboard *pb = [NSPasteboard generalPasteboard];
+        [pb clearContents];
+        [pb setString:cmd forType:NSPasteboardTypeString];
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"Install Missing Tools via MacPorts";
+        alert.informativeText = [NSString stringWithFormat:
+            @"Copied to clipboard:\n\n%@\n\nRun this in Terminal, then click Refresh here.", cmd];
+        [alert runModal];
+        return;
+    }
+    NSAlert *alert = [[NSAlert alloc] init];
+    alert.messageText = @"Install Homebrew or MacPorts";
+    alert.informativeText = @"Homebrew (https://brew.sh) or MacPorts (https://www.macports.org) is needed to install ghidra, unicorn, cmake, and ffmpeg. Install one of them, then click Refresh here.";
+    [alert addButtonWithTitle:@"Open brew.sh"];
+    [alert addButtonWithTitle:@"Cancel"];
+    if ([alert runModal] == NSAlertFirstButtonReturn) {
+        [[NSWorkspace sharedWorkspace] openURL:[NSURL URLWithString:@"https://brew.sh"]];
     }
 }
 

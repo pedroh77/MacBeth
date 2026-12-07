@@ -34,9 +34,13 @@
     NSMutableDictionary<NSString *, NSString *> *env =
         [[[NSProcessInfo processInfo] environment] mutableCopy];
     NSString *curPath = env[@"PATH"] ?: @"/usr/bin:/bin:/usr/sbin:/sbin";
-    if (![curPath containsString:@"/opt/homebrew/bin"]) {
-        env[@"PATH"] = [@"/opt/homebrew/bin:/opt/homebrew/sbin:" stringByAppendingString:curPath];
+    if (![curPath containsString:@"/opt/local/bin"]) {
+        curPath = [@"/opt/local/bin:/opt/local/sbin:" stringByAppendingString:curPath];
     }
+    if (![curPath containsString:@"/opt/homebrew/bin"]) {
+        curPath = [@"/opt/homebrew/bin:/opt/homebrew/sbin:" stringByAppendingString:curPath];
+    }
+    env[@"PATH"] = curPath;
     env[@"TERM"] = usePTY ? @"xterm-256color" : @"dumb";
     env[@"PYTHONUNBUFFERED"] = @"1";
     if (extraEnv.count > 0) {

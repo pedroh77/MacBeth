@@ -516,10 +516,82 @@ if [ "$LANG_EXPLICIT" = yes ] && [ -z "$DOWNLOAD_MODE" ]; then
 fi
 
 ensure_brew_in_path() {
+	if [ -d /opt/local/bin ] && [[ ":$PATH:" != *":/opt/local/bin:"* ]]; then
+		export PATH="/opt/local/bin:/opt/local/sbin:$PATH"
+	fi
 	if ! command -v brew >/dev/null 2>&1 && [ -x /opt/homebrew/bin/brew ]; then
 		eval "$(/opt/homebrew/bin/brew shellenv)"
 		BREW_ADDED_TO_PATH=yes
 	fi
+}
+
+find_ghidra_headless() {
+	local cand d
+	if command -v analyzeHeadless >/dev/null 2>&1; then
+		command -v analyzeHeadless
+		return 0
+	fi
+	if command -v brew >/dev/null 2>&1; then
+		cand="$(brew --prefix ghidra 2>/dev/null)/libexec/support/analyzeHeadless"
+		if [ -x "$cand" ]; then
+			printf '%s\n' "$cand"
+			return 0
+		fi
+	fi
+	for cand in \
+		/opt/homebrew/opt/ghidra/libexec/support/analyzeHeadless \
+		/usr/local/opt/ghidra/libexec/support/analyzeHeadless; do
+		if [ -x "$cand" ]; then
+			printf '%s\n' "$cand"
+			return 0
+		fi
+	done
+	# MacPorts installs Ghidra into /opt/local/share/java/ghidra-<ver>/support/analyzeHeadless.
+	for d in /opt/local/share/java/ghidra* /opt/local/libexec/ghidra*; do
+		if [ -x "$d/support/analyzeHeadless" ]; then
+			cand="$d/support/analyzeHeadless"
+		fi
+	done
+	if [ -n "${cand:-}" ] && [ -x "$cand" ]; then
+		printf '%s\n' "$cand"
+		return 0
+	fi
+	return 1
+}
+
+find_unicorn_prefix() {
+	local p
+	if command -v brew >/dev/null 2>&1; then
+		p="$(brew --prefix unicorn 2>/dev/null || true)"
+		if [ -n "$p" ] && [ -f "$p/lib/libunicorn.a" ] && [ -f "$p/include/unicorn/unicorn.h" ]; then
+			printf '%s\n' "$p"
+			return 0
+		fi
+	fi
+	for p in /opt/homebrew/opt/unicorn /opt/homebrew /opt/local /usr/local/opt/unicorn /usr/local; do
+		if [ -f "$p/lib/libunicorn.a" ] && [ -f "$p/include/unicorn/unicorn.h" ]; then
+			printf '%s\n' "$p"
+			return 0
+		fi
+	done
+	return 1
+}
+
+has_cmake_tool() {
+	command -v cmake >/dev/null 2>&1 || [ -x /opt/homebrew/bin/cmake ] || [ -x /opt/local/bin/cmake ] || [ -x /usr/local/bin/cmake ]
+}
+
+has_ffmpeg_tool() {
+	local p
+	if command -v ffmpeg >/dev/null 2>&1; then
+		return 0
+	fi
+	for p in /opt/homebrew/opt/ffmpeg /opt/homebrew /opt/local /usr/local/opt/ffmpeg /usr/local; do
+		if [ -x "$p/bin/ffmpeg" ] || { [ -f "$p/lib/libavcodec.dylib" ] && [ -f "$p/include/libavcodec/avcodec.h" ]; }; then
+			return 0
+		fi
+	done
+	return 1
 }
 
 brew_install_quiet() {
@@ -578,15 +650,24 @@ require_brew() {
 # installs the JDK ghidra depends on keg-only, so it is neither linked nor registered with
 # /usr/libexec/java_home; resolve it from the formula's dependencies instead of hard-coding a version.
 ghidra_jdk_home() {
-	local dep prefix
-	for dep in $(brew deps ghidra 2>/dev/null | grep -E '^openjdk(@[0-9]+)?$'); do
-		prefix="$(brew --prefix "$dep" 2>/dev/null)" || continue
-		if [ -x "$prefix/libexec/openjdk.jdk/Contents/Home/bin/java" ]; then
-			printf '%s\n' "$prefix/libexec/openjdk.jdk/Contents/Home"
-			return 0
-		fi
-		if [ -x "$prefix/bin/java" ]; then
-			printf '%s\n' "$prefix"
+	local dep prefix jvm
+	if command -v brew >/dev/null 2>&1; then
+		for dep in $(brew deps ghidra 2>/dev/null | grep -E '^openjdk(@[0-9]+)?$'); do
+			prefix="$(brew --prefix "$dep" 2>/dev/null)" || continue
+			if [ -x "$prefix/libexec/openjdk.jdk/Contents/Home/bin/java" ]; then
+				printf '%s\n' "$prefix/libexec/openjdk.jdk/Contents/Home"
+				return 0
+			fi
+			if [ -x "$prefix/bin/java" ]; then
+				printf '%s\n' "$prefix"
+				return 0
+			fi
+		done
+	fi
+	for jvm in /opt/local/Library/Java/JavaVirtualMachines/*.jdk/Contents/Home \
+	           /Library/Java/JavaVirtualMachines/*.jdk/Contents/Home; do
+		if [ -x "$jvm/bin/java" ]; then
+			printf '%s\n' "$jvm"
 			return 0
 		fi
 	done
@@ -2178,30 +2259,30 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# Step 2: Check and install build tools (Homebrew)
+# Step 2: Check and install build tools (Homebrew / MacPorts)
 # ---------------------------------------------------------------------------
-step "Checking Homebrew tools (ghidra, unicorn, cmake, ffmpeg)"
+step "Checking build tools (ghidra, unicorn, cmake, ffmpeg)"
 
-require_brew "to install build tools (ghidra, unicorn, cmake, ffmpeg)"
+ensure_brew_in_path
 
 MISSING_BREW=()
-for pkg in ghidra unicorn cmake ffmpeg; do
-	if ! brew list "$pkg" >/dev/null 2>&1 && ! command -v "$pkg" >/dev/null 2>&1; then
-		MISSING_BREW+=("$pkg")
-	fi
-done
+find_ghidra_headless >/dev/null 2>&1 || MISSING_BREW+=(ghidra)
+find_unicorn_prefix  >/dev/null 2>&1 || MISSING_BREW+=(unicorn)
+has_cmake_tool                       || MISSING_BREW+=(cmake)
+has_ffmpeg_tool                      || MISSING_BREW+=(ffmpeg)
 
 if [ ${#MISSING_BREW[@]} -gt 0 ]; then
+	require_brew "to install missing build tools (${MISSING_BREW[*]})"
 	brew_install_quiet "Installing via Homebrew: ${MISSING_BREW[*]}" "${MISSING_BREW[@]}" \
 		|| die "Failed to install required Homebrew packages: ${MISSING_BREW[*]}"
 	BREW_INSTALLED+=("${MISSING_BREW[@]}")
 	remember_brew_packages "${MISSING_BREW[@]}"
 fi
 
-HEADLESS="$(brew --prefix ghidra)/libexec/support/analyzeHeadless"
-[ -x "$HEADLESS" ] || die "Ghidra analyzeHeadless not found at $HEADLESS"
-UNICORN_PREFIX="$(brew --prefix unicorn)"
-[ -f "$UNICORN_PREFIX/lib/libunicorn.a" ] || die "libunicorn.a not found at $UNICORN_PREFIX"
+HEADLESS="$(find_ghidra_headless || true)"
+[ -n "$HEADLESS" ] && [ -x "$HEADLESS" ] || die "Ghidra analyzeHeadless not found (checked Homebrew and MacPorts)"
+UNICORN_PREFIX="$(find_unicorn_prefix || true)"
+[ -n "$UNICORN_PREFIX" ] && [ -f "$UNICORN_PREFIX/lib/libunicorn.a" ] || die "libunicorn.a not found (checked Homebrew and MacPorts)"
 
 # Ghidra needs a JDK it can find by itself; hand it one explicitly (see ghidra_jdk_home).
 GHIDRA_JAVA_HOME="$(ghidra_jdk_home || true)"
@@ -2858,10 +2939,11 @@ setup_steam_cloud() {
 		--force; then
 		STEAM_CLOUD_CONFIGURED=yes
 		ok "Configured Steam Play tool (macbeth_proton) & stub appmanifest_${STEAM_APPID}.acf"
-		if [ -d "$HOME/Library/Application Support/Steam/steamapps/compatdata/$STEAM_APPID/pfx" ]; then
-			if python3 "$steam_play_py" link-saves "$GAME_ID" --appid "$STEAM_APPID"; then
-				STEAM_CLOUD_SAVES_LINKED=yes
-			fi
+		if python3 "$steam_play_py" link-saves "$GAME_ID" --appid "$STEAM_APPID"; then
+			STEAM_CLOUD_SAVES_LINKED=yes
+			ok "Symlinked local Saves/ directory into Steam compatdata ($STEAM_APPID)"
+		else
+			warn "Could not symlink Saves/ automatically; you can run link-saves manually later."
 		fi
 	else
 		warn "Could not finish Steam Cloud setup (ensure Steam has been opened once while logged in so appinfo.vdf exists)."
