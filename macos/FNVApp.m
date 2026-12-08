@@ -154,11 +154,24 @@ extern void d3d9_mtld3d_sync_scene_hook(void) __attribute__((weak));
 - (BOOL)wantsUpdateLayer { return YES; }
 - (BOOL)acceptsFirstResponder { return YES; }
 - (void)applyLockedDrawableSize {
-    if (lockedDrawableSize.width > 0 && lockedDrawableSize.height > 0 &&
-        [self.layer isKindOfClass:[CAMetalLayer class]]) {
-        CAMetalLayer *ml = (CAMetalLayer *)self.layer;
-        if (!CGSizeEqualToSize(ml.drawableSize, lockedDrawableSize)) {
-            ml.drawableSize = lockedDrawableSize;
+    if (lockedDrawableSize.width > 0 && lockedDrawableSize.height > 0) {
+        if ([self.layer isKindOfClass:[CAMetalLayer class]]) {
+            CAMetalLayer *ml = (CAMetalLayer *)self.layer;
+            if (!CGSizeEqualToSize(ml.drawableSize, lockedDrawableSize)) {
+                ml.drawableSize = lockedDrawableSize;
+            }
+        }
+        // Under mtld3d, presentation runs on an injected subview's CAMetalLayer. Clamp an
+        // oversized scaled HiDPI backing drawable (e.g. 5120x2880 on a 4K external monitor)
+        // down to the detected physical panel size without interfering with windowed sizes.
+        for (NSView *subview in self.subviews) {
+            if ([subview.layer isKindOfClass:[CAMetalLayer class]]) {
+                CAMetalLayer *sml = (CAMetalLayer *)subview.layer;
+                if (sml.drawableSize.width > lockedDrawableSize.width ||
+                    sml.drawableSize.height > lockedDrawableSize.height) {
+                    sml.drawableSize = lockedDrawableSize;
+                }
+            }
         }
     }
 }
@@ -185,6 +198,7 @@ extern void d3d9_mtld3d_sync_scene_hook(void) __attribute__((weak));
         if (!g_user_wanted_hud) {
             applyHudMode((CAMetalLayer *)subview.layer, @"disabled");
         }
+        [self applyLockedDrawableSize];
     }
 }
 @end
@@ -344,42 +358,26 @@ static void detectPhysicalDisplayPixels(NSScreen *screen,
         NSDictionary *opts = @{(__bridge NSString *)kCGDisplayShowDuplicateLowResolutionModes: @YES};
         CFArrayRef modes = CGDisplayCopyAllDisplayModes(did, (__bridge CFDictionaryRef)opts);
         if (modes) {
-            uint64_t bestAspectPixels = 0;
-            unsigned bestAspectW = 0, bestAspectH = 0;
-            uint64_t bestAnyPixels = 0;
-            unsigned bestAnyW = 0, bestAnyH = 0;
-
             CFIndex count = CFArrayGetCount(modes);
-            for (CFIndex i = 0; i < count; i++) {
-                CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
-                if (!m || !(CGDisplayModeGetIOFlags(m) & kDisplayModeNativeFlag)) continue;
-                size_t pw = CGDisplayModeGetPixelWidth(m);
-                size_t ph = CGDisplayModeGetPixelHeight(m);
-                if (pw < 640 || ph < 480 || pw > 16384 || ph > 16384) continue;
-                uint64_t pixels = (uint64_t)pw * (uint64_t)ph;
-                if (pixels > bestAnyPixels) {
-                    bestAnyPixels = pixels;
-                    bestAnyW = (unsigned)pw;
-                    bestAnyH = (unsigned)ph;
-                }
-                if (curAspect > 0.0) {
-                    double ma = (double)pw / (double)ph;
-                    if (fabs(ma - curAspect) <= 0.05 && pixels > bestAspectPixels) {
-                        bestAspectPixels = pixels;
-                        bestAspectW = (unsigned)pw;
-                        bestAspectH = (unsigned)ph;
+            if (count > 0) {
+                FNVDisplayModeDesc *descs = (FNVDisplayModeDesc *)calloc((size_t)count, sizeof(FNVDisplayModeDesc));
+                if (descs) {
+                    size_t n = 0;
+                    for (CFIndex i = 0; i < count; i++) {
+                        CGDisplayModeRef m = (CGDisplayModeRef)CFArrayGetValueAtIndex(modes, i);
+                        if (!m) continue;
+                        descs[n].logical_w = (unsigned)CGDisplayModeGetWidth(m);
+                        descs[n].logical_h = (unsigned)CGDisplayModeGetHeight(m);
+                        descs[n].pixel_w = (unsigned)CGDisplayModeGetPixelWidth(m);
+                        descs[n].pixel_h = (unsigned)CGDisplayModeGetPixelHeight(m);
+                        descs[n].is_native = (CGDisplayModeGetIOFlags(m) & kDisplayModeNativeFlag) ? 1 : 0;
+                        n++;
                     }
+                    fnv_select_physical_panel_size(descs, n, curAspect, backW, backH, &panelW, &panelH);
+                    free(descs);
                 }
             }
             CFRelease(modes);
-
-            if (bestAspectW > 0 && bestAspectH > 0) {
-                panelW = bestAspectW;
-                panelH = bestAspectH;
-            } else if (bestAnyW > 0 && bestAnyH > 0) {
-                panelW = bestAnyW;
-                panelH = bestAnyH;
-            }
         }
     }
 
@@ -1149,6 +1147,7 @@ static NSString *exeHash(NSURL *url) {
     hostMetalView = self.metalView;
     screenLayer = (CAMetalLayer *)self.metalView.layer;
     screenLayer.contentsScale = scale;
+    lockedDrawableSize = (nativeFullscreen || borderless) ? CGSizeMake(outW, outH) : CGSizeZero;
     if (!g_user_wanted_hud) {
         applyHudMode(screenLayer, @"disabled");
     }

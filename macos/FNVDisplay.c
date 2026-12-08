@@ -1,4 +1,5 @@
 #include "FNVDisplay.h"
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
@@ -55,6 +56,60 @@ unsigned fnv_display_scale_percent(void) { return scale_percent; }
 
 void fnv_display_configure(unsigned nw, unsigned nh) {
     fnv_display_configure_scaled(nw, nh, 100u);
+}
+
+void fnv_select_physical_panel_size(const FNVDisplayModeDesc *modes, size_t count,
+                                    double cur_aspect,
+                                    unsigned backing_w, unsigned backing_h,
+                                    unsigned *out_panel_w, unsigned *out_panel_h) {
+    // Priority tiers (pick the largest-pixel mode in the highest non-empty tier):
+    //   0: native && 1x (pixel == logical) && matches active aspect ratio
+    //   1: native && 1x (any aspect)
+    //   2: native && matches active aspect ratio (e.g. panel that only advertises HiDPI native)
+    //   3: non-native && 1x && matches active aspect ratio (external 4K/ultrawide without native flag)
+    //   4: native (any)
+    //   5: 1x (any)
+    uint64_t best_pixels[6] = {0};
+    unsigned best_w[6] = {0};
+    unsigned best_h[6] = {0};
+
+    for (size_t i = 0; i < count && modes; i++) {
+        unsigned pw = modes[i].pixel_w;
+        unsigned ph = modes[i].pixel_h;
+        if (pw < 640u || ph < 480u || pw > 16384u || ph > 16384u) continue;
+        unsigned lw = modes[i].logical_w;
+        unsigned lh = modes[i].logical_h;
+        int is_1x = (lw > 0u && lh > 0u && pw == lw && ph == lh);
+        int is_native = modes[i].is_native != 0;
+        int aspect_ok = (cur_aspect > 0.0 && fabs(((double)pw / (double)ph) - cur_aspect) <= 0.05);
+        uint64_t pixels = (uint64_t)pw * (uint64_t)ph;
+
+        int tier = -1;
+        if (is_native && is_1x && aspect_ok) tier = 0;
+        else if (is_native && is_1x) tier = 1;
+        else if (is_native && aspect_ok) tier = 2;
+        else if (is_1x && aspect_ok) tier = 3;
+        else if (is_native) tier = 4;
+        else if (is_1x) tier = 5;
+
+        if (tier >= 0 && pixels > best_pixels[tier]) {
+            best_pixels[tier] = pixels;
+            best_w[tier] = pw;
+            best_h[tier] = ph;
+        }
+    }
+
+    unsigned panel_w = backing_w;
+    unsigned panel_h = backing_h;
+    for (int t = 0; t < 6; t++) {
+        if (best_w[t] > 0u && best_h[t] > 0u) {
+            panel_w = best_w[t];
+            panel_h = best_h[t];
+            break;
+        }
+    }
+    if (out_panel_w) *out_panel_w = panel_w;
+    if (out_panel_h) *out_panel_h = panel_h;
 }
 
 unsigned fnv_display_width(void) { return width; }
