@@ -2407,14 +2407,18 @@ else
 	fi
 	if [ -n "$SYM_DIR" ] && [ -f "$SYM_DIR/functions.tsv" ]; then
 		ok "Using precomputed function & jump-table metadata ($SYM_DIR)"
-		rm -rf "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.gpr" "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.rep" "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.lock" "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.lock~"
-		run_logged_task "Disassembling & exporting P-code (~1 min, no Ghidra auto-analysis)" "$TRANS_WORK/ghidra-console.log" \
-			env XDG_CONFIG_HOME="$GHIDRA_CONFIG" GHIDRA_HEADLESS_MAXMEM=4G "$HEADLESS" "$GHIDRA_PROJ" "$GHIDRA_PROJ_NAME" \
-			-import "$EXE_PATH" -noanalysis \
-			-scriptPath "$SCRIPTS" \
-			-postScript ApplyMetadataAndDump.java "$SYM_DIR" "$JSONL" \
-			-log "$GHIDRA_LOG" -scriptlog "$TRANS_WORK/script.log" \
-			|| die "Ghidra P-code export failed (see $TRANS_WORK/ghidra-console.log)"
+		if [ -s "$JSONL" ] && [ -f "$JSONL.regs.json" ]; then
+			ok "Reusing cached P-code dump ($JSONL)"
+		else
+			rm -rf "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.gpr" "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.rep" "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.lock" "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.lock~"
+			run_logged_task "Disassembling & exporting P-code (~1 min, no Ghidra auto-analysis)" "$TRANS_WORK/ghidra-console.log" \
+				env XDG_CONFIG_HOME="$GHIDRA_CONFIG" GHIDRA_HEADLESS_MAXMEM=4G "$HEADLESS" "$GHIDRA_PROJ" "$GHIDRA_PROJ_NAME" \
+				-import "$EXE_PATH" -noanalysis \
+				-scriptPath "$SCRIPTS" \
+				-postScript ApplyMetadataAndDump.java "$SYM_DIR" "$JSONL" \
+				-log "$GHIDRA_LOG" -scriptlog "$TRANS_WORK/script.log" \
+				|| die "Ghidra P-code export failed (see $TRANS_WORK/ghidra-console.log)"
+		fi
 
 		run_logged_task "Emitting C translation units (~3 min)" "$TRANS_WORK/emit.log" \
 			python3 "$SCRIPT_DIR/tools/translate/emit.py" "$JSONL" "$GEN_DIR" \

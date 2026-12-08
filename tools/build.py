@@ -535,15 +535,36 @@ def main():
     if ffmpeg:
         print(f'  FFmpeg xWMA decoding enabled: {ffmpeg}', flush=True)
 
-    signature = hashlib.sha256(subprocess.check_output([cc, '--version']) + sdk.encode())
-    for header in sorted({hdr for directory in [R, M] for hdr in directory.rglob('*.h')}):
-        signature.update(str(header.relative_to(ROOT)).encode() + header.read_bytes())
-    # The extension's own headers (upstream/fme/*.h, fme_shim/*.h) and its command tables
-    # (*.inc) shape the objects too, and they live outside the two trees above.
+    base_sig = hashlib.sha256(subprocess.check_output([cc, '--version']) + sdk.encode())
+
+    # Scoped header signatures so editing a macOS/host/FME header does not invalidate hundreds of
+    # generated game translation units (tu_*.c / table.c / stubs.c), which only include rt.h (and
+    # optionally fme_hook_rt.h for FNV hooked chunks).
+    tu_sig = base_sig.copy()
+    rt_hdr = R / 'rt.h'
+    if rt_hdr.is_file():
+        tu_sig.update(str(rt_hdr.relative_to(ROOT)).encode() + rt_hdr.read_bytes())
+    tu_config = tu_sig.digest()
+
+    tu_fme_sig = tu_sig.copy()
+    fme_hook_hdr = R / 'fme_hook_rt.h'
+    if fme_hook_hdr.is_file():
+        tu_fme_sig.update(str(fme_hook_hdr.relative_to(ROOT)).encode() + fme_hook_hdr.read_bytes())
+    tu_fme_config = tu_fme_sig.digest()
+
+    fme_sig = base_sig.copy()
     for extra in sorted([*F.glob('*.h'), *F.glob('*.inc'), *FS.glob('*.h'), *FS.glob('*.txt')]):
         if extra.is_file():
-            signature.update(str(extra.relative_to(ROOT)).encode() + extra.read_bytes())
-    config = signature.digest()
+            fme_sig.update(str(extra.relative_to(ROOT)).encode() + extra.read_bytes())
+    fme_config = fme_sig.digest()
+
+    host_sig = base_sig.copy()
+    for header in sorted({hdr for directory in [R, M] for hdr in directory.rglob('*.h')}):
+        host_sig.update(str(header.relative_to(ROOT)).encode() + header.read_bytes())
+    for extra in sorted([*F.glob('*.h'), *F.glob('*.inc'), *FS.glob('*.h'), *FS.glob('*.txt')]):
+        if extra.is_file():
+            host_sig.update(str(extra.relative_to(ROOT)).encode() + extra.read_bytes())
+    host_config = host_sig.digest()
 
     old_manifest = {}
     if args.cache:
@@ -598,6 +619,18 @@ def main():
         if fme_build:
             write_plugin_names_inc(fme_inc / 'plugin_names.inc')
         fme_set = {p.resolve() for p in fme_sources()}
+        root_str = str(ROOT)
+        fme_inc_str = str(fme_inc)
+        codec_str = str(codec) if codec else None
+
+        def normalize_flag(flag):
+            if flag == fme_inc_str:
+                return '<fme_include>'
+            if flag == root_str or flag.startswith(root_str + '/'):
+                return '<root>' + flag[len(root_str):]
+            if codec_str and (flag == codec_str or flag.startswith(codec_str + '/')):
+                return '<codec>' + flag[len(codec_str):]
+            return flag
 
         def compile_one(item):
             idx, source = item
@@ -619,36 +652,49 @@ def main():
             if patched or matched:
                 compiled_source = tmp / ('patched-' + source.name)
                 compiled_source.write_bytes(content)
-            if source.resolve() in fme_set:
+            is_fme_src = source.resolve() in fme_set
+            if is_generated:
+                # Generated TUs only include rt.h (and fme_hook_rt.h when hooked), both in R.
+                # Keeping their flags minimal keeps their object cache immune to host/codec changes.
+                flags = ['-O1', '-I', str(R)]
+                if not probe and not host_check and not args.no_call_trace:
+                    flags.append('-DRT_CALLTRACE')
+                src_config = tu_fme_config if b'fme_hook_rt.h' in content else tu_config
+            elif is_fme_src:
                 # The extension's TUs see their own runtime view only (fme_shim/rt32.h, cpu32.h);
                 # mixing in upstream/recomp or upstream/recomp/host would collide with rt.h/host.h.
                 flags = ['-O1', '-DWITH_FME', '-DMACBETH_HOST',
                          '-I', str(FS), '-I', str(F), '-I', str(fme_inc)]
+                if profile['define']:
+                    flags.append(profile['define'])
+                if not probe and not host_check and not args.no_call_trace:
+                    flags.append('-DRT_CALLTRACE')
+                src_config = fme_config
             else:
                 flags = ['-O1', '-I', str(H), '-I', str(R), '-I', str(M)]
-            if profile['define']:
-                flags.append(profile['define'])
-            if fme_build:
-                flags.append('-DWITH_FME')
-            if script_ext_active and source.name == 'script_ext.c':
-                flags.append('-DFNV_SCRIPT_EXT_PATCHED=1')
-            if codec:
-                flags += ['-DFNV_HAVE_VORBIS', '-I', str(codec / 'include')]
-            if unicorn and source.name == 'fallback.c':
-                flags += ['-I', str(unicorn / 'include')]
-            if ffmpeg and source.name == 'xaudio2.c':
-                flags += ['-DSKYRIM_HAVE_FFMPEG', '-I', str(ffmpeg / 'include')]
-            if source.suffix == '.m':
-                flags += ['-fobjc-arc', '-Wno-deprecated-declarations']
-            if probe:
-                flags.append('-DFNV_PROBE')
-            elif not host_check and not args.no_call_trace:
-                flags.append('-DRT_CALLTRACE')
-            # The generated include directory is a per-run temp path; its *contents* (plugin_names.inc,
-            # hashed into `config` via upstream/fme/plugin_names.txt) are what identifies it, so the
-            # cache key stays stable across runs.
-            key_flags = ['<fme_include>' if f == str(fme_inc) else f for f in flags]
-            key = hashlib.sha256(config + json.dumps(base + key_flags).encode() + source.name.encode() + content).hexdigest()
+                if profile['define']:
+                    flags.append(profile['define'])
+                if fme_build:
+                    flags.append('-DWITH_FME')
+                if script_ext_active and source.name == 'script_ext.c':
+                    flags.append('-DFNV_SCRIPT_EXT_PATCHED=1')
+                if codec:
+                    flags += ['-DFNV_HAVE_VORBIS', '-I', str(codec / 'include')]
+                if unicorn and source.name == 'fallback.c':
+                    flags += ['-I', str(unicorn / 'include')]
+                if ffmpeg and source.name == 'xaudio2.c':
+                    flags += ['-DSKYRIM_HAVE_FFMPEG', '-I', str(ffmpeg / 'include')]
+                if source.suffix == '.m':
+                    flags += ['-fobjc-arc', '-Wno-deprecated-declarations']
+                if probe:
+                    flags.append('-DFNV_PROBE')
+                elif not host_check and not args.no_call_trace:
+                    flags.append('-DRT_CALLTRACE')
+                src_config = host_config
+            # Normalize per-checkout ROOT, generated fme_include, and codec paths so the object
+            # cache is shared cleanly between local quick-install.sh runs and MacBeth Installer.app.
+            key_flags = [normalize_flag(f) for f in flags]
+            key = hashlib.sha256(src_config + json.dumps(base + key_flags).encode() + source.name.encode() + content).hexdigest()
             stored = args.cache / (key + '.o') if args.cache else None
             if stored and stored.exists() and digest(stored) == old_manifest.get(stored.name):
                 return str(stored), True, matched, se_matched
@@ -712,7 +758,13 @@ def main():
                 raise ValueError(f'Missing FME ScriptCommands relocation labels: {missing_se[:10]}')
             print(f'  FME: patched {len(matched_se)} ScriptCommands references across generated TUs', flush=True)
         if args.cache:
-            (args.cache / 'manifest.json').write_text(json.dumps({Path(path).name: digest(Path(path)) for path in objects}, indent=2))
+            merged_manifest = {
+                name: h for name, h in old_manifest.items()
+                if (args.cache / name).is_file()
+            }
+            for path in objects:
+                merged_manifest[Path(path).name] = digest(Path(path))
+            (args.cache / 'manifest.json').write_text(json.dumps(merged_manifest, indent=2))
         if host_check:
             print(f'PASS: compiled {len(objects)} public game-host sources for arm64 macOS; no game inputs')
             return
