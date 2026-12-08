@@ -149,7 +149,41 @@ RT_TF_API void rt_tickfix_frame_values(double dDeltaMS, int bDisableClamp, float
     if (out_fMaxTime) *out_fMaxTime = fMaxTime;
 }
 
-RT_TF_API void rt_tickfix_update(uint32_t timer_addr, uint32_t fmaxtime_addr, float fMaxTimeDefault) {
+// Framerate-independent Z-key grab pull (ported from Fallout3-TEMPO's HookGrabPull; Fallout3-TEMPO
+// is MIT licensed, Copyright (c) 2026 Henry Carlsson).
+//
+// While a grabbed (Z key) body trails behind the crosshair, the engine adds a velocity toward the
+// hold point every frame, sized by the distance but NOT by the frame time. At high framerates that
+// pull is applied many more times per second, overshoots and feeds on itself, so spun bodies speed
+// up and get flung. fZKeyComplexHelperScale is a plain linear multiplier in that per-frame
+// calculation and its only runtime reader, so writing frameDelta*60 (in the same game-time units the
+// physics step uses, exactly like TEMPO's self->frameDelta * 60.0) makes the pull add per second
+// exactly what it adds at 60 FPS. TEMPO patches the -1.0 constant in the grab update; here the
+// multiplier setting itself is driven, which needs no code patch.
+RT_TF_API float rt_tickfix_grab_scale(double dDeltaMS, int bDisableClamp, float frameDeltaSec,
+                                      float defaultScale) {
+    // Paused / dialogue camera / a bad discovery result: keep vanilla behaviour.
+    if (bDisableClamp || !(defaultScale > 0.0f)) return defaultScale;
+    if (dDeltaMS <= 0.0) return defaultScale;
+
+    // Prefer TimeGlobal::frameDelta, which the engine already scaled by the global time multiplier
+    // (VATS / Turbo slow-motion), so the pull slows down with the physics instead of over-pulling.
+    double dt;
+    if (frameDeltaSec > 1e-5f && frameDeltaSec < 0.25f) {
+        dt = (double)frameDeltaSec;
+    } else {
+        double clamped_ms = dDeltaMS < 0.25 ? 0.25 : (dDeltaMS > 50.0 ? 50.0 : dDeltaMS);
+        dt = clamped_ms / 1000.0;
+    }
+
+    double k = dt * 60.0;
+    if (k > 4.0) k = 4.0;       // never pull harder than 4x vanilla
+    if (k < 1e-4) k = 1e-4;     // and never fully disarm it
+    return (float)(defaultScale * k);
+}
+
+RT_TF_API void rt_tickfix_update_full(uint32_t timer_addr, uint32_t fmaxtime_addr, float fMaxTimeDefault,
+                                      uint32_t grab_scale_addr, float grab_scale_default) {
     static uint64_t last_ns = 0;
     static uint64_t frames = 0;
 
@@ -171,11 +205,31 @@ RT_TF_API void rt_tickfix_update(uint32_t timer_addr, uint32_t fmaxtime_addr, fl
     rt_mem_write_f32(fmaxtime_addr, fMaxTime);
     rt_mem_write_f32(timer_addr + 4u, fClamp);
 
+    // TimeGlobal::frameDelta lives at +0x0C of the TimeGlobal instance; the singleton's
+    // bDisableClamp/fixedFrameMs/... precede it, so it is a separate object from BSTimer here.
+    float grab_scale = grab_scale_default;
+    if (grab_scale_addr) {
+        float frameDeltaSec = rt_mem_read_f32(timer_addr + 0x0Cu);
+        grab_scale = rt_tickfix_grab_scale(dDeltaMS, bDisableClamp, frameDeltaSec, grab_scale_default);
+        rt_mem_write_f32(grab_scale_addr, grab_scale);
+    }
+
     frames++;
     if (rt_trace_tickfix() && (frames == 2u || (frames % 60u) == 0u)) {
-        fprintf(stderr, "[tickfix] frame=%llu dDelta=%.3fms fClamp=%.3f fMaxTime=%.6f disable=%d\n",
-                (unsigned long long)frames, dDeltaMS, (double)fClamp, (double)fMaxTime, bDisableClamp);
+        if (grab_scale_addr) {
+            fprintf(stderr,
+                    "[tickfix] frame=%llu dDelta=%.3fms fClamp=%.3f fMaxTime=%.6f disable=%d grab=%.3f\n",
+                    (unsigned long long)frames, dDeltaMS, (double)fClamp, (double)fMaxTime, bDisableClamp,
+                    (double)grab_scale);
+        } else {
+            fprintf(stderr, "[tickfix] frame=%llu dDelta=%.3fms fClamp=%.3f fMaxTime=%.6f disable=%d\n",
+                    (unsigned long long)frames, dDeltaMS, (double)fClamp, (double)fMaxTime, bDisableClamp);
+        }
     }
+}
+
+RT_TF_API void rt_tickfix_update(uint32_t timer_addr, uint32_t fmaxtime_addr, float fMaxTimeDefault) {
+    rt_tickfix_update_full(timer_addr, fmaxtime_addr, fMaxTimeDefault, 0u, 0.0f);
 }
 
 // ---- one-time dynamic discovery of the guest PE's timer / fMaxTime sites -----------------------
@@ -334,6 +388,75 @@ RT_TF_API int rt_tickfix_discover_image(uint32_t ib, rt_tickfix_sites *out) {
     out->setting_method = maxtime_from_data && clamp_from_data ? "data"
                         : (maxtime_from_data || clamp_from_data ? "mixed" : "static");
 
+    // 2c. OPTIONAL: fZKeyComplexHelperScale, the Z-key "complex helper" grab-pull multiplier.
+    //     It is registered exactly like the settings above (Setting { vtbl, float value, name } in
+    //     the writable data section, name string in .rdata), but it is absent from some builds and
+    //     from every minimal/synthetic image, so nothing here may fail the scan. Fallout 3 and
+    //     Fallout: New Vegas both ship it (vanilla 2.0), and its only runtime reader is the per-frame
+    //     grab velocity calculation, where it is a plain linear multiplier.
+    uint32_t grab_scale = 0;
+    float grab_scale_default = 2.0f; // vanilla fZKeyComplexHelperScale when the slot is still BSS
+    {
+        uint32_t va_grab_str = 0;
+        for (uint32_t s = 0; s < nsec && !va_grab_str; s++) {
+            rt_tf_sec sec;
+            if (!rt_tf_sec_at(sec_tab + 40u * s, ib, img_sz, &sec)) continue;
+            if (!(sec.chars & 0x40000000u)) continue; // readable (.rdata / .data)
+            va_grab_str = rt_tf_find_str(sec.lo, sec.size, "fzkeycomplexhelperscale\0", 24);
+        }
+
+        if (va_grab_str) {
+            // Live Setting entry (the C++ static constructors have already run at Present()).
+            for (uint32_t s = 0; s < nsec && !grab_scale; s++) {
+                rt_tf_sec sec;
+                if (!rt_tf_sec_at(sec_tab + 40u * s, ib, img_sz, &sec)) continue;
+                if (!(sec.chars & 0x80000000u) || sec.size < 12u) continue;
+                uint32_t end = sec.lo + sec.size;
+                for (uint32_t a = (sec.lo + 3u) & ~3u; a + 12u <= end; a += 4u) {
+                    if (rt_tf_u32(a + 8u) != va_grab_str) continue; // name pointer
+                    uint32_t vt = rt_tf_u32(a);
+                    if (vt < ib || vt >= img_end) continue;         // vtbl must point into the image
+                    float cur = rt_mem_read_f32(a + 4u);
+                    if (!(cur > 0.01f && cur < 100.0f)) continue;    // plausible grab-pull multiplier
+                    grab_scale = a + 4u;
+                    grab_scale_default = cur;
+                    break;
+                }
+            }
+        }
+
+        // Fallback: PUSH <name string>; MOV ECX, <setting_va> in .text, for an image whose .data
+        // Setting entries are still zero (BSS-only slot, or discovery before the constructor ran).
+        if (va_grab_str && !grab_scale) {
+            for (uint32_t s = 0; s < nsec && !grab_scale; s++) {
+                rt_tf_sec sec;
+                if (!rt_tf_sec_at(sec_tab + 40u * s, ib, img_sz, &sec)) continue;
+                if (!(sec.chars & 0x20000000u) || sec.size < 10u) continue;
+                uint32_t end = sec.lo + sec.size;
+                for (uint32_t a = sec.lo; a + 10u <= end; a++) {
+                    if (MEM[a] != 0x68u || MEM[a + 5u] != 0xB9u) continue;
+                    if (rt_tf_u32(a + 1u) != va_grab_str) continue;
+                    uint32_t setting_va = rt_tf_u32(a + 6u);
+                    if (!setting_va) continue;
+                    uint32_t data_va = setting_va + 4u;
+                    if (!rt_tf_writable(data_va, ib, img_sz, sec_tab, nsec)) continue;
+                    // Live value wins; a still-zero slot means vanilla's 2.0 is the only sane default.
+                    float cur = rt_mem_read_f32(data_va);
+                    float def = cur;
+                    if (!(cur > 0.01f && cur < 100.0f)) {
+                        if (cur != 0.0f) continue;
+                        def = 2.0f;
+                    }
+                    grab_scale = data_va;
+                    grab_scale_default = def;
+                    break;
+                }
+            }
+        }
+    }
+    out->grab_scale = grab_scale;
+    out->grab_scale_default = grab_scale_default;
+
     uint32_t clamp_data_va = clamp_setting_va + 4u;
     uint32_t timer = 0;
 
@@ -460,7 +583,11 @@ RT_TF_API int rt_tickfix_discover_image(uint32_t ib, rt_tickfix_sites *out) {
                 int ok_pro = (MEM[p] == 0x55u && MEM[p + 1u] == 0x8Bu && MEM[p + 2u] == 0xECu) ||
                              (MEM[p] == 0x51u && MEM[p + 1u] == 0x56u) ||
                              (MEM[p] == 0x56u && MEM[p + 1u] == 0x8Bu && MEM[p + 2u] == 0xF1u) ||
-                             (MEM[p] == 0x53u && MEM[p + 1u] == 0x56u);
+                             (MEM[p] == 0x53u && MEM[p + 1u] == 0x56u) ||
+                             // Fallout 3 1.7.0.3: TimeGlobal::Update (0x0086C280) starts with
+                             // FLDZ; SUB ESP, 8; PUSH ESI; PUSH EDI (D9 EE 83 EC 08 56 57).
+                             (MEM[p] == 0xD9u && MEM[p + 1u] == 0xEEu && MEM[p + 2u] == 0x83u &&
+                              MEM[p + 3u] == 0xECu);
                 if (ok_pro) {
                     timer_update_va = p;
                     timer_sleep_ra = sleep_ra;
@@ -518,6 +645,8 @@ static os_unfair_lock g_tf_lock = OS_UNFAIR_LOCK_INIT;
 static os_unfair_lock g_tf_sec_lock = OS_UNFAIR_LOCK_INIT;
 static uint32_t g_tf_timer, g_tf_fmaxtime;
 static float g_tf_fmaxtime_default;
+static uint32_t g_tf_grab_scale;            // fZKeyComplexHelperScale float storage (0 = absent)
+static float g_tf_grab_scale_default = 2.0f; // vanilla grab-pull multiplier
 static int g_tf_state; // 0 = not attempted yet, 1 = active, -1 = unavailable (single attempt)
 static int g_tf_gtc_count;
 static uint32_t g_tf_gtc_min_ra, g_tf_gtc_max_ra;
@@ -544,6 +673,8 @@ static void rt_tickfix_discover_locked(void) {
     g_tf_timer = sites.timer;
     g_tf_fmaxtime = sites.fmaxtime;
     g_tf_fmaxtime_default = sites.fmaxtime_default;
+    g_tf_grab_scale = sites.grab_scale;
+    g_tf_grab_scale_default = sites.grab_scale > 0 ? sites.grab_scale_default : 2.0f;
     g_tf_gtc_count = sites.gtc_site_count;
     uint32_t min_ra = 0xFFFFFFFFu, max_ra = 0u;
     for (int i = 0; i < sites.gtc_site_count; i++) {
@@ -555,9 +686,14 @@ static void rt_tickfix_discover_locked(void) {
     g_tf_gtc_max_ra = max_ra;
     __sync_synchronize();
     g_tf_state = 1;
-    fprintf(stderr, "[tickfix] High FPS Physics Fix active (timer=%#x fMaxTime=%#x default=%.6f method=%s sec_timers=%d update=%#x)\n",
+    fprintf(stderr, "[tickfix] High FPS Physics Fix active (timer=%#x fMaxTime=%#x default=%.6f method=%s sec_timers=%d update=%#x",
             g_tf_timer, g_tf_fmaxtime, (double)g_tf_fmaxtime_default, method,
             g_tf_gtc_count, sites.timer_update_va);
+    if (g_tf_grab_scale)
+        fprintf(stderr, " grabScale=%#x default=%.3f)\n", g_tf_grab_scale,
+                (double)g_tf_grab_scale_default);
+    else
+        fprintf(stderr, " grabScale=0)\n");
 }
 
 static void rt_tickfix_discover(void) {
@@ -615,7 +751,9 @@ void rt_fallout_tickfix_before_gtc(CPU *c, uint32_t ra) {
 void rt_fallout_tickfix_present(void) {
     if (!rt_tickfix_enabled()) return;
     if (__builtin_expect(g_tf_state == 0, 0)) rt_tickfix_discover();
-    if (g_tf_state == 1) rt_tickfix_update(g_tf_timer, g_tf_fmaxtime, g_tf_fmaxtime_default);
+    if (g_tf_state == 1)
+        rt_tickfix_update_full(g_tf_timer, g_tf_fmaxtime, g_tf_fmaxtime_default, g_tf_grab_scale,
+                               g_tf_grab_scale_default);
 }
 
 #else

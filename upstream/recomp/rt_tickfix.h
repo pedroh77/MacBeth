@@ -44,6 +44,13 @@ typedef struct {
     uint32_t timer_sleep_ra;    // optional: return address of Sleep(10 - d) inside BSTimer::Update
     int gtc_site_count;         // secondary BSTimer::Update(GetTickCount()) sites found
     rt_tickfix_gtc_site gtc_sites[RT_TF_MAX_GTC_SITES];
+    // Optional: float storage of fZKeyComplexHelperScale (0 if not found). Fallout 3 and Fallout:
+    // New Vegas register it as a writable Setting { vtbl, float value, const char *name } in .data
+    // and the only runtime reader is the per-frame Z-key complex-helper velocity calculation, where
+    // it is a plain linear multiplier. Scaling it inversely with the frame time keeps the pulled
+    // object's acceleration framerate independent. Absence never fails discovery.
+    uint32_t grab_scale;        // SETTING VA + 4 (the float), or 0 when the image has no such setting
+    float grab_scale_default;   // vanilla fZKeyComplexHelperScale read at discovery time (or 2.0f)
 } rt_tickfix_sites;
 
 #ifdef RT_TICKFIX_TEST_EXPORT
@@ -53,4 +60,12 @@ int rt_tickfix_discover_image(uint32_t ib, rt_tickfix_sites *out);
 void rt_tickfix_frame_values(double dDeltaMS, int bDisableClamp, float fMaxTimeDefault,
                              float *out_fClamp, float *out_fMaxTime);
 void rt_tickfix_update(uint32_t timer_addr, uint32_t fmaxtime_addr, float fMaxTimeDefault);
+// Pure grab-scale math: the fZKeyComplexHelperScale value that keeps the Z-key grab pull
+// framerate independent. frameDeltaSec is TimeGlobal::frameDelta (seconds, already scaled by the
+// global time multiplier), used when plausible so VATS/Turbo slow-motion scales the pull too.
+float rt_tickfix_grab_scale(double dDeltaMS, int bDisableClamp, float frameDeltaSec,
+                            float defaultScale);
+// Test/diagnostic entry point: one full frame including the optional grab-scale write.
+void rt_tickfix_update_full(uint32_t timer_addr, uint32_t fmaxtime_addr, float fMaxTimeDefault,
+                            uint32_t grab_scale_addr, float grab_scale_default);
 #endif

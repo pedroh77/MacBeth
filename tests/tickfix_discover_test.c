@@ -13,6 +13,9 @@
 //   c) Zeroed .data + .text static initializers (Method B: PUSH <name>; MOV ECX, <setting_va>)
 //   d) A real FalloutNV.exe when one is installed on disk
 //   e) fClamp / fMaxTime math at 60, 80, 120, 240 and 400 FPS
+//   f) Fallout 3 1.7.0.3's TimeGlobal::Update prologue (FLDZ; SUB ESP, 8; PUSH ESI; PUSH EDI)
+//   g) fZKeyComplexHelperScale discovery (.data Setting scan and .text initializer fallback) and the
+//      framerate-independent grab-pull scale math (ported from Fallout3-TEMPO, MIT)
 #include <assert.h>
 #include <math.h>
 #include <stdint.h>
@@ -41,7 +44,6 @@ void rt_trap(CPU *c, int code, uint32_t addr) {
 // rt_tickfix_discover_image / rt_tickfix_frame_values / rt_tickfix_update are declared by
 // rt_tickfix.h (they are exported from rt_dispatch.c under -DRT_TICKFIX_TEST_EXPORT).
 void rt_fallout_tickfix_present(void);
-
 #define PASS(msg) do { printf("PASS: %s\n", (msg)); fflush(stdout); } while (0)
 
 // ---- guest image helpers ------------------------------------------------------------------------
@@ -100,6 +102,11 @@ static const sec_t k_sections[] = {
 #define VA_TIMER_CLAMP  (VA_TIMER + 4u)
 #define VA_VTBL         (IB + 0x1000u)   // any in-image pointer satisfies the vtbl range check
 #define VA_CODE         (IB + 0x1100u)
+#define VA_GRAB_STR     (IB + 0x2200u)   // "fZKeyComplexHelperScale"
+#define VA_GRAB_SET     (IB + 0x3300u)   // Setting { vtbl, float fZKeyComplexHelperScale, name }
+#define VA_GRAB_DATA    (VA_GRAB_SET + 4u)
+#define VA_TIMER2       (IB + 0x3400u)   // secondary BSTimer touched by the GetTickCount() site
+#define VA_GTC_FN       (IB + 0x1F00u)   // GetTickCount import thunk (operand of CALL [addr])
 
 // Strings + the two Setting structs as the C++ static constructors leave them in .data.
 static void build_settings(const char *maxtime_name, float maxtime,
@@ -171,6 +178,68 @@ static void emit_static_init(uint32_t at, uint32_t name_va, uint32_t setting_va)
     put32(at + 9, setting_va);
 }
 
+// The fZKeyComplexHelperScale Setting exactly as the C++ static constructor leaves it in .data.
+static void build_grab_setting(float scale) {
+    putbytes(VA_GRAB_STR, "fZKeyComplexHelperScale", 24);
+    put32(VA_GRAB_SET, VA_VTBL);
+    putf(VA_GRAB_DATA, scale);
+    put32(VA_GRAB_SET + 8, VA_GRAB_STR);
+}
+
+// Fallout 3 1.7.0.3 TimeGlobal::Update (0x0086C280), rebuilt from TEMPO's verified byte pattern:
+//   D9 EE                 FLDZ
+//   83 EC 08              SUB ESP, 8
+//   56 / 57               PUSH ESI / PUSH EDI
+//   8B 7C 24 14           MOV EDI, [ESP+0x14]
+//   8B F1                 MOV ESI, ECX
+//   2B 7E 14              SUB EDI, [ESI+0x14]
+//   ... CMP EAX, 0xA6 (166 ms max frame) ... CMP EAX, 10 ... CALL [Sleep]
+// The prologue only differs from the 1.7.0.4/FNV shapes by starting with FLDZ + SUB ESP, which is
+// what the discovery scanner must additionally recognise for secondary BSTimer/TimeGlobal instances.
+static void emit_fallout3_timeglobal_update(uint32_t at, int with_fallout3_prologue) {
+    for (uint32_t i = 0; i < 16u; i++) MEM[at + i] = 0xCC; // int3 padding before the entry point
+    uint32_t fn = at + 16u;
+    uint8_t pro[] = {
+        0xD9, 0xEE,                   // FLDZ
+        0x83, 0xEC, 0x08,             // SUB ESP, 8   (0x83, 0xE8 = SUB EAX: the near miss)
+        0x56,                         // PUSH ESI
+        0x57,                         // PUSH EDI
+        0x8B, 0x7C, 0x24, 0x14,       // MOV EDI, [ESP+0x14]
+        0x8B, 0xF1,                   // MOV ESI, ECX
+        0x2B, 0x7E, 0x14,             // SUB EDI, [ESI+0x14]
+    };
+    if (!with_fallout3_prologue) pro[3] = 0xE8; // SUB EAX, 8: matches none of the known prologues
+    putbytes(fn, pro, sizeof pro);
+    // NOP filler keeps the back-scan from stopping on a false entry point.
+    for (uint32_t i = (uint32_t)sizeof pro; i < 24u; i++) MEM[fn + i] = 0x90;
+    uint32_t a = fn + 26u;                     // the 166 ms clamp immediate
+    uint8_t body[] = {
+        0x81, 0xF8, 0xA6, 0x00, 0x00, 0x00, // +24 CMP EAX, 166   (immediate at a = fn+26)
+        0x90, 0x90,                         // +30 filler
+        0x83, 0xF8, 0x0A,                   // +32 CMP EAX, 10
+        0xFF, 0x15, 0, 0, 0, 0,             // +35 CALL [Sleep]
+        0xC3,                               // +41 RET
+    };
+    putbytes(fn + 24u, body, sizeof body);
+    put32(fn + 37u, VA_GTC_FN);
+    assert(a == fn + 26u);
+}
+
+// A direct caller of BSTimer::Update right after GetTickCount():
+//   CALL [GetTickCount] ; PUSH EAX ; MOV ECX, <secondary timer> ; CALL BSTimer::Update
+static void emit_gtc_site(uint32_t at, uint32_t timer_va, uint32_t update_va) {
+    uint8_t code[] = {
+        0xFF, 0x15, 0, 0, 0, 0, // +0  CALL [&GetTickCount]
+        0x50,                   // +6  PUSH EAX
+        0xB9, 0, 0, 0, 0,       // +7  MOV ECX, <timer>
+        0xE8, 0, 0, 0, 0,       // +12 CALL <BSTimer::Update>
+    };
+    putbytes(at, code, sizeof code);
+    put32(at + 2, VA_GTC_FN);
+    put32(at + 8, timer_va);
+    put32(at + 13, update_va - (at + 17u));
+}
+
 // ---- a) FNV / Fallout 3 1.7.0.3 (Pattern A) ------------------------------------------------------
 static void test_getint_pattern(void) {
     build_pe(k_sections, NSEC);
@@ -185,6 +254,9 @@ static void test_getint_pattern(void) {
     assert(fabsf(s.fmaxtime_default - 1.0f / 60.0f) < 1e-6f);
     assert(strcmp(s.timer_method, "getint") == 0);
     assert(strcmp(s.setting_method, "data") == 0);
+    // No fZKeyComplexHelperScale in this image: discovery still succeeds and reports its fallback.
+    assert(s.grab_scale == 0);
+    assert(s.grab_scale_default == 2.0f);
     PASS("Pattern A (GetInt indirection) finds the exact BSTimer and fMaxTime globals");
 }
 
@@ -256,6 +328,8 @@ static void test_stage_reporting(void) {
     assert(rt_tickfix_discover_image(IB, &s) == 0);
     assert(s.stage == 7 /* TIMER */ && s.timer == 0);
     assert(s.fmaxtime == VA_MAXTIME_DATA && s.clamp_setting_va == VA_CLAMP_SET);
+    // The optional grab-pull setting is absent here and that must not have failed the scan.
+    assert(s.grab_scale == 0);
     PASS("a failed scan reports the exact stage that broke instead of failing silently");
 }
 
@@ -397,8 +471,13 @@ static void test_real_falloutnv(void) {
     assert(s.clamp_setting_va == 0x011dee60u);
     assert(s.fmaxtime_default > 0.001f && s.fmaxtime_default < 0.1f);
     assert(strcmp(s.timer_method, "getint") == 0);
-    printf("  FalloutNV.exe: timer=%#x fMaxTime=%#x default=%.6f setting=%s timer_via=%s\n", s.timer,
-           s.fmaxtime, (double)s.fmaxtime_default, s.setting_method, s.timer_method);
+    // fZKeyComplexHelperScale: Setting at 0x011d0808, float value at 0x011d080c (vanilla 2.0).
+    assert(s.grab_scale == 0x011d080cu);
+    assert(fabsf(s.grab_scale_default - 2.0f) < 1e-6f);
+    printf("  FalloutNV.exe: timer=%#x fMaxTime=%#x default=%.6f setting=%s timer_via=%s"
+           " grab=%#x grab_default=%.3f\n",
+           s.timer, s.fmaxtime, (double)s.fmaxtime_default, s.setting_method, s.timer_method,
+           s.grab_scale, (double)s.grab_scale_default);
 
     // Same image with the C++ static constructors' Setting entries present (what the .data scan sees
     // once _initterm() and the INI load have finished): Method A must agree on the exact VAs.
@@ -427,6 +506,17 @@ static void test_real_falloutnv(void) {
     assert(fClamp >= 2.0f && fClamp <= 50.0f); // ~4 ms sleep => exact wall-clock delta
     assert(fMaxTime >= 1.0f / 300.0f && fMaxTime <= s.fmaxtime_default);
     assert(fMaxTime < fClamp / 1000.0f + 1e-4f); // Havok keeps a single step at this frame delta
+
+    // Present() also drives fZKeyComplexHelperScale. The raw PE has the slot zero-filled (BSS), so
+    // seed it with the discovered vanilla default exactly as the constructor/INI load would.
+    putf(s.grab_scale, s.grab_scale_default);
+    putf(s.timer + 0x0Cu, 1.0f / 240.0f);         // TimeGlobal::frameDelta at 240 FPS
+    usleep(4000);
+    rt_fallout_tickfix_present();
+    float grab = getf(s.grab_scale);
+    printf("  Present(): grab scale %.4f at frameDelta=1/240s (vanilla %.3f)\n", (double)grab,
+           (double)s.grab_scale_default);
+    assert(fabsf(grab - s.grab_scale_default * 0.25f) < 1e-4f);
     PASS("real FalloutNV.exe: timer=0x11f6394 fMaxTime=0x1267b38 discovered and driven by Present()");
 }
 
@@ -456,6 +546,188 @@ static void test_real_fallout3(void) {
     PASS("real Fallout3.exe: timer=0x123db70 fMaxTime=0x1117a6c + 4 secondary BSTimer sites discovered");
 }
 
+// ---- f) Fallout 3 1.7.0.3 TimeGlobal::Update prologue (FLDZ; SUB ESP, 8; PUSH ESI; PUSH EDI) ----
+// Fallout 3 1.7.0.3's TimeGlobal::Update starts with D9 EE 83 EC 08 56 57, which none of the older
+// prologue patterns matched, so no BSTimer::Update (and therefore no secondary BSTimer/TimeGlobal
+// GetTickCount() call site) was discovered for that build.
+static void build_fallout3_timeglobal_image(int with_fallout3_prologue) {
+    build_pe(k_sections, NSEC);
+    build_settings("fmaxtime:havok", 1.0f / 60.0f, "ifpsclamp:general", 0.0f);
+    emit_getint_path(VA_CODE);
+    emit_fallout3_timeglobal_update(VA_CODE + 0x100u, with_fallout3_prologue);
+    emit_gtc_site(VA_CODE + 0x400u, VA_TIMER2, VA_CODE + 0x100u + 16u);
+}
+
+static void test_fallout3_1703_prologue(void) {
+    rt_tickfix_sites s;
+    uint32_t update_va = VA_CODE + 0x100u + 16u;
+
+    build_fallout3_timeglobal_image(1);
+    assert(rt_tickfix_discover_image(IB, &s) == 1);
+    assert(s.timer == VA_TIMER);
+    assert(s.timer_update_va == update_va);
+    assert(s.timer_sleep_ra == update_va + 35u + 6u);
+    assert(s.gtc_site_count == 1);
+    assert(s.gtc_sites[0].abs_va == VA_TIMER2);
+    assert(s.gtc_sites[0].gtc_ra == VA_CODE + 0x400u + 6u);
+    printf("  Fallout 3 1.7.0.3 prologue: update=%#x sleep_ra=%#x sec_timers=%d\n", s.timer_update_va,
+           s.timer_sleep_ra, s.gtc_site_count);
+    PASS("Fallout 3 1.7.0.3 TimeGlobal::Update prologue discovers update VA + secondary timers");
+
+    // Negative control: a prologue two bits off from FLDZ; SUB ESP, 8 must still find nothing.
+    build_fallout3_timeglobal_image(0);
+    assert(rt_tickfix_discover_image(IB, &s) == 1);
+    assert(s.timer_update_va == 0 && s.timer_sleep_ra == 0 && s.gtc_site_count == 0);
+    PASS("an unknown TimeGlobal::Update prologue still fails closed (no false timer update site)");
+}
+
+// ---- g) fZKeyComplexHelperScale (framerate-independent Z-key grab pull) -----------------------
+static void test_grab_scale_discovery(void) {
+    rt_tickfix_sites s;
+
+    // .data Setting { vtbl, 2.0f, "fZKeyComplexHelperScale" } (Fallout 3 and FNV both ship 2.0).
+    build_pe(k_sections, NSEC);
+    build_settings("fmaxtime:havok", 1.0f / 60.0f, "ifpsclamp:general", 0.0f);
+    build_grab_setting(2.0f);
+    emit_getint_path(VA_CODE);
+    assert(rt_tickfix_discover_image(IB, &s) == 1);
+    assert(s.grab_scale == VA_GRAB_DATA);
+    assert(fabsf(s.grab_scale_default - 2.0f) < 1e-7f);
+    // ...and a non-vanilla live value is reported as the baseline, not the hardcoded 2.0.
+    build_grab_setting(3.5f);
+    assert(rt_tickfix_discover_image(IB, &s) == 1);
+    assert(s.grab_scale == VA_GRAB_DATA);
+    assert(fabsf(s.grab_scale_default - 3.5f) < 1e-7f);
+    PASS("fZKeyComplexHelperScale is found through the .data Setting scan (live value = default)");
+
+    // Implausible floats are not a Setting entry: a .data scan miss must not fabricate one.
+    build_pe(k_sections, NSEC);
+    build_settings("fmaxtime:havok", 1.0f / 60.0f, "ifpsclamp:general", 0.0f);
+    build_grab_setting(0.0f); // still BSS, and no .text initializer to recover it from
+    emit_getint_path(VA_CODE);
+    assert(rt_tickfix_discover_image(IB, &s) == 1);
+    assert(s.grab_scale == 0);
+    PASS("a zero / implausible fZKeyComplexHelperScale slot is rejected instead of half-adopted");
+
+    // .text fallback: PUSH <name string>; MOV ECX, <setting_va> with a still-zero .data slot => 2.0f.
+    build_pe(k_sections, NSEC);
+    putbytes(VA_MAXTIME_STR, "fmaxtime:havok", 15);
+    putbytes(VA_CLAMP_STR, "ifpsclamp:general", 18);
+    putbytes(VA_GRAB_STR, "fZKeyComplexHelperScale", 24);
+    emit_static_init(VA_CODE, VA_MAXTIME_STR, VA_MAXTIME_SET);
+    emit_static_init(VA_CODE + 32, VA_CLAMP_STR, VA_CLAMP_SET);
+    emit_getint_path(VA_CODE + 64);
+    emit_static_init(VA_CODE + 0x80, VA_GRAB_STR, VA_GRAB_SET);
+    assert(rt_tickfix_discover_image(IB, &s) == 1);
+    assert(strcmp(s.setting_method, "static") == 0);
+    assert(s.grab_scale == VA_GRAB_DATA);
+    assert(fabsf(s.grab_scale_default - 2.0f) < 1e-7f);
+    PASS("Method B recovers fZKeyComplexHelperScale from .text and assumes vanilla 2.0f for BSS");
+
+    // ...and a live slot value beats the 2.0f guess.
+    putf(VA_GRAB_DATA, 1.5f);
+    assert(rt_tickfix_discover_image(IB, &s) == 1);
+    assert(s.grab_scale == VA_GRAB_DATA);
+    assert(fabsf(s.grab_scale_default - 1.5f) < 1e-7f);
+    PASS("Method B prefers the live fZKeyComplexHelperScale over the 2.0f fallback");
+}
+
+// 10/30/60/120/240 FPS plus VATS slow-motion, paused, and the degenerate inputs.
+static float grab_scale_for(double delta_ms) {
+    return rt_tickfix_grab_scale(delta_ms, 0, 0.0f, 2.0f);
+}
+
+static void test_grab_scale_math(void) {
+    // The wall-clock path is used when TimeGlobal::frameDelta is not plausible (first frame / static
+    // image), clamped to the same 4000..20 FPS window the timer fix uses.
+    struct { double fps; float expect; } k_cases[] = {
+        {30.0, 4.0f},
+        {60.0, 2.0f},
+        {120.0, 1.0f},
+        {240.0, 0.5f},
+    };
+    for (int i = 0; i < (int)(sizeof k_cases / sizeof *k_cases); i++) {
+        double delta_ms = 1000.0 / k_cases[i].fps;
+        float got = grab_scale_for(delta_ms);
+        assert(fabsf(got - k_cases[i].expect) < 1e-5f);
+        printf("  %.0f FPS: grab scale %.4f (vanilla 2.0 => %.4fx)\n", (double)k_cases[i].fps, (double)got,
+               (double)got / 2.0);
+    }
+    // 10 FPS is a 100 ms frame, which the timer fix's 20 FPS (50 ms) floor clamps to: 3.0x, not 8x.
+    float at10 = grab_scale_for(1000.0 / 10.0);
+    assert(fabsf(at10 - 6.0f) < 1e-5f);
+    printf("  10 FPS: grab scale %.4f (3.0x; 100ms frame clamped to the 50ms floor)\n", (double)at10);
+    PASS("grab scale is 3.0x/2.0x/1.0x/0.5x/0.25x vanilla at 10/30/60/120/240 FPS");
+
+    // The 4.0x cap bounds a genuinely long game-time frame (TimeGlobal::frameDelta above the 50 ms
+    // wall-clock floor), so a hitched or slow-motion frame can never inflate the pull without bound.
+    assert(fabsf(rt_tickfix_grab_scale(100.0, 0, 0.1f, 2.0f) - 2.0f * 4.0f) < 1e-5f);
+    assert(fabsf(grab_scale_for(1e6) - 2.0f * 3.0f) < 1e-5f); // 20 FPS floor: 50 ms => 3.0x
+    // Sub-millisecond frames are clamped up to 0.25 ms, so the pull shrinks but stays non-zero.
+    float sub_ms = grab_scale_for(0.01);
+    assert(sub_ms > 0.0f && sub_ms < 0.05f);
+    PASS("grab scale saturates at 4x vanilla (>66ms game frame) and 3x (>=50ms hitch frame)");
+
+    // VATS / Turbo slow-motion: TimeGlobal::frameDelta is already multiplied by globalTimeMult, so
+    // the pull follows game time, not wall time (TEMPO's self->frameDelta * 60.0). Wall clock says
+    // 60 FPS (16.67 ms) while the game runs at 1/10 speed: 0.001667 s * 60 = 0.1x vanilla.
+    float vats = rt_tickfix_grab_scale(1000.0 / 60.0, 0, 0.01f / 6.0f, 2.0f);
+    assert(fabsf(vats - 2.0f * 0.1f) < 1e-5f);
+    printf("  VATS: 60 FPS wall clock, frameDelta=%.6fs => grab scale %.4f\n", (double)(0.01f / 6.0f),
+           (double)vats);
+    // ...and at plain 120 FPS the frameDelta path agrees with the wall-clock path.
+    assert(fabsf(rt_tickfix_grab_scale(1000.0 / 120.0, 0, 1.0f / 120.0f, 2.0f) - 1.0f) < 1e-5f);
+    PASS("grab scale follows TimeGlobal::frameDelta so VATS/Turbo slow-motion stops over-pulling");
+
+    // Paused (dialogue camera / loading screen), a bad discovery result, and a first frame.
+    assert(rt_tickfix_grab_scale(16.6667, 1, 1.0f / 60.0f, 2.0f) == 2.0f);
+    assert(rt_tickfix_grab_scale(16.6667, 0, 1.0f / 60.0f, 0.0f) == 0.0f);
+    assert(rt_tickfix_grab_scale(0.0, 0, 0.0f, 2.0f) == 2.0f);
+    assert(rt_tickfix_grab_scale(-5.0, 0, 0.0f, 2.0f) == 2.0f);
+    // frameDelta above the 0.25 s plausibility bound falls back to the wall clock.
+    assert(fabsf(rt_tickfix_grab_scale(1000.0 / 120.0, 0, 5.0f, 2.0f) - 1.0f) < 1e-5f);
+    PASS("paused / disabled / bad-scale / non-positive delta inputs keep the vanilla grab scale");
+}
+
+// rt_tickfix_update_full() writes the grab scale every frame at TimeGlobal+0x0C = frameDelta.
+static void test_update_grab_scale_write(void) {
+    build_pe(k_sections, NSEC);
+    putf(VA_MAXTIME_DATA, 1.0f / 60.0f);
+    put32(VA_TIMER, 0);
+    putf(VA_TIMER + 0x0Cu, 1.0f / 60.0f); // TimeGlobal::frameDelta (60 FPS)
+    putf(VA_GRAB_DATA, 2.0f);
+
+    rt_tickfix_update_full(VA_TIMER, VA_MAXTIME_DATA, 1.0f / 60.0f, VA_GRAB_DATA, 2.0f);
+    // 60 FPS of game time == vanilla pull strength; earlier tests already established the frame
+    // timestamp baseline, so this only asserts the scale the write lands on.
+    assert(fabsf(getf(VA_GRAB_DATA) - 2.0f) < 1e-5f);
+
+    putf(VA_TIMER + 0x0Cu, 1.0f / 240.0f); // 240 FPS
+    usleep(2000);
+    rt_tickfix_update_full(VA_TIMER, VA_MAXTIME_DATA, 1.0f / 60.0f, VA_GRAB_DATA, 2.0f);
+    float at240 = getf(VA_GRAB_DATA);
+    assert(fabsf(at240 - 0.5f) < 1e-5f); // 1/240 * 60 * 2.0
+    printf("  240 FPS: fZKeyComplexHelperScale written as %.4f\n", (double)at240);
+
+    // A 10x slower game clock at the same wall-clock rate pulls 10x softer.
+    putf(VA_TIMER + 0x0Cu, 1.0f / 2400.0f);
+    usleep(2000);
+    rt_tickfix_update_full(VA_TIMER, VA_MAXTIME_DATA, 1.0f / 60.0f, VA_GRAB_DATA, 2.0f);
+    assert(fabsf(getf(VA_GRAB_DATA) - 0.05f) < 1e-5f);
+
+    // Paused: back to vanilla, and rt_tickfix_update() (grab_scale 0) never touches the setting.
+    put32(VA_TIMER, 1);
+    usleep(2000);
+    rt_tickfix_update_full(VA_TIMER, VA_MAXTIME_DATA, 1.0f / 60.0f, VA_GRAB_DATA, 2.0f);
+    assert(fabsf(getf(VA_GRAB_DATA) - 2.0f) < 1e-6f);
+    put32(VA_TIMER, 0);
+    putf(VA_GRAB_DATA, 7.0f);
+    usleep(2000);
+    rt_tickfix_update(VA_TIMER, VA_MAXTIME_DATA, 1.0f / 60.0f);
+    assert(fabsf(getf(VA_GRAB_DATA) - 7.0f) < 1e-6f);
+    PASS("rt_tickfix_update_full writes fZKeyComplexHelperScale every frame, rt_tickfix_update does not");
+}
+
 int main(void) {
     // The frame-math and Present() tests must run with the fix enabled regardless of the shell.
     unsetenv("FNV_NO_TICKFIX");
@@ -468,6 +740,10 @@ int main(void) {
     test_stage_reporting();
     test_frame_math();
     test_update_writes();
+    test_fallout3_1703_prologue();
+    test_grab_scale_discovery();
+    test_grab_scale_math();
+    test_update_grab_scale_write();
     test_real_falloutnv();
     test_real_fallout3();
 
