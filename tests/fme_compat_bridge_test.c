@@ -211,8 +211,19 @@ enum { PLAIN = 0, OK = 1, PARTIAL = 2, NO = 3 };
 //   0x1400 GetNVSEVersion  - NVSE, implemented natively by FME.
 //   0x2200 GetLNVersion     - JIP LN NVSE's first command: catalogued, not implemented (a report stub).
 //   0x7f00+                - FME's own command range, always available.
+// The three extender plugins the last two batches complete, at the opcodes each registers them at: Project Nevada's
+// pn_nvse.dll from 0x2125, and the JIP LN NVSE / JohnnyGuitar NVSE commands Just Assorted Mods calls. The opcodes are
+// JIP's own registration comments in jip_nvse.cpp (/*2741*/REG_CMD(StopIdle), /*284B*/REG_CMD_ARR(GetNifBlockTranslation))
+// and plugin_names.txt, which lists them the same way.
 #define OP_NVSE_VERSION 0x1400u
 #define OP_JIP_VERSION 0x2200u
+#define OP_PN_BASE 0x2125u              /* PN_GetProjectileExplosion, with PN_GetConditionDamagePenalty at 0x212B */
+#define OP_PN_SET_EXPL_FORCE 0x2129u
+#define OP_PN_LISTCLEAR 0x212Au
+#define OP_PN_SET_COND_DMG 0x212Cu
+#define OP_JIP_STOPIDLE 0x2741u                /* JIP LN NVSE */
+#define OP_JIP_NIFBLOCKTRANSLATION 0x284Bu
+#define OP_JG_HIGHLIGHTBODYPARTALT 0x317Au     /* JohnnyGuitar NVSE */
 
 int main(int argc, char **argv) {
     const char *dir = argc > 1 ? argv[1] : ".";
@@ -303,6 +314,36 @@ int main(int argc, char **argv) {
     check("unknown opcodes are scanned", fme_macbeth_compat_scan_plugin(path, &r) == 1);
     check("unknown opcodes: NO", r.status == NO);
     check("unknown opcodes: report names the raw opcode", strstr(r.report, "opcode 0x5A5A") != NULL);
+
+    // ---- The batches MacBeth added: Project Nevada, and Just Assorted Mods' JIP/JohnnyGuitar commands ----
+    // Every command these mods call is registered and implemented, so a plugin using them scans as OK (Ready, with
+    // nothing missing). All eight of Project Nevada's opcodes: 0x2125-0x2128 are the projectile/explosion commands,
+    // 0x2129 is PN_SetExplosionForce, 0x212a PN_ListClear, 0x212b PN_GetConditionDamagePenalty and 0x212c
+    // PN_SetConditionDamagePenalty. The second plugin mixes JIP's StopIdle and GetNifBlockTranslation (0x2741, 0x284b),
+    // JohnnyGuitar's HighlightBodyPartAlt (0x317a) with Project Nevada's ListClear, as a JAM install does.
+    const uint16_t pn_ops[8] = {OP_PN_BASE,     0x2126u,        0x2127u,        0x2128u,
+                                OP_PN_SET_EXPL_FORCE, OP_PN_LISTCLEAR, 0x212Bu, OP_PN_SET_COND_DMG};
+    write_plugin(dir, "ProjectNevadaCore.esp", pn_ops, 8, path, sizeof path);
+    memset(&r, 0, sizeof r);
+    check("Project Nevada's plugin is scanned", fme_macbeth_compat_scan_plugin(path, &r) == 1);
+    check("Project Nevada: OK (Ready)", r.status == OK);
+    check("Project Nevada: eight commands, eight calls", r.commands == 8 && r.calls == 8);
+    check("Project Nevada: nothing missing", r.missing == 0 && r.missing_calls == 0);
+    check("Project Nevada: report names the owner", strstr(r.report, "Project Nevada") != NULL);
+
+    // Just Assorted Mods calls nine: SetIdleAnimPath (0x22ac), GetSelectedItemRef (0x270b), StopIdle (0x2741),
+    // RefreshItemsList (0x27e8), ShowQuantityMenu (0x2825), GetNifBlockTranslation (0x284b), GetAnimSequenceFrequency
+    // (0x285f), PlayAnimSequence (0x2904) and JohnnyGuitar's HighlightBodyPartAlt (0x317a).
+    const uint16_t jam_ops[9] = {0x22acu,         0x270bu,         OP_JIP_STOPIDLE, 0x27e8u,        0x2825u,
+                                 OP_JIP_NIFBLOCKTRANSLATION, 0x285fu, 0x2904u, OP_JG_HIGHLIGHTBODYPARTALT};
+    write_plugin(dir, "JustAssortedMods.esp", jam_ops, 9, path, sizeof path);
+    memset(&r, 0, sizeof r);
+    check("the JAM plugin is scanned", fme_macbeth_compat_scan_plugin(path, &r) == 1);
+    check("JAM: OK (Ready)", r.status == OK);
+    check("JAM: nine commands, nine calls", r.commands == 9 && r.calls == 9);
+    check("JAM: nothing missing", r.missing == 0 && r.missing_calls == 0);
+    check("JAM: report lists both extender owners", strstr(r.report, "JIP LN NVSE") != NULL &&
+                                                      strstr(r.report, "JohnnyGuitar NVSE") != NULL);
 
     // Robustness: an unreadable file is refused; a readable one that is not a plugin (or is cut
     // short) reads as "no scripts", which is the truthful verdict for it.

@@ -5,7 +5,20 @@
 - **Vendored commit:** `fa3b7ec56f4efb24fa4872deb6aed86d11f08bee`
 - **Local MacBeth deltas (kept minimal for easy upstream sync):**
   1. `fme_jip.c`: `#ifdef MACBETH_HOST` in the two `fpop()` helpers to read Ghidra/MacBeth's shift-register x87 layout via `fme_x87_pop(cpu)` (`return fme_x87_pop(cpu);` in both).
-  2. No other source file is modified. Everything else MacBeth needs lives outside this directory:
+  2. `plugin_names.txt`: a `#Project Nevada` section (base `2125`) for the eight `PN_*` commands below; nothing
+     else in the file moved.
+  3. `fme_nvse_input.c`: `fme_nvse_list_clear()`, a non-static entry point onto the file's own `ListClear` code, so
+     `fme_jip.c` can give Project Nevada's `PN_ListClear` the same BGSListForm handling instead of a copy of it.
+  4. `fme_jip.c`: 17 extender-plugin commands, written here (none copied from an extender; see the file header for the
+     sources read for behaviour). Their layouts were checked against xNVSE's, JIP LN NVSE's and CommonLibNV's headers:
+     * Project Nevada (`pn_nvse.dll`) — the eight commands Project Nevada Core and Rebalance call:
+       `PN_GetProjectileExplosion`, `PN_GetExplosionDamage`, `PN_GetExplosionForce`, `PN_SetExplosionDamage`,
+       `PN_SetExplosionForce`, `PN_ListClear`, `PN_GetConditionDamagePenalty`, `PN_SetConditionDamagePenalty`.
+     * Just Assorted Mods (JAM) — its JIP LN NVSE and JohnnyGuitar NVSE commands: `SetIdleAnimPath`, `StopIdle`,
+       `GetNifBlockTranslation`, `GetAnimSequenceFrequency`, `PlayAnimSequence`, `RefreshItemsList`,
+       `GetSelectedItemRef`, `ShowQuantityMenu`, `HighlightBodyPartAlt`.
+     With these registered, both mods scan as `Ready` in the mod manager instead of `Partial`.
+  5. Nothing else is modified. Everything else MacBeth needs lives outside this directory:
      - `upstream/recomp/host/fme_shim/` — the isolated runtime view (`rt32.h`, `cpu32.h`) the 18
        translation units here are compiled against, plus the declarative host hook list.
      - `upstream/recomp/host/fme_macbeth_shim.{h,c}` — the host side of that contract, including the

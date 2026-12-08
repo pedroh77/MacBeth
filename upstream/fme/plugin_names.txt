@@ -1539,3 +1539,12 @@ SetMCMModList
 GetMCMListWidth
 #ySI	21d0
 ySIGetTagTrait
+#Project Nevada	2125
+PN_GetProjectileExplosion
+PN_GetExplosionDamage
+PN_GetExplosionForce
+PN_SetExplosionDamage
+PN_SetExplosionForce
+PN_ListClear
+PN_GetConditionDamagePenalty
+PN_SetConditionDamagePenalty

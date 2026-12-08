@@ -553,7 +553,7 @@ def main():
     tu_fme_config = tu_fme_sig.digest()
 
     fme_sig = base_sig.copy()
-    for extra in sorted([*F.glob('*.h'), *F.glob('*.inc'), *FS.glob('*.h'), *FS.glob('*.txt')]):
+    for extra in sorted([*F.glob('*.h'), *F.glob('*.inc'), *F.glob('*.txt'), *FS.glob('*.h'), *FS.glob('*.txt')]):
         if extra.is_file():
             fme_sig.update(str(extra.relative_to(ROOT)).encode() + extra.read_bytes())
     fme_config = fme_sig.digest()
@@ -561,7 +561,7 @@ def main():
     host_sig = base_sig.copy()
     for header in sorted({hdr for directory in [R, M] for hdr in directory.rglob('*.h')}):
         host_sig.update(str(header.relative_to(ROOT)).encode() + header.read_bytes())
-    for extra in sorted([*F.glob('*.h'), *F.glob('*.inc'), *FS.glob('*.h'), *FS.glob('*.txt')]):
+    for extra in sorted([*F.glob('*.h'), *F.glob('*.inc'), *F.glob('*.txt'), *FS.glob('*.h'), *FS.glob('*.txt')]):
         if extra.is_file():
             host_sig.update(str(extra.relative_to(ROOT)).encode() + extra.read_bytes())
     host_config = host_sig.digest()
