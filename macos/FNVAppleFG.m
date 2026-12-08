@@ -538,7 +538,8 @@ static NSString *const kFGShaderSource =
     "  half nearest = change0;\n"
     "  half largest = change0;\n"
     "  half contrast = 0.0h;\n"
-    "  const int2 offs[4] = { int2(2, 0), int2(-2, 0), int2(0, 2), int2(0, -2) };\n"
+    "  const int step = max(2, (h + 540) / 540);\n"
+    "  const int2 offs[4] = { int2(step, 0), int2(-step, 0), int2(0, step), int2(0, -step) };\n"
     "  for (int k = 0; k < 4; ++k) {\n"
     "    int2 p = clamp(c + offs[k], int2(0), int2(w - 1, h - 1));\n"
     "    half3 ap = prev.read(uint2(p)).rgb;\n"
@@ -1631,7 +1632,7 @@ static void fg_mfx_encode(id<MTLDevice> dev, CVPixelBufferRef vectors, uint64_t 
     // History: a pair that was not fed leaves the interpolator describing a frame older than the one
     // it is given, so the stream is started again instead of being continued from it.
     int reset = g_mfx_first || (g_mfx_last_curr != prev_seq);
-    if (reset) { g_mfx_warmup = 2; g_mfx_first = 0; }
+    if (reset) { g_mfx_warmup = g_mfx_first ? 2 : 1; g_mfx_first = 0; }
     g_mfx_last_curr = curr_seq;
     int produces = (g_mfx_warmup == 0);
     if (!produces) g_mfx_warmup--;
@@ -1782,7 +1783,7 @@ static void fg_mfx_encode_camera(id<MTLDevice> dev, id<MTLTexture> ring_prev, id
     int use_ui = (prev_has_ui && curr_has_ui && scene_prev && scene_curr) ? 1 : 0;
     int ui_changed = (use_ui != g_mfx_last_ui);
     int reset = g_mfx_first || (g_mfx_last_curr != prev_seq) || cam_cut || ui_changed;
-    if (reset) { g_mfx_warmup = (cam_cut || ui_changed) ? 1 : 2; g_mfx_first = 0; }
+    if (reset) { g_mfx_warmup = g_mfx_first ? 2 : 1; g_mfx_first = 0; }
     g_mfx_last_ui = use_ui;
     g_mfx_last_curr = curr_seq;
     int produces = (g_mfx_warmup == 0);
@@ -2088,10 +2089,12 @@ static void fg_after_capture(uint64_t prev_seq, uint64_t curr_seq, int prev_slot
         return;
     }
     // The Neural Engine is given a few frames to show it keeps up; if it does not, MetalFX takes
-    // over for a while and the ANE is tried again later.
-    if (engine == FG_ENGINE_ANE && g_ane_samples >= 24 && interval > 0.002 && g_ane_time > 0.85 * interval) {
-        fprintf(stderr, "[apple-fg] ANE calls take %.1f ms of a %.1f ms interval; using MetalFX for 30 s\n",
-                g_ane_time * 1000.0, interval * 1000.0);
+    // over for a while and the ANE is tried again later. Floor the budget at a 60 Hz frame interval
+    // so fast Macs running 100-140+ FPS do not falsely evict a healthy 5-7 ms ANE session.
+    double ane_budget = fmax(interval, 1.0 / 60.0);
+    if (engine == FG_ENGINE_ANE && g_ane_samples >= 24 && interval > 0.002 && g_ane_time > 0.85 * ane_budget) {
+        fprintf(stderr, "[apple-fg] ANE calls take %.1f ms of a %.1f ms budget; using MetalFX for 30 s\n",
+                g_ane_time * 1000.0, ane_budget * 1000.0);
         atomic_store(&g_ane_disabled_until, fg_now() + 30.0);
         g_ane_samples = 0;
         engine = fg_mfx_available_now() ? FG_ENGINE_METALFX : FG_ENGINE_NONE;
@@ -2122,7 +2125,9 @@ static void fg_encode_blend(id<MTLCommandBuffer> cmd, id<MTLTexture> gen_tex, id
     // via uiTextureComposited=YES, copy it directly without heuristic diff-blending.
     int blend = (ui_composited && gen_tex && !gen_luma) ? 0 : (fg_blend_enabled() || gen_luma != nil);
     if (blend) {
-        float motion = (gen_luma != nil) ? 0.9f : 0.7f;
+        // Keep static HUD/background locked to crisp full-res frames, but drop weight rapidly on
+        // genuine motion so moving edges do not get double-exposure ghosting from mix(prev, curr, 0.5).
+        float motion = 0.45f;
         id<MTLComputeCommandEncoder> ce = [cmd computeCommandEncoder];
         if (ce) {
             [ce setComputePipelineState:g_pso_weight];
@@ -2336,7 +2341,9 @@ static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> 
     uint64_t prev_seq = g_cap_seq;
     if (atomic_load(&g_engine_ok) && fg_now() >= atomic_load(&g_resume_at) && prev_seq > 0 &&
         !(g_res_valid && g_res_epoch == epoch && g_res_curr_seq == prev_seq && g_res_count > 0)) {
-        double wait_sec = fmin(0.014, fmax(0.004, interval * 0.40));
+        // Wait long enough for a healthy async ANE/MetalFX pass (~5-8 ms at 4K) to land even when
+        // the base game runs at 100-140+ FPS (short interval), avoiding selective drop loops.
+        double wait_sec = fmin(0.014, fmax(0.009, interval * 0.55));
         os_unfair_lock_unlock(&g_lock);
         fg_wait_for_seq(prev_seq, epoch, wait_sec);
         os_unfair_lock_lock(&g_lock);
@@ -2441,11 +2448,11 @@ static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> 
         g_pres_slot = prev_slot;
         if (have) {
             g_miss_streak = 0;
-        } else if (++g_miss_streak > 90) {
-            // The engine cannot hold the frame rate at this size: stop for a while rather than
+        } else if (++g_miss_streak > 180) {
+            // The engine cannot hold the frame rate at this size: stop briefly rather than
             // showing one frame of added latency with no image to show for it.
-            if (fg_debug()) fprintf(stderr, "[apple-fg] %d intervals without an image; pausing for 10 s\n", g_miss_streak);
-            atomic_store(&g_resume_at, fg_now() + 10.0);
+            if (fg_debug()) fprintf(stderr, "[apple-fg] %d intervals without an image; pausing for 3 s\n", g_miss_streak);
+            atomic_store(&g_resume_at, fg_now() + 3.0);
             g_miss_streak = 0;
         }
     } else if (atomic_load(&g_engine_ok) && fg_now() >= atomic_load(&g_resume_at) &&
