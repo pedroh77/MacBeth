@@ -21,7 +21,7 @@
 #   --unpack-drm      unattended: allow downloading Steamless + Mono to strip SteamStub DRM
 #   --no-steam        keep Steam builds in offline mode (skip Steam launcher, overlay & libsteam_api.dylib; already default for Fallout 3 and Oblivion)
 #   --with-steam      opt into Steam launcher & Overlay for Fallout 3 / Oblivion Steam builds (off by default)
-#   --steam-cloud     opt into native Steam Cloud via Steam Play (auto-creates appmanifest; enables --with-steam for Oblivion; requires Bridgeplay/NotProton)
+#   --steam-cloud     opt into Steam Play (and native Steam Cloud where supported; auto-creates appmanifest; enables --with-steam for Fallout 3 / Oblivion; requires Bridgeplay/NotProton)
 #   -h, --help        show help text and exit
 #   game_path         optional GOG installer (.exe), folder containing FalloutNV.exe,
 #                     Fallout3.exe, TESV.exe, or Oblivion.exe + Data/, or an existing app bundle.
@@ -254,9 +254,10 @@ Options:
   --unpack-drm                  Unattended: strip SteamStub DRM with Steamless + Mono
   --no-steam                    Keep Steam builds offline (skip launcher & overlay)
   --with-steam                  Enable Steam launcher & Overlay for Fallout 3 / Oblivion Steam
-  --steam-cloud                 Opt into native Steam Cloud via Steam Play (creates stub
-                                  appmanifest; enables --with-steam for Oblivion; requires
-                                  an external Steam Play unlocker such as Bridgeplay/NotProton)
+  --steam-cloud                 Opt into Steam Play (and Steam Cloud where supported; creates
+                                  stub appmanifest; enables --with-steam for Fallout 3 /
+                                  Oblivion; requires an external Steam Play unlocker such as
+                                  Bridgeplay/NotProton)
   --mtld3d-dylib <path>         Use a local prebuilt libmtld3d.dylib instead of downloading
   --no-mtld3d                   Skip bundling mtld3d (build with legacy Metal backend only)
   --reshade-dylib <path>        Use a local prebuilt libmacbeth_reshade.dylib instead of downloading
@@ -292,7 +293,6 @@ UNPACK_DRM=no
 NO_STEAM=no
 WITH_STEAM=no
 STEAM_CLOUD=no
-FALLOUT3_CLOUD_WARNED=no
 GAME_ID=""
 GAME_ARG=""
 LEGACY_SCRIPT_EXT=no
@@ -490,26 +490,12 @@ fi
 if [ "$DOWNLOAD_MODE" = steam ] && [ "$GAME_ID" = fnv ] && [ "$LANG_CODE" = ja ]; then
 	validate_download_language steam fnv 22380
 fi
-warn_fallout3_no_steam_cloud() {
-	[ "$FALLOUT3_CLOUD_WARNED" = yes ] && return 0
-	FALLOUT3_CLOUD_WARNED=yes
-	STEAM_CLOUD=no
-	if [ "$WITH_STEAM" = yes ]; then
-		warn "Fallout 3 does not support Steam Cloud on Steam; ignoring --steam-cloud."
-	else
-		warn "Fallout 3 does not support Steam Cloud on Steam; ignoring --steam-cloud (pass --with-steam if you want Steam Overlay & playtime tracking)."
-	fi
-}
-
 if [ "$STEAM_CLOUD" = yes ] && [ "$NO_STEAM" = yes ]; then
-	die "Cannot combine --steam-cloud with --no-steam (Steam Cloud requires Steam integration)."
+	die "Cannot combine --steam-cloud with --no-steam (Steam Play requires Steam integration)."
 fi
 if [ "$STEAM_CLOUD" = yes ] && [ "$DOWNLOAD_MODE" = gog ]; then
 	warn "--steam-cloud only applies to Steam builds; ignoring it for --download-gog."
 	STEAM_CLOUD=no
-fi
-if [ "$STEAM_CLOUD" = yes ] && [ "$GAME_ID" = fallout3 ]; then
-	warn_fallout3_no_steam_cloud
 fi
 if [ -n "$DOWNLOAD_MODE" ] && [ ! -t 0 ]; then
 	if ! { [ "$DOWNLOAD_MODE" = gog ] && [ -n "${MACBETH_GOG_AUTH_URL:-}" ]; }; then
@@ -1046,9 +1032,6 @@ select_steam_download_target() {
 download_game_via_steamcmd() {
 	select_steam_download_target
 	validate_download_language steam "$STEAM_DL_GAME" "$STEAM_DL_APPID"
-	if [ "$STEAM_CLOUD" = yes ] && [ "$STEAM_DL_GAME" = fallout3 ]; then
-		warn_fallout3_no_steam_cloud
-	fi
 
 	ensure_brew_in_path
 	if ! command -v steamcmd >/dev/null 2>&1; then
@@ -2021,9 +2004,6 @@ else
 fi
 
 ok "Found $GAME_LABEL game files at: $ASSET_SRC"
-if [ "$STEAM_CLOUD" = yes ] && [ "$GAME_ID" = fallout3 ]; then
-	warn_fallout3_no_steam_cloud
-fi
 
 EXE_PATH="$ASSET_SRC/$GAME_EXE_NAME"
 
@@ -2527,6 +2507,7 @@ WANT_STEAM=no
 STEAM_ELIGIBLE=no
 if [ "$GAME_ID" = fallout3 ]; then
 	STEAM_DEFAULT_APPID="22370"
+	[ "$STEAM_CLOUD" = yes ] && WITH_STEAM=yes
 	[ "$WITH_STEAM" = yes ] && [ "$NO_STEAM" != yes ] && WANT_STEAM=yes
 	if [ "$WANT_STEAM" = yes ] && [ "$ACTUAL_SHA" != "$F3_GOG_EXE_SHA256" ] && { [ "$ACTUAL_SHA" = "$F3_STEAM_EXE_SHA256" ] || [ -f "$ASSET_SRC/steam_api.dll" ]; }; then
 		STEAM_ELIGIBLE=yes

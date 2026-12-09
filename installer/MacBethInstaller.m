@@ -1255,7 +1255,7 @@ static void MBSpawnRelaunchHelper(NSString *targetAppPath) {
 
     self.optSteamCloud = [self makeCheckbox:@"Steam Cloud via Steam Play"
                                     checked:NO
-                                    tooltip:@"Opt-in native Steam Cloud sync via Steam Play (creates stub appmanifest & symlinks Saves/ automatically; requires Bridgeplay/NotProton). Not available for Fallout 3 or GOG."
+                                    tooltip:@"Opt-in Steam Play integration (creates stub appmanifest & symlinks Saves/ for Steam Cloud where supported; requires Bridgeplay/NotProton). Not available for GOG."
                                      action:@selector(onSteamCloudToggled:)];
     self.optDMG = [self makeCheckbox:@"Package as disk image (.dmg)"
                              checked:NO
@@ -1820,14 +1820,8 @@ static void MBSpawnRelaunchHelper(NSString *targetAppPath) {
             BOOL defaultSteam = ([game isEqualToString:@"fnv"] || [game isEqualToString:@"skyrim"] || game.length == 0);
             self.optSteamIntegration.state = defaultSteam ? NSControlStateValueOn : NSControlStateValueOff;
         }
-        if ([game isEqualToString:@"fallout3"]) {
-            self.optSteamCloud.state = NSControlStateValueOff;
-            self.optSteamCloud.enabled = NO;
-            self.optSteamCloud.toolTip = @"Fallout 3 does not support Steam Cloud on Steam.";
-        } else {
-            self.optSteamCloud.enabled = !self.isRunning;
-            self.optSteamCloud.toolTip = @"Opt-in native Steam Cloud sync via Steam Play (creates stub appmanifest & symlinks Saves/ automatically; requires Bridgeplay/NotProton).";
-        }
+        self.optSteamCloud.enabled = !self.isRunning;
+        self.optSteamCloud.toolTip = @"Opt-in Steam Play integration (creates stub appmanifest & symlinks Saves/ for Steam Cloud where supported; requires Bridgeplay/NotProton).";
     }
 }
 
