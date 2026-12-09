@@ -15,9 +15,12 @@
 #include "FNVSceneFX.h"
 #include "scene_camera.h"
 
+static MacBethSunState g_test_sun;
+
 int macbeth_scene_sun_get(MacBethSunState *out) {
-    if (out) memset(out, 0, sizeof *out);
-    return 0;
+    if (!out) return 0;
+    *out = g_test_sun;
+    return g_test_sun.valid ? 1 : 0;
 }
 
 static float depth_meters_to_d24(float d_m, float near_u, float far_u) {
@@ -216,6 +219,148 @@ int main(void) {
         assert(halo_ao >= 0.90);
         assert(corner_ao <= 0.80);
 
+        // ---- Test 3: God Rays directional gating (no fake rays looking away from sun or with no sun) ----
+        // Bright overcast sky (upper half = sky with bright clouds, lower half = dark ground at d=10 m).
+        const uint32_t GW = 1280u, GH = 720u;
+        float *gdepth = (float *)malloc((size_t)GW * GH * sizeof(float));
+        uint8_t *gout = (uint8_t *)malloc((size_t)GW * GH * 4u);
+        assert(gdepth != NULL && gout != NULL);
+        for (uint32_t y = 0; y < GH; y++) {
+            float zval = (y < GH / 2u) ? 1.0f : depth_meters_to_d24(10.0f, near_u, far_u);
+            for (uint32_t x = 0; x < GW; x++) gdepth[(size_t)y * GW + x] = zval;
+        }
+        Mtld3dSceneHookInfo ginfo = info;
+        ginfo.width = GW;
+        ginfo.height = GH;
+        FNVSceneFXConfig gcfg;
+        memset(&gcfg, 0, sizeof gcfg);
+        gcfg.godrays = 1;
+        gcfg.debug_mode = 3; // Phase 3 debug buffer: god rays + contact shadows directly
+        fnv_graphics_set_scene_fx(&gcfg);
+
+        // 3a. No engine sun (valid=0): must fail closed -> zero rays despite bright sky.
+        memset(&g_test_sun, 0, sizeof g_test_sun);
+        fnv_scene_fx_reset();
+        run_gtao_4k(dev, queue, gdepth, GW, GH, &ginfo, gout);
+        double rays_no_sun = 0.0;
+        for (uint32_t y = GH / 2u + 20u; y < GH - 20u; y += 4u)
+            for (uint32_t x = 100u; x < GW - 100u; x += 4u)
+                rays_no_sun += (double)gout[((size_t)y * GW + x) * 4u + 1u] / 255.0; // green channel = god rays
+        assert(rays_no_sun < 1.0);
+
+        // 3b. Engine sun BEHIND the camera (cam dir = +Y, sun dir = -Y +Z): must emit zero rays!
+        g_test_sun.dir[0] = 0.0f;
+        g_test_sun.dir[1] = -0.8f;
+        g_test_sun.dir[2] =  0.6f;
+        g_test_sun.valid = 1;
+        g_test_sun.above_horizon = 1;
+        fnv_scene_fx_reset();
+        run_gtao_4k(dev, queue, gdepth, GW, GH, &ginfo, gout);
+        double rays_behind = 0.0;
+        for (uint32_t y = GH / 2u + 20u; y < GH - 20u; y += 4u)
+            for (uint32_t x = 100u; x < GW - 100u; x += 4u)
+                rays_behind += (double)gout[((size_t)y * GW + x) * 4u + 1u] / 255.0;
+        assert(rays_behind < 1.0);
+
+        // 3c. Engine sun IN FRONT of the camera (cam dir = +Y, sun dir = +Y +0.25*Z): must emit visible rays!
+        float inv_l = 1.0f / sqrtf(1.0f + 0.25f * 0.25f);
+        g_test_sun.dir[0] = 0.0f;
+        g_test_sun.dir[1] = 1.0f * inv_l;
+        g_test_sun.dir[2] = 0.25f * inv_l;
+        fnv_scene_fx_reset();
+        // Run 4 frames so exterior EMA settles and bright sky emits shafts
+        for (int f = 0; f < 4; f++) {
+            MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:GW height:GH mipmapped:NO];
+            cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            cd.storageMode = MTLStorageModeShared;
+            id<MTLTexture> ctex = [dev newTextureWithDescriptor:cd];
+            uint8_t *cbuf = (uint8_t *)malloc((size_t)GW * GH * 4u);
+            for (uint32_t y = 0; y < GH; y++) {
+                uint8_t v = (y < GH / 2u) ? 245u : 40u;
+                memset(cbuf + (size_t)y * GW * 4u, v, (size_t)GW * 4u);
+            }
+            [ctex replaceRegion:MTLRegionMake2D(0, 0, GW, GH) mipmapLevel:0 withBytes:cbuf bytesPerRow:GW * 4u];
+            free(cbuf);
+            MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                          width:GW height:GH mipmapped:NO];
+            dd.usage = MTLTextureUsageShaderRead;
+            dd.storageMode = MTLStorageModeShared;
+            id<MTLTexture> dtex = [dev newTextureWithDescriptor:dd];
+            [dtex replaceRegion:MTLRegionMake2D(0, 0, GW, GH) mipmapLevel:0 withBytes:gdepth bytesPerRow:GW * sizeof(float)];
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            fnv_mtld3d_scene_hook((__bridge void *)dev, (__bridge void *)cb,
+                                  (__bridge void *)ctex, (__bridge void *)dtex, NULL, &ginfo, NULL);
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (f == 3) {
+                [ctex getBytes:gout bytesPerRow:GW * 4u fromRegion:MTLRegionMake2D(0, 0, GW, GH) mipmapLevel:0];
+            }
+        }
+        double rays_facing = 0.0;
+        uint32_t facing_cnt = 0;
+        for (uint32_t y = GH / 2u + 5u; y < GH / 2u + 90u; y += 2u) {
+            for (uint32_t x = GW / 2u - 160u; x < GW / 2u + 160u; x += 2u) {
+                rays_facing += (double)gout[((size_t)y * GW + x) * 4u + 1u] / 255.0;
+                facing_cnt++;
+            }
+        }
+        double rays_facing_mean = rays_facing / (double)facing_cnt;
+        printf("Test 3 (God Rays directional gate): no_sun_sum=%.3f behind_sum=%.3f facing_mean=%.4f\n",
+               rays_no_sun, rays_behind, rays_facing_mean);
+        assert(rays_facing_mean > 0.05);
+
+        // Case 3d: lighting sun (dir) faces camera, but visible sun disc (vis_dir) is BEHIND camera
+        // (reproduces FNV's E-NE NiDirectionalLight vs E-SE visible sun disc split): god rays MUST
+        // follow vis_dir and stay suppressed!
+        g_test_sun = (MacBethSunState){
+            .dir = { 0.0f, 1.0f * inv_l, 0.25f * inv_l },
+            .vis_dir = { 0.0f, -1.0f * inv_l, 0.25f * inv_l },
+            .valid = 1,
+            .above_horizon = 1,
+            .vis_above_horizon = 1,
+        };
+        fnv_scene_fx_reset();
+        for (int f = 0; f < 4; f++) {
+            MTLTextureDescriptor *cd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm
+                                                                                          width:GW height:GH mipmapped:NO];
+            cd.usage = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead;
+            cd.storageMode = MTLStorageModeShared;
+            id<MTLTexture> ctex = [dev newTextureWithDescriptor:cd];
+            uint8_t *cbuf = (uint8_t *)malloc((size_t)GW * GH * 4u);
+            for (uint32_t y = 0; y < GH; y++) {
+                uint8_t v = (y < GH / 2u) ? 245u : 40u;
+                memset(cbuf + (size_t)y * GW * 4u, v, (size_t)GW * 4u);
+            }
+            [ctex replaceRegion:MTLRegionMake2D(0, 0, GW, GH) mipmapLevel:0 withBytes:cbuf bytesPerRow:GW * 4u];
+            free(cbuf);
+            MTLTextureDescriptor *dd = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatDepth32Float
+                                                                                          width:GW height:GH mipmapped:NO];
+            dd.usage = MTLTextureUsageShaderRead;
+            dd.storageMode = MTLStorageModeShared;
+            id<MTLTexture> dtex = [dev newTextureWithDescriptor:dd];
+            [dtex replaceRegion:MTLRegionMake2D(0, 0, GW, GH) mipmapLevel:0 withBytes:gdepth bytesPerRow:GW * sizeof(float)];
+            id<MTLCommandBuffer> cb = [queue commandBuffer];
+            fnv_mtld3d_scene_hook((__bridge void *)dev, (__bridge void *)cb,
+                                  (__bridge void *)ctex, (__bridge void *)dtex, NULL, &ginfo, NULL);
+            [cb commit];
+            [cb waitUntilCompleted];
+            if (f == 3) {
+                [ctex getBytes:gout bytesPerRow:GW * 4u fromRegion:MTLRegionMake2D(0, 0, GW, GH) mipmapLevel:0];
+            }
+        }
+        double rays_vis_behind = 0.0;
+        for (uint32_t y = GH / 2u + 20u; y < GH - 20u; y += 4u) {
+            for (uint32_t x = 100u; x < GW - 100u; x += 4u) {
+                rays_vis_behind += (double)gout[((size_t)y * GW + x) * 4u + 1u] / 255.0;
+            }
+        }
+        printf("Test 3d (God Rays follow vis_dir, not offset light dir): vis_behind_sum=%.3f\n",
+               rays_vis_behind);
+        assert(rays_vis_behind < 0.01);
+
+        free(gdepth);
+        free(gout);
         free(depth);
         free(out);
         puts("scenefx_gtao_test: PASS");

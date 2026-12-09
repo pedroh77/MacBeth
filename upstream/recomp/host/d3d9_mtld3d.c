@@ -92,7 +92,9 @@ static MtlD3DGetSceneCasActiveFn g_host_get_scene_cas_active;
 static MtlD3DGetPresentTemporalInfoFn g_host_get_present_temporal_info;
 // Optional pre-HUD scene hook export (NULL when the dylib predates SceneFX).
 static MtlD3DSetSceneHookFn g_host_set_scene_hook;
-static int g_scene_hook_synced; // 0 = never called, otherwise the last fnv_graphics_scene_fx_active()
+static int g_scene_hook_synced;    // 0 = cleared, 1 = registered
+static int g_scene_color_for_fg;   // 1 when Apple Frame Gen wants pre-HUD scene color
+static int g_scene_color_sent = -1;// last value pushed to g_host_set_scene_color_capture (-1 = unsent)
 static int g_scene_camera_capture_needed;
 // God rays / screen-space contact shadows are the only consumers of the engine sun direction. Set from
 // d3d9_mtld3d_sync_scene_hook() and read on the render thread, so the Skyrim RTTI scan never runs for a
@@ -273,10 +275,27 @@ void *d3d9_mtld3d_get_present_depth(void) {
     return g_host_get_present_depth();
 }
 
-void d3d9_mtld3d_set_scene_color_capture(int enabled) {
-    __atomic_store_n(&g_scene_camera_capture_needed, enabled != 0, __ATOMIC_RELEASE);
+// Keep mtld3d's pre-HUD overlay boundary detector active whenever EITHER Apple Frame Gen OR the
+// SceneFX scene hook is enabled. Inside mtld3d, track_overlay_start() (which emits CaptureSceneColorOp
+// so scene_hook fires before the first HUD draw rather than falling back to the post-HUD present
+// texture) is gated on scene_color_capture_enabled(). Keeping both owners separate ensures
+// FNVPostProcess.m turning capture off for non-FG frames cannot disable SceneFX's pre-HUD split,
+// while leaving g_scene_camera_capture_needed off unless Apple FG actually needs the camera FIFO.
+static void sync_host_scene_color_capture(void) {
     if (!g_dylib || !g_host_set_scene_color_capture) return;
-    g_host_set_scene_color_capture(enabled != 0);
+    int want = (__atomic_load_n(&g_scene_color_for_fg, __ATOMIC_ACQUIRE) ||
+                __atomic_load_n(&g_scene_hook_synced, __ATOMIC_ACQUIRE)) ? 1 : 0;
+    int prev = __atomic_exchange_n(&g_scene_color_sent, want, __ATOMIC_ACQ_REL);
+    if (prev != want) {
+        g_host_set_scene_color_capture(want);
+    }
+}
+
+void d3d9_mtld3d_set_scene_color_capture(int enabled) {
+    int on = enabled != 0 ? 1 : 0;
+    __atomic_store_n(&g_scene_color_for_fg, on, __ATOMIC_RELEASE);
+    __atomic_store_n(&g_scene_camera_capture_needed, on, __ATOMIC_RELEASE);
+    sync_host_scene_color_capture();
 }
 
 void d3d9_mtld3d_sync_scene_hook(void) {
@@ -293,11 +312,13 @@ void d3d9_mtld3d_sync_scene_hook(void) {
     __atomic_store_n(&g_scene_sun_capture_needed, sun_want ? 1 : 0, __ATOMIC_RELEASE);
 
     if (!g_host_set_scene_hook) return;
-    int want = fnv_graphics_scene_fx_active ? fnv_graphics_scene_fx_active() : 0;
-    if (g_scene_hook_synced == want) return;
-    g_scene_hook_synced = want;
-    g_host_set_scene_hook(want ? fnv_mtld3d_scene_hook : NULL, NULL);
-    fprintf(stderr, "[mtld3d-bridge] scene hook %s\n", want ? "registered" : "cleared");
+    int want = (fnv_graphics_scene_fx_active && fnv_graphics_scene_fx_active()) ? 1 : 0;
+    int prev = __atomic_exchange_n(&g_scene_hook_synced, want, __ATOMIC_ACQ_REL);
+    if (prev != want) {
+        g_host_set_scene_hook(want ? fnv_mtld3d_scene_hook : NULL, NULL);
+        fprintf(stderr, "[mtld3d-bridge] scene hook %s\n", want ? "registered" : "cleared");
+    }
+    sync_host_scene_color_capture();
 }
 
 void *d3d9_mtld3d_get_present_scene_color(void) {

@@ -54,18 +54,28 @@ void macbeth_scene_camera_capture_present(void);
 int macbeth_scene_camera_consume_present(Mtld3dSceneCamera *out);
 
 // ---- Sun direction (SceneFX god rays + screen-space contact shadows) ---------------------------
-// World-space direction towards the sun. Only Skyrim LE reads it from the engine (Sky :: Sun ::
-// NiDirectionalLight); every other build leaves valid = 0, which makes SceneFX fall back to the
-// GPU sky-brightness centroid for god rays and disable screen-space contact shadows.
+// World-space direction towards the sun, resolved via RTTI (Sky :: Sun :: NiDirectionalLight and
+// Sun's billboard/root node, with TES :: Sky fallback for builds where Sky is owned by TES) across
+// all four Bethesda titles (Fallout: New Vegas, Fallout 3, Oblivion, and Skyrim LE).
+//
+// `dir` comes from Sun::NiDirectionalLight (the engine's world lighting/shadow vector, used by
+// Screen-Space Contact Shadows so shadows match the engine's N*L shading). `vis_dir` comes from
+// the visible sun disc node's local translate (Sun::m_spRoot / m_spSunGlareNode) so God Rays align
+// with the rendered sun disc in the sky — critical on FNV/FO3 where Bethesda's Sun::Update omits
+// the Y negation on NiDirectionalLight and clamps light Z to fSunZExtreme, offsetting the light
+// vector from the visible sun by 30-50 degrees. Unknown builds leave valid = 0 so SceneFX fails
+// closed instead of projecting false rays onto random bright clouds.
 typedef struct MacBethSunState {
-    float dir[3];          // normalized world-space direction TOWARDS the sun (+Z is up)
-    uint32_t valid;        // 1 if sun direction was read from engine
-    uint32_t above_horizon;// 1 if dir[2] > 0.02f
+    float dir[3];              // normalized world-space lighting direction TOWARDS the sun (+Z is up)
+    float vis_dir[3];          // normalized world-space direction TOWARDS the visible sun disc (+Z is up)
+    uint32_t valid;            // 1 if sun direction was read from engine
+    uint32_t above_horizon;    // 1 if dir[2] > 0.02f
+    uint32_t vis_above_horizon;// 1 if visible sun disc is above horizon and not culled
 } MacBethSunState;
 
 // Called on the guest render thread right before Present, only while a SceneFX effect that consumes
-// the sun direction (god rays / contact shadows) is enabled. Cheap and bounded: a Skyrim build
-// resolves its Sky/Sun/NiDirectionalLight RTTI chain once, every other build stores valid = 0.
+// the sun direction (god rays / contact shadows) is enabled. Cheap and bounded: resolves the
+// Sky/Sun/NiDirectionalLight RTTI chain once per session and reads it in O(1) thereafter.
 void macbeth_scene_sun_capture_present(void);
 
 // Thread-safe snapshot of the last captured sun state. Returns 1 when `out->valid` is set, 0 when

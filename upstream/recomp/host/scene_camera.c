@@ -114,25 +114,10 @@ int macbeth_scene_sun_get(MacBethSunState *out) {
     return 1;
 }
 
-#if defined(FNV_GAME_SKYRIM)
-static void skyrim_sun_capture(void);
-#endif
+static void engine_sun_capture(void);
 
 void macbeth_scene_sun_capture_present(void) {
-#if defined(FNV_GAME_SKYRIM)
-    skyrim_sun_capture();
-#else
-    // Fallout 3 / New Vegas / Oblivion expose no stable sun object: SceneFX falls back to the GPU
-    // sky-brightness centroid for god rays and disables screen-space contact shadows. The state is
-    // cleared once (it is static zero-initialised already) so the per-frame path stays a no-op.
-    static int cleared;
-    if (!cleared) {
-        cleared = 1;
-        pthread_mutex_lock(&g_sun_mu);
-        memset(&g_sun_state, 0, sizeof g_sun_state);
-        pthread_mutex_unlock(&g_sun_mu);
-    }
-#endif
+    engine_sun_capture();
 }
 
 int macbeth_scene_camera_supported(void) { return 1; }
@@ -140,7 +125,6 @@ int macbeth_scene_camera_supported(void) { return 1; }
 // Guest pointers outside this range are not objects (null, or the top of the 4 GiB space).
 static int guest_ptr_ok(uint32_t a) { return a >= 0x10000u && a < 0xFFF00000u; }
 
-#if defined(FNV_GAME_FALLOUT3) || defined(FNV_GAME_OBLIVION) || defined(FNV_GAME_SKYRIM)
 static uint16_t guest_u16(uint32_t a) {
     uint16_t v;
     memcpy(&v, MEM + a, sizeof v);
@@ -176,7 +160,89 @@ static int safe_guest_u16(uint32_t addr, uint16_t *out) {
     return safe_guest_read(addr, out, sizeof *out);
 }
 #endif
-#endif
+
+// ---- Shared MSVC 32-bit PE / RTTI vtable discovery (all 4 games) -------------------------------
+
+#define GAME_IMAGE_BASE 0x00400000u
+#define MAX_DATA_SCAN_ATTEMPTS 6u
+
+typedef struct {
+    uint32_t text_va, text_sz;
+    uint32_t rdata_va, rdata_sz;
+    uint32_t data_va, data_sz;
+    int valid;
+} GamePESections;
+
+static int parse_pe_sections(uint32_t ib, GamePESections *s) {
+    memset(s, 0, sizeof *s);
+    uint8_t mz[2] = {0, 0};
+    if (!MEM || !safe_guest_read(ib, mz, sizeof mz) || mz[0] != 'M' || mz[1] != 'Z') return 0;
+    uint32_t pe_off = 0;
+    if (!safe_guest_u32(ib + 0x3cu, &pe_off) || pe_off < 0x40u || pe_off > 0x4000u) return 0;
+    uint32_t pe = ib + pe_off;
+    uint8_t pe_sig[4] = {0};
+    if (!safe_guest_read(pe, pe_sig, sizeof pe_sig) ||
+        pe_sig[0] != 'P' || pe_sig[1] != 'E' || pe_sig[2] != 0 || pe_sig[3] != 0) return 0;
+    uint16_t nsec = guest_u16(pe + 6u);
+    uint16_t opt_sz = guest_u16(pe + 20u);
+    if (nsec == 0 || nsec > 32) return 0;
+    uint32_t sec = pe + 24u + (uint32_t)opt_sz;
+    for (uint16_t i = 0; i < nsec; i++, sec += 40u) {
+        char name[9];
+        if (!safe_guest_read(sec, name, 8)) break;
+        name[8] = 0;
+        uint32_t vsz = G32(sec + 8u);
+        uint32_t va = ib + G32(sec + 12u);
+        if (vsz == 0 || vsz > 0x08000000u || va < ib || va > 0x20000000u) continue;
+        if (strcmp(name, ".text") == 0) { s->text_va = va; s->text_sz = vsz; }
+        else if (strcmp(name, ".rdata") == 0) { s->rdata_va = va; s->rdata_sz = vsz; }
+        else if (strcmp(name, ".data") == 0) { s->data_va = va; s->data_sz = vsz; }
+    }
+    s->valid = (s->text_sz > 0 && s->rdata_sz > 0 && s->data_sz > 0);
+    return s->valid;
+}
+
+static uint32_t find_rtti_vtable(const GamePESections *s, const char *rtti_name) {
+    size_t nlen = strlen(rtti_name);
+    if (!s->valid || nlen == 0 || nlen > 64) return 0;
+    // TypeDescriptor lives in .data: { void *pVFTable (+0), void *spare (+4), char name[] (+8) }.
+    const uint8_t *dbase = MEM + s->data_va;
+    uint32_t td_va = 0;
+    for (uint32_t off = 8u; off + nlen < s->data_sz; off++) {
+        if (dbase[off] == (uint8_t)rtti_name[0] && memcmp(dbase + off, rtti_name, nlen + 1) == 0) {
+            td_va = s->data_va + off - 8u;
+            break;
+        }
+    }
+    if (!td_va) return 0;
+
+    // Locate CompleteObjectLocator in .rdata with sig=0, offset=0, pTypeDescriptor=td_va (+12).
+    for (uint32_t a = s->rdata_va + 12u; a + 4u <= s->rdata_va + s->rdata_sz; a += 4u) {
+        if (G32(a) != td_va) continue;
+        if (G32(a - 12u) != 0 || G32(a - 8u) != 0) continue;
+        uint32_t col_va = a - 12u;
+        // Locate vtable[-1] == col_va in .rdata with vtable[0] pointing inside .text.
+        for (uint32_t b = s->rdata_va; b + 8u <= s->rdata_va + s->rdata_sz; b += 4u) {
+            if (G32(b) != col_va) continue;
+            uint32_t vt = b + 4u;
+            uint32_t fn0 = G32(vt);
+            if (fn0 >= s->text_va && fn0 < s->text_va + s->text_sz) {
+                return vt;
+            }
+        }
+    }
+    return 0;
+}
+
+static GamePESections g_pe;
+static int g_pe_inited;
+
+static void ensure_pe_inited(void) {
+    if (g_pe_inited) return;
+    if (!MEM) return;
+    g_pe_inited = 1;
+    parse_pe_sections(GAME_IMAGE_BASE, &g_pe);
+}
 
 static float guest_f32(uint32_t a) {
     uint32_t bits = G32(a);
@@ -248,76 +314,8 @@ static uint32_t resolve_scene_camera(void) {
 
 #else
 
-// ---- MSVC 32-bit RTTI vtable discovery for Fallout 3, Oblivion, and Skyrim LE ------------------
+// ---- MSVC 32-bit RTTI camera owner discovery for Fallout 3, Oblivion, and Skyrim LE ------------
 
-#define GAME_IMAGE_BASE 0x00400000u
-
-typedef struct {
-    uint32_t text_va, text_sz;
-    uint32_t rdata_va, rdata_sz;
-    uint32_t data_va, data_sz;
-    int valid;
-} GamePESections;
-
-static int parse_pe_sections(uint32_t ib, GamePESections *s) {
-    memset(s, 0, sizeof *s);
-    if (!MEM || MEM[ib] != 'M' || MEM[ib + 1] != 'Z') return 0;
-    uint32_t pe_off = G32(ib + 0x3cu);
-    if (pe_off < 0x40u || pe_off > 0x4000u) return 0;
-    uint32_t pe = ib + pe_off;
-    if (MEM[pe] != 'P' || MEM[pe + 1] != 'E' || MEM[pe + 2] != 0 || MEM[pe + 3] != 0) return 0;
-    uint16_t nsec = guest_u16(pe + 6u);
-    uint16_t opt_sz = guest_u16(pe + 20u);
-    if (nsec == 0 || nsec > 32) return 0;
-    uint32_t sec = pe + 24u + (uint32_t)opt_sz;
-    for (uint16_t i = 0; i < nsec; i++, sec += 40u) {
-        char name[9];
-        memcpy(name, MEM + sec, 8);
-        name[8] = 0;
-        uint32_t vsz = G32(sec + 8u);
-        uint32_t va = ib + G32(sec + 12u);
-        if (vsz == 0 || vsz > 0x08000000u || va < ib || va > 0x20000000u) continue;
-        if (strcmp(name, ".text") == 0) { s->text_va = va; s->text_sz = vsz; }
-        else if (strcmp(name, ".rdata") == 0) { s->rdata_va = va; s->rdata_sz = vsz; }
-        else if (strcmp(name, ".data") == 0) { s->data_va = va; s->data_sz = vsz; }
-    }
-    s->valid = (s->text_sz > 0 && s->rdata_sz > 0 && s->data_sz > 0);
-    return s->valid;
-}
-
-static uint32_t find_rtti_vtable(const GamePESections *s, const char *rtti_name) {
-    size_t nlen = strlen(rtti_name);
-    if (!s->valid || nlen == 0 || nlen > 64) return 0;
-    // TypeDescriptor lives in .data: { void *pVFTable (+0), void *spare (+4), char name[] (+8) }.
-    const uint8_t *dbase = MEM + s->data_va;
-    uint32_t td_va = 0;
-    for (uint32_t off = 8u; off + nlen < s->data_sz; off++) {
-        if (dbase[off] == (uint8_t)rtti_name[0] && memcmp(dbase + off, rtti_name, nlen + 1) == 0) {
-            td_va = s->data_va + off - 8u;
-            break;
-        }
-    }
-    if (!td_va) return 0;
-
-    // Locate CompleteObjectLocator in .rdata with sig=0, offset=0, pTypeDescriptor=td_va (+12).
-    for (uint32_t a = s->rdata_va + 12u; a + 4u <= s->rdata_va + s->rdata_sz; a += 4u) {
-        if (G32(a) != td_va) continue;
-        if (G32(a - 12u) != 0 || G32(a - 8u) != 0) continue;
-        uint32_t col_va = a - 12u;
-        // Locate vtable[-1] == col_va in .rdata with vtable[0] pointing inside .text.
-        for (uint32_t b = s->rdata_va; b + 8u <= s->rdata_va + s->rdata_sz; b += 4u) {
-            if (G32(b) != col_va) continue;
-            uint32_t vt = b + 4u;
-            uint32_t fn0 = G32(vt);
-            if (fn0 >= s->text_va && fn0 < s->text_va + s->text_sz) {
-                return vt;
-            }
-        }
-    }
-    return 0;
-}
-
-static GamePESections g_pe;
 static int g_rtti_inited;
 static uint32_t g_owner_vt;
 static uint32_t g_owner_vt_alt;
@@ -411,8 +409,9 @@ static uint32_t extract_cam_from_owner(uint32_t pc) {
 
 static void ensure_rtti_inited(void) {
     if (g_rtti_inited) return;
+    ensure_pe_inited();
     g_rtti_inited = 1;
-    if (parse_pe_sections(GAME_IMAGE_BASE, &g_pe)) {
+    if (g_pe.valid) {
         g_owner_vt = find_rtti_vtable(&g_pe, OWNER_RTTI_NAME);
 #ifdef OWNER_RTTI_NAME_ALT
         g_owner_vt_alt = find_rtti_vtable(&g_pe, OWNER_RTTI_NAME_ALT);
@@ -424,8 +423,6 @@ static void ensure_rtti_inited(void) {
         }
     }
 }
-
-#define MAX_DATA_SCAN_ATTEMPTS 6u
 
 static uint32_t resolve_scene_camera(void) {
     ensure_rtti_inited();
@@ -481,33 +478,80 @@ static uint32_t resolve_scene_camera(void) {
     return 0;
 }
 
-#if defined(FNV_GAME_SKYRIM)
+#endif // camera owner discovery
 
-// ---- Skyrim LE sun direction (Sky :: Sun :: NiDirectionalLight) --------------------------------
-// Skyrim keeps exactly one Sky* object (".?AVSky@@") alive in the world; its Sun child holds a
-// NiDirectionalLight* whose world rotation is the sun direction. Every link of that chain is RTTI-
-// verified and every dereference goes through safe_guest_read(), so an unknown / localized build
-// fails closed (no sun -> god rays use the GPU centroid, SSCS stays off) instead of faulting.
-// NiDirectionalLight::m_kWorldDir is at +0xD4 (verified from TESV.exe 1.9.32.0.8 ctor @ 0xac7d90);
-// NiAVObject::m_worldTransform.rot is at +0x54 (row-major 3x3, column 0 = light forward direction).
-// Known 1.9.32.0.8 fast-path: Sky** = 0x01B1160C, Sky::sun = +0x48, Sun::light = +0x1C.
+// ---- Cross-game sun direction (Sky :: Sun :: NiDirectionalLight, with TES :: Sky fallback) -----
+// All four Bethesda Gamebryo / Creation Engine titles keep a single Sky* (".?AVSky@@") whose Sun
+// child (".?AVSun@@") holds a NiDirectionalLight* (".?AVNiDirectionalLight@@") pointing downwards
+// along the sunlight vector. Every link in the chain is RTTI-verified and read through
+// safe_guest_read(), so an unknown or localized build fails closed (valid = 0) instead of faulting.
+//
+// NiDirectionalLight::UpdateWorldData copies column 0 of NiAVObject::m_worldTransform.rot into
+// m_kWorldDir on every game (verified in TESV.exe @ 0xac7d90 and FalloutNV.exe @ 0xa75cb0).
+// Sun::Update writes the visible sun disc's 3D sky-dome vector into NiAVObject::m_local.m_Translate
+// (always kCamLayout.pos_off - 0x34) on Sun + 0x04 (SkyObject::m_spRoot) and Sun + 0x0C
+// (m_spSunGlareNode), verified in FalloutNV.exe @ 0x642253..0x642280 and TESV.exe @ 0x597588..0x5975b5.
+#if defined(FNV_GAME_SKYRIM)
+// Skyrim LE 1.9.32.0.8: Sky** = 0x01B1160C, Sky::sun = +0x48, Sun::light = +0x1C, m_kWorldDir = +0xD4,
+// rot = +0x54, m_local.pos = +0x44, m_flags = +0x98 (u32, bit 0 = AppCulled).
 #define KNOWN_SKY_SINGLETON_VA 0x01B1160Cu
 #define KNOWN_SKY_SUN_OFF 0x48u
 #define KNOWN_SUN_LIGHT_OFF 0x1Cu
 #define SUN_LIGHT_WORLD_DIR_OFF 0xD4u
 #define SUN_LIGHT_ROT_OFF 0x54u
+#define SUN_NODE_LOCAL_POS_OFF 0x44u
+#define SUN_NODE_FLAGS_OFF 0x98u
+#define SUN_NODE_FLAGS_U16 0
+#elif defined(FNV_GAME_FALLOUT3)
+// Fallout 3 (1.7.0.3 / 1.7.0.4): Sky** discovered in .data (or via TES*), Sun::light = +0x1C,
+// m_kWorldDir = +0xF0, rot = +0x68, m_local.pos = +0x58, m_flags = +0x30 (u32, bit 0 = AppCulled).
+#define KNOWN_SKY_SINGLETON_VA 0u
+#define KNOWN_SKY_SUN_OFF 0u
+#define KNOWN_SUN_LIGHT_OFF 0x1Cu
+#define SUN_LIGHT_WORLD_DIR_OFF 0xF0u
+#define SUN_LIGHT_ROT_OFF 0x68u
+#define SUN_NODE_LOCAL_POS_OFF 0x58u
+#define SUN_NODE_FLAGS_OFF 0x30u
+#define SUN_NODE_FLAGS_U16 0
+#elif defined(FNV_GAME_OBLIVION)
+// Oblivion 1.2.0416: Sky* discovered in .data or inside TES*, rot = +0x64 (column 0 = world light dir),
+// m_local.pos = +0x54, m_uFlags = +0x18 (u16, bit 0 = AppCulled).
+#define KNOWN_SKY_SINGLETON_VA 0u
+#define KNOWN_SKY_SUN_OFF 0u
+#define KNOWN_SUN_LIGHT_OFF 0u
+#define SUN_LIGHT_WORLD_DIR_OFF 0u
+#define SUN_LIGHT_ROT_OFF 0x64u
+#define SUN_NODE_LOCAL_POS_OFF 0x54u
+#define SUN_NODE_FLAGS_OFF 0x18u
+#define SUN_NODE_FLAGS_U16 1
+#else
+// Fallout: New Vegas 1.4.0.525: Sky** = 0x011CCB78 (@ 0x46dd86), Sky::sun = +0x28, Sun::light = +0x1C
+// (@ 0x64167e), NiDirectionalLight::m_kWorldDir = +0xF0 (@ 0xa75c41), m_worldTransform.rot = +0x68
+// (@ 0xa75cbd), NiAVObject::m_local.pos = +0x58 (@ 0x44046d), m_flags = +0x30 (@ 0x43b382).
+#define KNOWN_SKY_SINGLETON_VA 0x011CCB78u
+#define KNOWN_SKY_SUN_OFF 0x28u
+#define KNOWN_SUN_LIGHT_OFF 0x1Cu
+#define SUN_LIGHT_WORLD_DIR_OFF 0xF0u
+#define SUN_LIGHT_ROT_OFF 0x68u
+#define SUN_NODE_LOCAL_POS_OFF 0x58u
+#define SUN_NODE_FLAGS_OFF 0x30u
+#define SUN_NODE_FLAGS_U16 0
+#endif
 #define SKY_SUN_SCAN_END 0x180u   // Sky -> Sun* lives inside this window
 #define SUN_LIGHT_SCAN_END 0x80u  // Sun -> NiDirectionalLight* lives inside this window
+#define TES_SKY_SCAN_END 0x100u   // TES -> Sky* lives inside this window (Oblivion / fallback)
 
-static uint32_t g_sky_vt, g_sun_vt, g_dirlight_vt;
-static uint32_t g_sky_singleton_slot; // .data slot holding the Sky* singleton (0 = not found yet)
-static uint32_t g_sky_sun_off;        // Sky   -> Sun*  field offset (0 = not found yet)
-static uint32_t g_sun_light_off;      // Sun   -> NiDirectionalLight* field offset (0 = not found yet)
+static uint32_t g_sky_vt, g_sun_vt, g_dirlight_vt, g_tes_vt, g_ninode_vt, g_billboard_vt;
+static uint32_t g_sky_singleton_slot; // .data slot holding Sky* directly (0 = not found)
+static uint32_t g_tes_singleton_slot; // .data slot holding TES* when Sky* lives inside TES
+static uint32_t g_tes_sky_off;        // TES -> Sky* field offset
+static uint32_t g_sky_sun_off;        // Sky -> Sun* field offset (0 = not found yet)
+static uint32_t g_sun_light_off;      // Sun -> NiDirectionalLight* field offset (0 = not found yet)
 static uint32_t g_sun_scan_cooldown, g_sun_scan_attempts;
 static int g_sun_rtti_inited, g_sun_logged, g_sun_debug = -1;
 
 // Candidate object pointer: inside the guest space, 4-byte aligned, and outside the image sections.
-// Sky / Sun / NiDirectionalLight are always heap allocations, so an image address is a false hit.
+// Sky / Sun / NiDirectionalLight / TES are always heap allocations, so an image address is a false hit.
 static int sun_object_ok(uint32_t a) {
     if (!guest_ptr_ok(a) || (a & 3u) != 0u || a > 0xFFF00000u - 0x200u) return 0;
     if (g_pe.text_sz && a >= g_pe.text_va && a < g_pe.text_va + g_pe.text_sz) return 0;
@@ -516,10 +560,11 @@ static int sun_object_ok(uint32_t a) {
     return 1;
 }
 
-// Reads NiDirectionalLight::m_kWorldDir (+0xD4), falling back to m_worldTransform.rot column 0
-// (+0x54), and converts it into the direction TOWARDS the sun: the directional light points the way
-// sunlight travels (downwards), so -worldDir points back up towards the sun (+Z up).
+// Reads NiDirectionalLight::m_kWorldDir (when known), falling back to m_worldTransform.rot column 0,
+// and converts it into the direction TOWARDS the sun: the directional light points the way sunlight
+// travels (downwards), so -worldDir points back up towards the sun (+Z up).
 static int sun_dir_from_light(uint32_t light, MacBethSunState *st) {
+#if SUN_LIGHT_WORLD_DIR_OFF != 0u
     float wd[3];
     if (safe_guest_read(light + SUN_LIGHT_WORLD_DIR_OFF, wd, sizeof wd) && all_finite(wd, 3)) {
         float len2 = wd[0] * wd[0] + wd[1] * wd[1] + wd[2] * wd[2];
@@ -533,6 +578,7 @@ static int sun_dir_from_light(uint32_t light, MacBethSunState *st) {
             return 1;
         }
     }
+#endif
     float rot[9];
     if (!safe_guest_read(light + SUN_LIGHT_ROT_OFF, rot, sizeof rot)) return 0;
     if (!all_finite(rot, 9)) return 0;
@@ -574,9 +620,71 @@ static uint32_t find_sun_in_sky(uint32_t sky) {
     return 0;
 }
 
+static int sun_node_vt_ok(uint32_t vt) {
+    return (g_ninode_vt && vt == g_ninode_vt) || (g_billboard_vt && vt == g_billboard_vt);
+}
+
+static int sun_node_is_culled(uint32_t node) {
+#if SUN_NODE_FLAGS_U16
+    uint16_t flags = 0;
+    if (!safe_guest_read(node + SUN_NODE_FLAGS_OFF, &flags, sizeof flags)) return 0;
+    return (flags & 1u) != 0u;
+#else
+    uint32_t flags = 0;
+    if (!safe_guest_u32(node + SUN_NODE_FLAGS_OFF, &flags)) return 0;
+    return (flags & 1u) != 0u;
+#endif
+}
+
+// Reads the visible sun disc direction from Sun's billboard/root NiAVObject::m_local.m_Translate.
+// Sun::Update places the sun disc at `pos` on Sun + 0x04 (SkyObject::m_spRoot) and Sun + 0x0C
+// (m_spSunGlareNode); Sun + 0x08 (m_spSunBaseNode) is a child billboard whose AppCulled flag tracks
+// hidden/underwater/night states without culling when the sun is merely behind a mountain or tree
+// (unlike m_spSunGlareNode, which Skyrim culls on occlusion — exactly when god rays should peak).
+static void sun_vis_dir_from_sun(uint32_t sun, MacBethSunState *st) {
+    st->vis_dir[0] = st->dir[0];
+    st->vis_dir[1] = st->dir[1];
+    st->vis_dir[2] = st->dir[2];
+    st->vis_above_horizon = st->above_horizon;
+    if (!sun || (!g_ninode_vt && !g_billboard_vt)) return;
+
+    static const uint32_t kNodeOffs[3] = { 0x04u, 0x0Cu, 0x08u };
+    for (int i = 0; i < 3; i++) {
+        uint32_t node = 0, vt = 0;
+        if (!safe_guest_u32(sun + kNodeOffs[i], &node) || !sun_object_ok(node)) continue;
+        if (!safe_guest_u32(node, &vt) || !sun_node_vt_ok(vt)) continue;
+        float pos[3];
+        if (!safe_guest_read(node + SUN_NODE_LOCAL_POS_OFF, pos, sizeof pos)) continue;
+        if (!all_finite(pos, 3)) continue;
+        float len2 = pos[0] * pos[0] + pos[1] * pos[1] + pos[2] * pos[2];
+        // Gamebryo places the sun dome at radius ~400..20000; skip unpositioned (0,0,0) child nodes.
+        if (!(len2 > 1.0f)) continue;
+        float inv = 1.0f / sqrtf(len2);
+        st->vis_dir[0] = pos[0] * inv;
+        st->vis_dir[1] = pos[1] * inv;
+        st->vis_dir[2] = pos[2] * inv;
+
+        // Check AppCulled on m_spRoot (+0x04) and m_spSunBaseNode (+0x08) only — never on
+        // m_spSunGlareNode (+0x0C), which is culled whenever geometry occludes the sun disc.
+        int culled = 0;
+        static const uint32_t kCullOffs[2] = { 0x04u, 0x08u };
+        for (int c = 0; c < 2; c++) {
+            uint32_t cn = 0, cvt = 0;
+            if (safe_guest_u32(sun + kCullOffs[c], &cn) && sun_object_ok(cn) &&
+                safe_guest_u32(cn, &cvt) && sun_node_vt_ok(cvt) && sun_node_is_culled(cn)) {
+                culled = 1;
+                break;
+            }
+        }
+        st->vis_above_horizon = (!culled && st->vis_dir[2] > 0.02f) ? 1u : 0u;
+        return;
+    }
+}
+
 // Full Sky* -> Sun* -> NiDirectionalLight* walk, reusing the cached field offsets when they still
 // verify. Offsets are dropped (and re-discovered) when the engine recreated either object.
-static uint32_t resolve_sun_chain(uint32_t sky) {
+static uint32_t resolve_sun_chain(uint32_t sky, uint32_t *out_sun) {
+    if (out_sun) *out_sun = 0;
     uint32_t sun = 0, vt = 0;
     if (g_sky_sun_off) {
         if (!safe_guest_u32(sky + g_sky_sun_off, &sun) || !sun_object_ok(sun) ||
@@ -599,12 +707,26 @@ static uint32_t resolve_sun_chain(uint32_t sky) {
         }
     }
     if (!light) light = find_light_in_sun(sun);
+    if (light && out_sun) *out_sun = sun;
     return light;
 }
 
-// Bounded .data scan for the Sky* singleton, with the same exponential backoff as the camera scan so
-// an unrecognised build costs at most six scans before the search is switched off for good.
-static uint32_t discover_sky_singleton(void) {
+static uint32_t find_sky_in_tes(uint32_t tes) {
+    for (uint32_t off = 4u; off < TES_SKY_SCAN_END; off += 4u) {
+        uint32_t cand = 0, vt = 0;
+        if (!safe_guest_u32(tes + off, &cand) || !sun_object_ok(cand)) continue;
+        if (!safe_guest_u32(cand, &vt) || vt != g_sky_vt) continue;
+        if (!resolve_sun_chain(cand, NULL)) continue;
+        g_tes_sky_off = off;
+        return cand;
+    }
+    return 0;
+}
+
+// Bounded .data scan for the Sky* singleton (or TES* -> Sky* when Sky lives inside TES), with the
+// same exponential backoff as the camera scan so an unrecognised build costs at most six scans.
+static uint32_t discover_sky_light(uint32_t *out_sun) {
+    if (out_sun) *out_sun = 0;
     if (!g_pe.valid || g_sun_scan_attempts >= MAX_DATA_SCAN_ATTEMPTS) return 0;
     if (g_sun_scan_cooldown > 0) {
         g_sun_scan_cooldown--;
@@ -613,12 +735,31 @@ static uint32_t discover_sky_singleton(void) {
     g_sun_scan_cooldown = 60u << g_sun_scan_attempts;
     g_sun_scan_attempts++;
     uint32_t end = g_pe.data_va + g_pe.data_sz;
+    uint32_t tes_slot = 0, tes_obj = 0;
     for (uint32_t a = g_pe.data_va; a + 4u <= end; a += 4u) {
         uint32_t cand = G32(a), vt = 0;
         if (!sun_object_ok(cand)) continue;
-        if (!safe_guest_u32(cand, &vt) || vt != g_sky_vt) continue;
-        if (!resolve_sun_chain(cand)) continue;
-        return a;
+        if (!safe_guest_u32(cand, &vt)) continue;
+        if (vt == g_sky_vt) {
+            uint32_t light = resolve_sun_chain(cand, out_sun);
+            if (light) {
+                g_sky_singleton_slot = a;
+                return light;
+            }
+        } else if (g_tes_vt && vt == g_tes_vt && !tes_slot) {
+            tes_slot = a;
+            tes_obj = cand;
+        }
+    }
+    if (tes_slot && tes_obj) {
+        uint32_t sky = find_sky_in_tes(tes_obj);
+        if (sky) {
+            uint32_t light = resolve_sun_chain(sky, out_sun);
+            if (light) {
+                g_tes_singleton_slot = tes_slot;
+                return light;
+            }
+        }
     }
     if (g_sun_scan_attempts >= MAX_DATA_SCAN_ATTEMPTS) {
         fprintf(stderr, "[scene-camera] sun singleton not found after %u scans; disabling .data scan\n",
@@ -628,64 +769,85 @@ static uint32_t discover_sky_singleton(void) {
 }
 
 static void ensure_sun_rtti_inited(void) {
-    if (g_sun_rtti_inited) return;
+    if (g_sun_rtti_inited || !MEM) return;
     g_sun_rtti_inited = 1;
-    ensure_rtti_inited();
+    ensure_pe_inited();
     if (!g_pe.valid) return;
     g_sky_vt = find_rtti_vtable(&g_pe, ".?AVSky@@");
     g_sun_vt = find_rtti_vtable(&g_pe, ".?AVSun@@");
     g_dirlight_vt = find_rtti_vtable(&g_pe, ".?AVNiDirectionalLight@@");
+    g_tes_vt = find_rtti_vtable(&g_pe, ".?AVTES@@");
+    g_ninode_vt = find_rtti_vtable(&g_pe, ".?AVNiNode@@");
+    g_billboard_vt = find_rtti_vtable(&g_pe, ".?AVNiBillboardNode@@");
     if (g_sky_vt && g_sun_vt && g_dirlight_vt) {
-        fprintf(stderr, "[scene-camera] sun RTTI discovered: sky_vt=%#x sun_vt=%#x dirlight_vt=%#x\n",
-                g_sky_vt, g_sun_vt, g_dirlight_vt);
+        fprintf(stderr, "[scene-camera] sun RTTI discovered: sky_vt=%#x sun_vt=%#x dirlight_vt=%#x "
+                        "tes_vt=%#x ninode_vt=%#x billboard_vt=%#x\n",
+                g_sky_vt, g_sun_vt, g_dirlight_vt, g_tes_vt, g_ninode_vt, g_billboard_vt);
     }
 }
 
-static uint32_t resolve_sun_light(void) {
+static uint32_t resolve_sun_light(uint32_t *out_sun) {
+    if (out_sun) *out_sun = 0;
+    if (!MEM) return 0;
     ensure_sun_rtti_inited();
     if (!g_sky_vt || !g_sun_vt || !g_dirlight_vt) return 0;
 
-    // 1. Cached or known-build fast path (1.9.32.0.8 Sky** = 0x01B1160C).
-    //    Checking the known slot costs one safe_guest_u32 and never burns .data scan attempts while
-    //    the player is still on the main menu (where Sky* is NULL until a save loads).
+    // 1. Cached direct Sky* slot or cached TES* -> Sky* slot.
     if (g_sky_singleton_slot) {
-        uint32_t sky = 0, light = 0;
-        if (safe_guest_u32(g_sky_singleton_slot, &sky) && sun_object_ok(sky)) light = resolve_sun_chain(sky);
+        uint32_t sky = 0, vt = 0, light = 0;
+        if (safe_guest_u32(g_sky_singleton_slot, &sky) && sun_object_ok(sky) &&
+            safe_guest_u32(sky, &vt) && vt == g_sky_vt) {
+            light = resolve_sun_chain(sky, out_sun);
+        }
         if (light) return light;
     }
-    if (!g_sky_singleton_slot) {
+    if (g_tes_singleton_slot && g_tes_sky_off) {
+        uint32_t tes = 0, sky = 0, vt = 0, light = 0;
+        if (safe_guest_u32(g_tes_singleton_slot, &tes) && sun_object_ok(tes) &&
+            safe_guest_u32(tes + g_tes_sky_off, &sky) && sun_object_ok(sky) &&
+            safe_guest_u32(sky, &vt) && vt == g_sky_vt) {
+            light = resolve_sun_chain(sky, out_sun);
+        }
+        if (light) return light;
+    }
+    // 2. Known-build fast path (Skyrim 1.9.32.0.8, FNV 1.4.0.525).
+    if (!g_sky_singleton_slot && !g_tes_singleton_slot) {
+#if KNOWN_SKY_SINGLETON_VA != 0u
         uint32_t sky = 0, vt = 0;
         if (safe_guest_u32(KNOWN_SKY_SINGLETON_VA, &sky) && sun_object_ok(sky) &&
             safe_guest_u32(sky, &vt) && vt == g_sky_vt) {
+#if KNOWN_SKY_SUN_OFF != 0u
             if (!g_sky_sun_off) g_sky_sun_off = KNOWN_SKY_SUN_OFF;
+#endif
+#if KNOWN_SUN_LIGHT_OFF != 0u
             if (!g_sun_light_off) g_sun_light_off = KNOWN_SUN_LIGHT_OFF;
-            uint32_t light = resolve_sun_chain(sky);
+#endif
+            uint32_t light = resolve_sun_chain(sky, out_sun);
             if (light) {
                 g_sky_singleton_slot = KNOWN_SKY_SINGLETON_VA;
                 return light;
             }
         }
-        // Do not burn .data scan attempts until the world PlayerCamera singleton is alive (in-game).
-        if (!g_singleton_slot) return 0;
+#endif
+        // Do not burn .data scan attempts while on the main menu (no world NiCamera yet).
+        if (!resolve_scene_camera()) return 0;
     }
 
-    // 2. Bounded .data discovery (first run, or the engine moved the singleton).
-    uint32_t slot = discover_sky_singleton();
-    if (!slot) return 0;
-    uint32_t sky = 0;
-    if (!safe_guest_u32(slot, &sky) || !sun_object_ok(sky)) return 0;
-    uint32_t light = resolve_sun_chain(sky);
-    if (!light) return 0;
-    g_sky_singleton_slot = slot;
-    return light;
+    // 3. Bounded .data discovery (Fallout 3, Oblivion, or localized/alternate builds).
+    return discover_sky_light(out_sun);
 }
 
-static void skyrim_sun_capture(void) {
+static void engine_sun_capture(void) {
     MacBethSunState st;
     memset(&st, 0, sizeof st);
-    uint32_t light = resolve_sun_light();
+    uint32_t sun_obj = 0;
+    uint32_t light = resolve_sun_light(&sun_obj);
     int ok = light ? sun_dir_from_light(light, &st) : 0;
-    if (!ok) memset(&st, 0, sizeof st);
+    if (ok) {
+        sun_vis_dir_from_sun(sun_obj, &st);
+    } else {
+        memset(&st, 0, sizeof st);
+    }
 
     if (g_sun_debug < 0) {
         const char *env = getenv("FNV_SCENE_SUN_DEBUG");
@@ -693,16 +855,19 @@ static void skyrim_sun_capture(void) {
     }
     if (ok && !g_sun_logged) {
         g_sun_logged = 1;
-        fprintf(stderr, "[scene-camera] sun bound: sky_slot=%#x sky_sun_off=%#x sun_light_off=%#x "
-                        "dir=(%.3f %.3f %.3f) above=%u\n",
-                g_sky_singleton_slot, g_sky_sun_off, g_sun_light_off,
-                st.dir[0], st.dir[1], st.dir[2], st.above_horizon);
+        fprintf(stderr, "[scene-camera] sun bound: sky_slot=%#x tes_slot=%#x(+%#x) sky_sun_off=%#x "
+                        "sun_light_off=%#x dir=(%.3f %.3f %.3f) above=%u vis=(%.3f %.3f %.3f) vis_above=%u\n",
+                g_sky_singleton_slot, g_tes_singleton_slot, g_tes_sky_off, g_sky_sun_off,
+                g_sun_light_off, st.dir[0], st.dir[1], st.dir[2], st.above_horizon,
+                st.vis_dir[0], st.vis_dir[1], st.vis_dir[2], st.vis_above_horizon);
     }
     if (g_sun_debug) {
         static uint64_t tick;
         if ((tick++ % 60u) == 0u) {
-            fprintf(stderr, "[scene-camera] sun_dir=(%.3f %.3f %.3f) valid=%u above=%u\n",
-                    st.dir[0], st.dir[1], st.dir[2], st.valid, st.above_horizon);
+            fprintf(stderr, "[scene-camera] sun_dir=(%.3f %.3f %.3f) vis_dir=(%.3f %.3f %.3f) "
+                            "valid=%u above=%u vis_above=%u\n",
+                    st.dir[0], st.dir[1], st.dir[2], st.vis_dir[0], st.vis_dir[1], st.vis_dir[2],
+                    st.valid, st.above_horizon, st.vis_above_horizon);
         }
     }
 
@@ -710,10 +875,6 @@ static void skyrim_sun_capture(void) {
     g_sun_state = st;
     pthread_mutex_unlock(&g_sun_mu);
 }
-
-#endif // FNV_GAME_SKYRIM
-
-#endif
 
 int macbeth_scene_camera_query(Mtld3dSceneCamera *out) {
     if (!out) return 0;

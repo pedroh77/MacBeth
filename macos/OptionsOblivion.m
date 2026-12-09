@@ -564,8 +564,6 @@ static void saveOblivionOptions(OblivionOptions opts) {
     if (!self.sceneFXNoteLabel) return;
     if (!isMtld3dBackend()) {
         self.sceneFXNoteLabel.stringValue = @"Needs the mtld3d renderer (the default). Effects are ignored on the legacy path.";
-    } else if (self.sceneFXContactCheck.state == NSControlStateValueOn) {
-        self.sceneFXNoteLabel.stringValue = @"Contact Shadows need a sun object (Skyrim); a safe no-op here.";
     } else {
         self.sceneFXNoteLabel.stringValue = @"Native Metal post-processing under the HUD. Off is the zero-cost default.";
     }
@@ -634,12 +632,12 @@ static void saveOblivionOptions(OblivionOptions opts) {
 
     self.sceneFXGodraysCheck = [NSButton checkboxWithTitle:@"God Rays" target:self action:@selector(sceneFXControlChanged:)];
     self.sceneFXGodraysCheck.frame = NSMakeRect(314, 109, 98, 18);
-    self.sceneFXGodraysCheck.toolTip = @"Quarter-resolution screen-space light shafts towards the brightest patch of sky.";
+    self.sceneFXGodraysCheck.toolTip = @"Quarter-resolution screen-space light shafts projected from the real 3D sun position.";
     [cv addSubview:self.sceneFXGodraysCheck];
 
     self.sceneFXContactCheck = [NSButton checkboxWithTitle:@"Contact Shadows" target:self action:@selector(sceneFXControlChanged:)];
     self.sceneFXContactCheck.frame = NSMakeRect(168, 86, 138, 18);
-    self.sceneFXContactCheck.toolTip = @"Requires an engine sun direction (Skyrim only); safe no-op in Oblivion.";
+    self.sceneFXContactCheck.toolTip = @"Short screen-space sunlight contact shadows along the real engine sun direction.";
     [cv addSubview:self.sceneFXContactCheck];
 
     self.sceneFXDofCheck = [NSButton checkboxWithTitle:@"Subtle DoF" target:self action:@selector(sceneFXControlChanged:)];

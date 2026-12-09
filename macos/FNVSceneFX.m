@@ -17,11 +17,11 @@
 //      untouched), AO + contact shadows with distance fade, Jimenez multi-bounce, emissive
 //      preservation, god-ray add, bloom add, grading + tone map, sRGB encode, dither.
 //
-// The sun direction comes from the engine on Skyrim LE (macbeth_scene_sun_get, RTTI-verified
-// Sky -> Sun -> NiDirectionalLight) and is never read back from the GPU: the probe and the smoothed
-// sun state live in two 64-byte private buffers that only compute shaders touch, so there are no
-// CPU/GPU sync stalls. Fallout 3 / New Vegas / Oblivion have no sun object, so god rays fall back to
-// the brightness centroid of the sky and screen-space contact shadows stay off.
+// The sun direction comes from the engine across all four Bethesda titles (macbeth_scene_sun_get,
+// RTTI-verified Sky -> Sun -> NiDirectionalLight, with TES -> Sky fallback) and is never read back
+// from the GPU: the probe and the smoothed sun state live in two 64-byte private buffers that only
+// compute shaders touch, so there are no CPU/GPU sync stalls. If an unrecognized build has no sun
+// object, god rays and contact shadows fail closed instead of firing on random bright clouds.
 //
 // The optional subtle depth of field (Phase 4) uses the same rules: the smoothed focus distance lives in
 // a private 16-byte buffer written only by fx_dof_focus, so no frame ever reads it back, and both of its
@@ -52,7 +52,7 @@ static int sfx_sun_get(MacBethSunState *out) {
 }
 
 // Mirrors `struct SFXU` in the shader source below: same field order, 4-byte scalars only, so both
-// layouts are identical with no packing attributes. 208 bytes, asserted below.
+// layouts are identical with no packing attributes. 224 bytes, asserted below.
 typedef struct {
     float half_texel[2];   // 1/half width, 1/half height
     float quarter_texel[2];// 1/quarter width, 1/quarter height (god-ray probe + blur)
@@ -69,7 +69,8 @@ typedef struct {
     float ao_max_px;       // screen-space sample radius clamp, half-res pixels
     // Sun / camera basis for god rays + screen-space contact shadows. Scalars, never float3: MSL
     // gives float3 a 16-byte alignment, which would silently diverge from the C layout.
-    float sun_dx, sun_dy, sun_dz, has_sun;   // world-space direction towards the sun
+    float sun_dx, sun_dy, sun_dz, has_sun;              // world lighting direction towards the sun (SSCS)
+    float vis_sun_dx, vis_sun_dy, vis_sun_dz, vis_sun_above; // visible sun disc direction & visibility (god rays)
     float cam_dx, cam_dy, cam_dz, sun_above;
     float cam_ux, cam_uy, cam_uz, godrays_on;
     float cam_rx, cam_ry, cam_rz, contact_on;
@@ -79,7 +80,7 @@ typedef struct {
     uint32_t pad_tail;     // keeps the struct a multiple of 8, as it always was
 } SFXUniforms;
 // sizeof(SFXU) in MSL, given the same field order and 8-byte float2 alignment.
-_Static_assert(sizeof(SFXUniforms) == 208, "SFXUniforms must match struct SFXU in the shader");
+_Static_assert(sizeof(SFXUniforms) == 224, "SFXUniforms must match struct SFXU in the shader");
 
 // Per-frame sun state that survives across frames (sfx_sun_state_buf). Written only by
 // fx_sun_resolve and read by the blur, the contact-shadow pass and the debug view, so the temporal
@@ -157,7 +158,8 @@ static NSString *const kSFXShaderSource =
     @"    float ao_max_px;       // screen-space sample radius clamp, half-res pixels\n"
     @"    // Sun and camera basis, scalars only: MSL aligns float3 to 16 bytes, which would make the\n"
     @"    // layout diverge from the C struct for no gain.\n"
-    @"    float sun_dx, sun_dy, sun_dz, has_sun;   // world direction towards the sun\n"
+    @"    float sun_dx, sun_dy, sun_dz, has_sun;                   // world lighting direction (SSCS)\n"
+    @"    float vis_sun_dx, vis_sun_dy, vis_sun_dz, vis_sun_above; // visible sun disc direction (god rays)\n"
     @"    float cam_dx, cam_dy, cam_dz, sun_above; // camera dir + sun-above-horizon flag\n"
     @"    float cam_ux, cam_uy, cam_uz, godrays_on;\n"
     @"    float cam_rx, cam_ry, cam_rz, contact_on;\n"
@@ -167,7 +169,7 @@ static NSString *const kSFXShaderSource =
     @"    uint pad_tail;     // keeps the struct a multiple of 8, as the C struct is\n"
     @"};\n"
     @"// Must match sizeof(SFXUniforms) in macos/FNVSceneFX.m.\n"
-    @"static_assert(sizeof(SFXU) == 208, \"SFXU must match SFXUniforms\");\n"
+    @"static_assert(sizeof(SFXU) == 224, \"SFXU must match SFXUniforms\");\n"
     @"\n"
     @"// God-ray sun probe: threadgroup-reduced and atomically accumulated per frame. The big zeroed\n"
     @"// tail keeps it at 64 bytes so a blit fillBuffer() can clear it in one call.\n"
@@ -705,7 +707,7 @@ static NSString *const kSFXShaderSource =
     @"    // keep exterior = 1 even if the player looks straight down at the ground (0% sky in view).\n"
     @"    float lit_ratio = float(lit_cnt) / max(float(sky_cnt), 1.0f);\n"
     @"    bool real_sky = (sky_frac > 0.004f) && (lit_ratio > 0.025f);\n"
-    @"    bool outdoor_sun = (u.has_sun > 0.5f) && (u.sun_above > 0.5f) && (u.far_z > 60000.0f);\n"
+    @"    bool outdoor_sun = (u.has_sun > 0.5f) && ((u.sun_above > 0.5f) || (u.vis_sun_above > 0.5f)) && (u.far_z > 60000.0f);\n"
     @"\n"
     @"    bool init = sun.initialized < 0.5f;\n"
     @"    float ext = init ? (outdoor_sun ? 1.0f : 0.0f) : sun.exterior;\n"
@@ -724,9 +726,9 @@ static NSString *const kSFXShaderSource =
     @"        float3 D = float3(u.cam_dx, u.cam_dy, u.cam_dz);\n"
     @"        float3 U = float3(u.cam_ux, u.cam_uy, u.cam_uz);\n"
     @"        float3 R = float3(u.cam_rx, u.cam_ry, u.cam_rz);\n"
-    @"        float3 sd = float3(u.sun_dx, u.sun_dy, u.sun_dz);\n"
+    @"        float3 sd = float3(u.vis_sun_dx, u.vis_sun_dy, u.vis_sun_dz);\n"
     @"        float vz = dot(sd, D);\n"
-    @"        facing = smoothstep(0.10f, 0.55f, vz) * (u.sun_above > 0.5f ? 1.0f : 0.0f);\n"
+    @"        facing = smoothstep(0.10f, 0.55f, vz) * (u.vis_sun_above > 0.5f ? 1.0f : 0.0f);\n"
     @"        if (vz > 1e-3f) {\n"
     @"            float2 t = float2((dot(sd, R) / vz - u.l) / max(u.r - u.l, 1e-4f),\n"
     @"                              1.0f - (dot(sd, U) / vz - u.b) / max(u.t - u.b, 1e-4f));\n"
@@ -738,15 +740,9 @@ static NSString *const kSFXShaderSource =
     @"            uv = init ? t : mix(uv, t, 0.5f);\n"
     @"        }\n"
     @"    } else {\n"
-    @"        uint bw = atomic_load_explicit(&probe.bright_w, memory_order_relaxed);\n"
-    @"        if (bw > 0u) {\n"
-    @"            float2 t = (float2(float(atomic_load_explicit(&probe.bright_x, memory_order_relaxed)),\n"
-    @"                               float(atomic_load_explicit(&probe.bright_y, memory_order_relaxed))) /\n"
-    @"                        float(bw) + 0.5f) * u.quarter_texel;\n"
-    @"            // EMA towards the bright-sky centroid: rays never jump from cloud to cloud.\n"
-    @"            uv = init ? t : mix(uv, t, 0.08f);\n"
-    @"        }\n"
-    @"        facing = real_sky ? smoothstep(0.002f, 0.02f, sky_frac) : 0.0f;\n"
+    @"        // Fail closed when no verified 3D engine sun is available (main menu, loading screen, or\n"
+    @"        // unrecognized executable): never project fake god rays onto random bright clouds.\n"
+    @"        facing = 0.0f;\n"
     @"    }\n"
     @"    sun.sun_uv = clamp(uv, float2(-0.4f), float2(1.4f));\n"
     @"    sun.facing = real_sky ? (saturate(facing) * sun.exterior) : 0.0f;\n"
@@ -1453,10 +1449,9 @@ void fnv_mtld3d_scene_hook(void *device_p, void *cb_p,
             cam_ok = (f[1] > f[0] && f[2] > f[3] && f[4] > 0.0f && f[5] > f[4]) ? 1 : 0;
         }
 
-        // Sun-dependent effects. God rays only need the sky mask; the screen-space contact shadows
-        // additionally need a real engine sun direction above the horizon (Skyrim LE) and a camera
-        // basis to turn that direction into a view-space ray, which is why they stay off on Fallout 3
-        // / New Vegas / Oblivion.
+        // Sun-dependent effects: both god rays and screen-space contact shadows require a real
+        // engine sun direction above the horizon (Sky -> Sun -> NiDirectionalLight, all 4 games)
+        // and a valid camera basis so shafts only project from the actual sun disc.
         MacBethSunState sun;
         int has_sun = sfx_sun_get(&sun);
         uint32_t godrays_on = ((cfg.godrays > 0 || debug_fx) && depth_ok) ? 1u : 0u;
@@ -1513,10 +1508,25 @@ void fnv_mtld3d_scene_hook(void *device_p, void *cb_p,
         }
         u.has_sun = has_sun ? 1.0f : 0.0f;
         u.sun_above = (has_sun && sun.above_horizon) ? 1.0f : 0.0f;
+        u.vis_sun_above = (has_sun && sun.vis_above_horizon) ? 1.0f : 0.0f;
         if (has_sun) {
             u.sun_dx = sun.dir[0];
             u.sun_dy = sun.dir[1];
             u.sun_dz = sun.dir[2];
+            float vlen2 = sun.vis_dir[0] * sun.vis_dir[0] +
+                          sun.vis_dir[1] * sun.vis_dir[1] +
+                          sun.vis_dir[2] * sun.vis_dir[2];
+            if (vlen2 > 0.25f) {
+                u.vis_sun_dx = sun.vis_dir[0];
+                u.vis_sun_dy = sun.vis_dir[1];
+                u.vis_sun_dz = sun.vis_dir[2];
+            } else {
+                // Backward-compatible fallback if only sun.dir / sun.above_horizon were populated.
+                u.vis_sun_dx = sun.dir[0];
+                u.vis_sun_dy = sun.dir[1];
+                u.vis_sun_dz = sun.dir[2];
+                u.vis_sun_above = u.sun_above;
+            }
         }
         u.godrays_on = (float)godrays_on;
         u.contact_on = (float)sscs_on;
@@ -1564,13 +1574,14 @@ void fnv_mtld3d_scene_hook(void *device_p, void *cb_p,
             (sfx_diag_frames % 300u == 0u && getenv("FNV_SCENE_SUN_DEBUG") && getenv("FNV_SCENE_SUN_DEBUG")[0] != '0')) {
             fprintf(stderr,
                     "[scene-fx] frame=%u %lux%lu(ms=%lu) cam=%u near=%.1f far=%.0f depth=%lux%lu(ms=%lu) fp=%u "
-                    "sun=%u(above=%u dir=%.2f,%.2f,%.2f) gtao=%d bloom=%d tm=%d gr=%d sscs=%d dof=%d\n",
+                    "sun=%u(above=%u dir=%.2f,%.2f,%.2f vis=%.2f,%.2f,%.2f vab=%u) gtao=%d bloom=%d tm=%d gr=%d sscs=%d dof=%d\n",
                     sfx_diag_frames, (unsigned long)w, (unsigned long)h, (unsigned long)color.sampleCount,
                     u.has_cam, u.near_z, u.far_z,
                     (unsigned long)(depth ? depth.width : 0), (unsigned long)(depth ? depth.height : 0),
                     (unsigned long)(depth ? depth.sampleCount : 0),
                     u.has_fp, (unsigned)has_sun, (unsigned)(has_sun ? sun.above_horizon : 0),
                     u.sun_dx, u.sun_dy, u.sun_dz,
+                    u.vis_sun_dx, u.vis_sun_dy, u.vis_sun_dz, (unsigned)(u.vis_sun_above > 0.5f),
                     cfg.gtao, cfg.bloom, cfg.tonemap, cfg.godrays, cfg.contact_shadows, cfg.dof);
         }
 
