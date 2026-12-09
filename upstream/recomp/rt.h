@@ -155,7 +155,13 @@ static inline U DIVPS(U a, U b) { U r = a; for (int i = 0; i < 4; i++) r = SETF(
 static inline U RSQRTPS(U s) { U r = s; for (int i = 0; i < 4; i++) r = SETF(r, i, 1.0f / sqrtf(LANEF(s, i))); return r; }
 static inline U RCPPS(U s) { U r = s; for (int i = 0; i < 4; i++) r = SETF(r, i, 1.0f / LANEF(s, i)); return r; }
 static inline U RSQRTSS(U d, U s) { return SETF(d, 0, 1.0f / sqrtf(LANEF(s, 0))); }
+static inline U SQRTPS(U s) { U r = 0; for (int i = 0; i < 4; i++) { float x = LANEF(s, i), y = sqrtf(x); r = SETF(r, i, isnan(x) ? x : (isnan(y) ? -fabsf(y) : y)); } return r; }
 static inline U PADDUSW(U a, U b) { U r = 0; for (int i = 0; i < 8; i++) { uint32_t x = (uint32_t)(a >> (16 * i)) & 0xffff, y = (uint32_t)(b >> (16 * i)) & 0xffff, z = x + y; r |= (U)(z > 0xffff ? 0xffff : z) << (16 * i); } return r; }
+static inline U PSHUFB(U a, U b, int n) { U r = 0; for (int i = 0; i < n; i++) { uint8_t m = (uint8_t)(b >> (8 * i)); if (!(m & 0x80)) r |= ((a >> (8 * (m & (n - 1)))) & 0xff) << (8 * i); } return r; }
+static inline U PSHUFLW(U s, U imm) { U r = s & (~(U)0 << 64); for (int i = 0; i < 4; i++) r |= ((s >> (16 * ((int)(imm >> (2 * i)) & 3))) & 0xffff) << (16 * i); return r; }
+static inline U PSLLW(U a, U b, int n) { uint64_t sh = (uint64_t)b; if (sh >= 16) return 0; U r = 0; for (int i = 0; i < n / 2; i++) r |= (U)(uint16_t)((uint32_t)(uint16_t)(a >> (16 * i)) << sh) << (16 * i); return r; }
+static inline uint16_t SAT16(int32_t x) { return (uint16_t)(int16_t)(x > 32767 ? 32767 : x < -32768 ? -32768 : x); }
+static inline U PACKSSDW(U a, U b, int n) { U r = 0; int k = n / 4; for (int i = 0; i < k; i++) { r |= (U)SAT16((int32_t)(uint32_t)(a >> (32 * i))) << (16 * i); r |= (U)SAT16((int32_t)(uint32_t)(b >> (32 * i))) << (16 * (i + k)); } return r; }
 
 // ---- fast path (narrow values, cached registers) ----------------------------------------------
 typedef uint64_t V;

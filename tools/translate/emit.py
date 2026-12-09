@@ -589,7 +589,12 @@ class FnEmitter:
             "rsqrtps": f"RSQRTPS({a[-1]})" if a else None,
             "rcpps": f"RCPPS({a[-1]})" if a else None,
             "rsqrtss": f"RSQRTSS({a[0]},{a[-1]})" if a else None,
+            "sqrtps": f"SQRTPS({a[-1]})" if a else None,
             "paddusw": f"PADDUSW({a[0]},{a[1]})" if len(a) > 1 else None,
+            "pshufb": f"PSHUFB({a[0]},{a[1]},{n})" if len(a) > 1 and n in (8, 16) else None,
+            "pshuflw": f"PSHUFLW({a[1]},{a[2]})" if len(a) > 2 else None,
+            "psllw": f"PSLLW({a[0]},{a[1]},{n})" if len(a) > 1 and n in (8, 16) else None,
+            "packssdw": f"PACKSSDW({a[0]},{a[1]},{n})" if len(a) > 1 and n in (8, 16) else None,
             "fsin": f"FP(sin(FG({a[0]},10)),{n})" if a else None,
             "fcos": f"FP(cos(FG({a[0]},10)),{n})" if a else None,
             "fptan": f"FP(tan(FG({a[0]},10)),{n})" if a else None,
@@ -602,9 +607,9 @@ class FnEmitter:
             return "rt_lock();"
         if name == "UNLOCK":
             return "rt_unlock();"
-        if "_avx512" in name:
-            # rt_cpuid advertises no AVX/AVX-512, so ISA-dispatched AVX-512 branches in
-            # MSVC 2019+ CRT helpers (e.g. _ftoui3) are unreachable at runtime. Emit a
+        if "_avx512" in name or "_avx2" in name:
+            # rt_cpuid advertises no AVX/AVX2/AVX-512, so ISA-dispatched AVX2/AVX-512 branches in
+            # MSVC 2019+ CRT helpers (e.g. _ftoui3, strlen/memchr) are unreachable at runtime. Emit a
             # runtime trap rather than rejecting the whole function to Unicorn fallback.
             return f"SAVE_REGS;rt_trap(c,TRAP_UNSUPPORTED,0x{hx(insn['a'])}u);"
         e = simple.get(name)
