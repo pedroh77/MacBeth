@@ -515,9 +515,9 @@ static void saveOblivionOptions(OblivionOptions opts) {
     if (!enable) {
         self.fovTipLabel.stringValue = @"Keeping the existing fDefaultFOV in Oblivion.ini.";
     } else if (wf > 90) {
-        self.fovTipLabel.stringValue = @">90° may clip 1st-person arms/shoulders and exaggerate bow/dialogue zoom.";
+        self.fovTipLabel.stringValue = @">90° may clip 1st-person arms/shoulders; menus & mouse stay at 75°.";
     } else {
-        self.fovTipLabel.stringValue = @"Applies to world & 1st-person (85° = 16:10, 90° = 16:9).";
+        self.fovTipLabel.stringValue = @"Applied to 3D world at runtime; menus & mouse stay aligned at 75°.";
     }
 }
 
@@ -1248,7 +1248,14 @@ static void saveOblivionOptions(OblivionOptions opts) {
             @"iadapter": @[@"iAdapter", @0],
         } mutableCopy];
         if (opts.fovPreset != 0) {
-            display[@"fdefaultfov"] = @[@"fDefaultFOV", [NSString stringWithFormat:@"%.4f", (double)opts.worldFov]];
+            // Oblivion initializes its 2D UI/menu SceneGraph camera from Oblivion.ini's
+            // fDefaultFOV at boot (0x004116FA): any value != 75 shifts menus and desyncs mouse
+            // hit-testing (GitHub Issue #15). Keep Oblivion.ini at 75.0000 and apply the user's
+            // chosen world FOV to the 3D SceneGraph at runtime after boot.
+            display[@"fdefaultfov"] = @[@"fDefaultFOV", @"75.0000"];
+            fnv_display_set_oblivion_world_fov((float)opts.worldFov);
+        } else {
+            fnv_display_set_oblivion_world_fov(0.0f);
         }
         NSMutableDictionary *settings = [@{@"display": display} mutableCopy];
 

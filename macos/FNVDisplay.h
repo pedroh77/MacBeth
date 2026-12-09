@@ -46,6 +46,11 @@ void fnv_display_set_max_fps(int fps);
 int fnv_display_max_fps(void);
 void fnv_display_set_vsync(int enabled);
 int fnv_display_vsync(void);
+// Oblivion runtime world FOV override (degrees, 75..105; 0 = keep Oblivion.ini). Keeping
+// Oblivion.ini's fDefaultFOV at 75 preserves 2D menu/dialogue layout and mouse hit-testing
+// while rt_dispatch.c applies the chosen world FOV to the 3D SceneGraph camera after boot.
+void fnv_display_set_oblivion_world_fov(float fov);
+float fnv_display_oblivion_world_fov(void);
 // Re-derives the guest-visible size for the new upscaler, so either call order gives the same size.
 void fnv_graphics_configure(int upscaler, int aa);
 int fnv_graphics_upscaler(void);

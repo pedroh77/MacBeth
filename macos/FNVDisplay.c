@@ -13,6 +13,7 @@ static unsigned scale_percent = 100u; // requested render scale, 50..100
 static int display_refresh_hz = 60;
 static int display_max_fps = 60;  // 0 = Unlocked, >0 = cap (60/80/90/120)
 static int display_vsync = 1;     // 0 = Off, 1 = On
+static float oblivion_world_fov = 0.0f; // 0 = off/keep INI, else 75..105 deg (runtime 3D world FOV)
 static int graphics_upscaler = FNV_UPSCALER_SPATIAL;
 static int graphics_aa = 0;       // 0 = Off, 1 = SMAA, 2 = FXAA
 static int graphics_sharpness = 0; // 0 = Off, 1 = Light, 2 = Balanced, 3 = Strong
@@ -149,6 +150,27 @@ void fnv_display_set_vsync(int enabled) { display_vsync = enabled ? 1 : 0; }
 int fnv_display_vsync(void) {
     if (getenv("FNV_NOVSYNC")) return 0;
     return display_vsync;
+}
+
+void fnv_display_set_oblivion_world_fov(float fov) {
+    if (!(fov > 0.0f) || !isfinite(fov)) {
+        oblivion_world_fov = 0.0f;
+        return;
+    }
+    if (fov < 75.0f) fov = 75.0f;
+    if (fov > 105.0f) fov = 105.0f;
+    oblivion_world_fov = fov;
+}
+float fnv_display_oblivion_world_fov(void) {
+    const char *env = getenv("FNV_OBLIVION_WORLD_FOV");
+    if (env && env[0]) {
+        float v = strtof(env, NULL);
+        if (!(v > 0.0f) || !isfinite(v)) return 0.0f;
+        if (v < 75.0f) v = 75.0f;
+        if (v > 105.0f) v = 105.0f;
+        return v;
+    }
+    return oblivion_world_fov;
 }
 
 // FNV_UPSCALER overrides the configured upscaler: temporal|spatial|bilinear, or 2|1|0.

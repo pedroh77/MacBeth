@@ -52,6 +52,7 @@ static inline int fn_index(uint32_t a) {
 
 #ifndef FNV_GAME_SKYRIM
 #include <float.h>
+#include <math.h>
 #include <stdio.h>
 #include <string.h>
 #include <time.h>
@@ -757,6 +758,9 @@ void rt_fallout_tickfix_present(void) {
 }
 
 #else
+// Weak so standalone test/probe binaries that do not link FNVDisplay.c still link cleanly.
+extern float fnv_display_oblivion_world_fov(void) __attribute__((weak));
+
 static inline int rt_oblivion_havokfix_enabled(void) {
     static int enabled = -1;
     if (__builtin_expect(enabled < 0, 0)) {
@@ -767,19 +771,30 @@ static inline int rt_oblivion_havokfix_enabled(void) {
 }
 
 // Native Oblivion Tick Fix & High FPS Physics Fix (ported from ersh1/Oblivion-Display-Tweaks).
-// Updates Havok fMaxTime (0x00B097C0) and TimeGlobal::fClamp (0x00B33E94) from monotonic wall time
-// right before TimeGlobal::Update (0x0047D170) runs in the main loop.
+// Updates live Havok fMaxTime (0x00B2E2E8, fixed from 0x00B097C0 in Oblivion-Display-Tweaks cf455a5;
+// 0x00B097C0 kept as secondary fallback) and TimeGlobal::fClamp (0x00B33E94) from monotonic wall
+// time right before TimeGlobal::Update (0x0047D170) runs in the main loop.
 static void rt_oblivion_tickfix_update(void) {
-    const uint32_t fmaxtime_addr = 0x00B097C0u;
+    const uint32_t fmaxtime_primary = 0x00B2E2E8u;
+    const uint32_t fmaxtime_legacy = 0x00B097C0u;
     const uint32_t timeglobal_addr = 0x00B33E90u;
     static uint64_t last_ns = 0;
+    static uint32_t fmaxtime_addr = 0;
     static float fMaxTimeDefault = 0.0f;
     static int logged = 0;
 
-    if (fMaxTimeDefault == 0.0f) {
-        float cur = rt_mem_read_f32(fmaxtime_addr);
-        if (!(cur > 0.001f && cur < 0.1f)) return;
-        fMaxTimeDefault = cur;
+    if (fmaxtime_addr == 0) {
+        float cur = rt_mem_read_f32(fmaxtime_primary);
+        if (cur > 0.001f && cur < 0.1f) {
+            fmaxtime_addr = fmaxtime_primary;
+            fMaxTimeDefault = cur;
+        } else {
+            cur = rt_mem_read_f32(fmaxtime_legacy);
+            if (cur > 0.001f && cur < 0.1f) {
+                fmaxtime_addr = fmaxtime_legacy;
+                fMaxTimeDefault = cur;
+            }
+        }
     }
 
     uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -798,23 +813,87 @@ static void rt_oblivion_tickfix_update(void) {
     // Exact wall-clock delta in ms: no offset multiplier, so game time stays 1.000x real time.
     float fClamp = (!bDisableClamp && dDelta > 0.0) ? (float)clamped : 0.0f;
 
-    // Havok truncates accumulated_dt / fMaxTime, so keep fMaxTime a hair below the frame delta to
-    // guarantee a single smooth physics step per frame.
-    float fMaxTime = fMaxTimeDefault;
-    if (!bDisableClamp && fClamp > FLT_EPSILON) {
-        float cand = (fClamp / 1000.0f) * 0.995f;
-        if (cand < FLT_EPSILON) cand = FLT_EPSILON;
-        if (cand < fMaxTimeDefault) fMaxTime = cand;
-    }
-
-    if (rt_oblivion_havokfix_enabled()) {
+    if (fmaxtime_addr != 0 && rt_oblivion_havokfix_enabled()) {
+        // Havok truncates accumulated_dt / fMaxTime, so keep fMaxTime a hair below the frame delta
+        // to guarantee a single smooth physics step per frame.
+        float fMaxTime = fMaxTimeDefault;
+        if (!bDisableClamp && fClamp > FLT_EPSILON) {
+            float cand = (fClamp / 1000.0f) * 0.995f;
+            if (cand < FLT_EPSILON) cand = FLT_EPSILON;
+            if (cand < fMaxTimeDefault) fMaxTime = cand;
+        }
         rt_mem_write_f32(fmaxtime_addr, fMaxTime);
+        if (!logged) {
+            logged = 1;
+            fprintf(stderr, "[tickfix] Oblivion High FPS Physics Fix active (fMaxTime @ %#x, default=%.6f)\n",
+                    fmaxtime_addr, fMaxTimeDefault);
+        }
     }
-    rt_mem_write_f32(timeglobal_addr + 4u, fClamp);
+    if (dDelta > 0.0) {
+        rt_mem_write_f32(timeglobal_addr + 4u, fClamp);
+    }
+}
 
-    if (!logged) {
-        logged = 1;
-        fprintf(stderr, "[tickfix] Oblivion High FPS Physics Fix active (default fMaxTime=%.6f)\n", fMaxTimeDefault);
+static void rt_oblivion_call_guest(CPU *c, uint32_t addr, int has_this, uint32_t this_ptr,
+                                   int nargs, const uint32_t *args) {
+    CPU saved = *c;
+    uint32_t saved_esp = (uint32_t)LD(c->r + 16, 4);
+    if (saved_esp < 0x10100u) return;
+    uint32_t sp = (saved_esp - 64u - 4u * (uint32_t)nargs) & ~15u;
+    STM(sp, 0xFEE0FFF0u, 4); // sentinel return address; translated callee returns via C return
+    for (int i = 0; i < nargs; i++) STM(sp + 4u + 4u * (uint32_t)i, args ? args[i] : 0u, 4);
+    ST(c->r + 16, sp, 4);
+    if (has_this) ST(c->r + 4, this_ptr, 4);
+    rt_call(c, addr);
+    *c = saved;
+}
+
+// Runtime World FOV fix for Oblivion 1.2.0416 (GOG & Steam, GitHub Issue #15):
+// Oblivion.ini stays at fDefaultFOV=75.0000 so the 2D Interface/Menu SceneGraph initializes at
+// 75 deg at boot (0x004116FA) and menus/dialogue/mouse hit-testing stay aligned. Once the main
+// loop is running and the 3D world SceneGraph (0x00B333CC) exists, we update g_fDefaultFOV
+// (0x00B0313C) and invoke SceneGraph::SetCameraFOV (0x00411160) + UpdateParticleFOVData (0x007B70E0).
+static void rt_oblivion_fov_update(CPU *c) {
+    float target = fnv_display_oblivion_world_fov ? fnv_display_oblivion_world_fov() : 0.0f;
+    if (!(target > 0.0f)) {
+        const char *env = getenv("FNV_OBLIVION_WORLD_FOV");
+        if (env && env[0]) target = strtof(env, NULL);
+    }
+    if (!(target > 75.01f && target <= 105.0f)) return;
+
+    static int in_fov_call = 0;
+    static int default_fov_patched = 0;
+    static uint32_t applied_sg = 0;
+    if (in_fov_call) return;
+
+    uint32_t world_sg = (uint32_t)LDM(0x00B333CCu, 4);
+    if (world_sg < 0x10000u || world_sg >= 0xF0000000u || (world_sg & 3u) != 0u) return;
+    uint32_t cam = (uint32_t)LDM(world_sg + 0xDCu, 4);
+    if (cam < 0x10000u || cam >= 0xF0000000u || (cam & 3u) != 0u) return;
+
+    if (!default_fov_patched) {
+        float cur_def = rt_mem_read_f32(0x00B0313Cu);
+        if (!(cur_def > 74.5f && cur_def < 75.5f)) return; // fail closed on unknown build layout
+        rt_mem_write_f32(0x00B0313Cu, target);
+        default_fov_patched = 1;
+        fprintf(stderr, "[fov] Oblivion world FOV active: %.1f deg (menus kept at 75.0 deg)\n", target);
+    }
+
+    if (applied_sg != world_sg) {
+        float sg_fov = rt_mem_read_f32(world_sg + 0xECu);
+        if (fabsf(sg_fov - target) > 0.05f && fn_index(0x00411160u) >= 0) {
+            uint32_t fov_bits = 0;
+            memcpy(&fov_bits, &target, 4);
+            uint32_t set_args[2] = { fov_bits, 0u };
+            in_fov_call = 1;
+            rt_oblivion_call_guest(c, 0x00411160u, 1, world_sg, 2, set_args);
+            if (fn_index(0x007B70E0u) >= 0) {
+                uint32_t p_args[1] = { fov_bits };
+                rt_oblivion_call_guest(c, 0x007B70E0u, 0, 0u, 1, p_args);
+            }
+            in_fov_call = 0;
+        }
+        applied_sg = world_sg;
     }
 }
 #endif
@@ -866,10 +945,11 @@ void rt_call(CPU *c, uint32_t a) {
 #endif
     if (a >= 0xFEE00000u && a < 0xFEE10000u) {
 #ifdef FNV_GAME_OBLIVION
-        if (rt_tickfix_enabled()) {
+        {
             uint32_t esp = (uint32_t)LD(c->r + 16, 4);
             if ((uint32_t)LDM(esp, 4) == 0x0040D8A5u) {
-                rt_oblivion_tickfix_update();
+                if (rt_tickfix_enabled()) rt_oblivion_tickfix_update();
+                rt_oblivion_fov_update(c);
             }
         }
 #endif
