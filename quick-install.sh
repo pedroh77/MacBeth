@@ -2335,12 +2335,50 @@ else
 	FNV_HOOK_FILES=()
 fi
 
-# Stamp of everything that shapes the generated C: emit.py, flaglive.py, the hook files and the
-# script-extender mode (the FME build adds hooks no --legacy-script-ext build can link). It lives next
-# to the generated TUs, so a stamp change regenerates the C from cached P-code without re-running
-# Ghidra.
+# Select the precomputed symbol map for this exact executable first: the map (and the
+# dump script that consumes it) also shapes the generated C.
+SYM_DIR=""
+if [ "$GAME_ID" = oblivion ]; then
+	if [ "$ACTUAL_SHA" = "$OBLIVION_GOG_EXE_SHA256" ]; then
+		SYM_DIR="$SCRIPT_DIR/symbols/oblivion-gog"
+	elif [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_UNPACKED_EXE_SHA256" ]; then
+		SYM_DIR="$SCRIPT_DIR/symbols/oblivion-steam"
+	fi
+elif [ "$GAME_ID" = fallout3 ]; then
+	if [ "$ACTUAL_SHA" = "$F3_GOG_EXE_SHA256" ]; then
+		SYM_DIR="$SCRIPT_DIR/symbols/fallout3"
+	elif [ "$ACTUAL_SHA" = "$F3_STEAM_EXE_SHA256" ]; then
+		SYM_DIR="$SCRIPT_DIR/symbols/fallout3-steam"
+	fi
+elif [ "$GAME_ID" = skyrim ]; then
+	if is_supported_skyrim_sha "$ACTUAL_SHA"; then
+		SYM_DIR="$SCRIPT_DIR/symbols/skyrim"
+	fi
+else
+	if [ "$ACTUAL_SHA" = "$GOG_EXE_SHA256" ]; then
+		SYM_DIR="$SCRIPT_DIR/symbols/fnv"
+	elif [ "$ACTUAL_SHA" = "$STEAM_UNPACKED_EXE_SHA256" ]; then
+		SYM_DIR="$SCRIPT_DIR/symbols/fnv-steam"
+	fi
+fi
+
+# Stamp of everything that shapes the generated C: emit.py, flaglive.py, the P-code dump
+# script, the precomputed symbol map, the hook files and the script-extender mode (the FME
+# build adds hooks no --legacy-script-ext build can link). It lives next to the generated
+# TUs, so a stamp change regenerates the C from cached P-code without re-running Ghidra.
+EMIT_STAMP_INPUTS=("$SCRIPT_DIR/tools/translate/emit.py" "$SCRIPT_DIR/tools/translate/flaglive.py"
+	"$SCRIPT_DIR/tools/ghidra/ApplyMetadataAndDump.java")
+SYM_STAMP_FILES=()
+if [ -n "$SYM_DIR" ]; then
+	for sym_file in functions.tsv jumptables.tsv extra_entries.json noreturn.txt; do
+		if [ -f "$SYM_DIR/$sym_file" ]; then
+			EMIT_STAMP_INPUTS+=("$SYM_DIR/$sym_file")
+			SYM_STAMP_FILES+=("$SYM_DIR/$sym_file")
+		fi
+	done
+fi
 EMIT_STAMP="$( { echo "mode=$LEGACY_SCRIPT_EXT"; \
-	shasum -a 256 "$SCRIPT_DIR/tools/translate/emit.py" "$SCRIPT_DIR/tools/translate/flaglive.py" \
+	shasum -a 256 "${EMIT_STAMP_INPUTS[@]}" \
 	${FNV_HOOK_FILES[@]+"${FNV_HOOK_FILES[@]}"} || true; } | awk '{print $1}' | shasum -a 256 | awk '{print $1}')"
 
 if [ -f "$GEN_DIR/table.c" ] && [ -f "$GEN_DIR/stubs.c" ] && [ -f "$GEN_DIR/.emit-stamp" ] && \
@@ -2361,35 +2399,16 @@ else
 
 	rm -rf "$GHIDRA_CONFIG"
 	mkdir -p "$GHIDRA_PROJ" "$GHIDRA_CONFIG" "$PASS_OUT"
-	SYM_DIR=""
-	if [ "$GAME_ID" = oblivion ]; then
-		if [ "$ACTUAL_SHA" = "$OBLIVION_GOG_EXE_SHA256" ]; then
-			SYM_DIR="$SCRIPT_DIR/symbols/oblivion-gog"
-		elif [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_UNPACKED_EXE_SHA256" ]; then
-			SYM_DIR="$SCRIPT_DIR/symbols/oblivion-steam"
-		fi
-	elif [ "$GAME_ID" = fallout3 ]; then
-		if [ "$ACTUAL_SHA" = "$F3_GOG_EXE_SHA256" ]; then
-			SYM_DIR="$SCRIPT_DIR/symbols/fallout3"
-		elif [ "$ACTUAL_SHA" = "$F3_STEAM_EXE_SHA256" ]; then
-			SYM_DIR="$SCRIPT_DIR/symbols/fallout3-steam"
-		fi
-	elif [ "$GAME_ID" = skyrim ]; then
-		if is_supported_skyrim_sha "$ACTUAL_SHA"; then
-			SYM_DIR="$SCRIPT_DIR/symbols/skyrim"
-		fi
-	else
-		if [ "$ACTUAL_SHA" = "$GOG_EXE_SHA256" ]; then
-			SYM_DIR="$SCRIPT_DIR/symbols/fnv"
-		elif [ "$ACTUAL_SHA" = "$STEAM_UNPACKED_EXE_SHA256" ]; then
-			SYM_DIR="$SCRIPT_DIR/symbols/fnv-steam"
-		fi
-	fi
 	if [ -n "$SYM_DIR" ] && [ -f "$SYM_DIR/functions.tsv" ]; then
 		ok "Using precomputed function & jump-table metadata ($SYM_DIR)"
-		if [ -s "$JSONL" ] && [ -f "$JSONL.regs.json" ]; then
+		# A cached dump is only valid for the map it was produced from (--keep-ghidra).
+		SYM_DUMP_STAMP="$( { shasum -a 256 "$SCRIPT_DIR/tools/ghidra/ApplyMetadataAndDump.java" \
+			${SYM_STAMP_FILES[@]+"${SYM_STAMP_FILES[@]}"} || true; } | awk '{print $1}' | shasum -a 256 | awk '{print $1}')"
+		if [ -s "$JSONL" ] && [ -f "$JSONL.regs.json" ] && \
+		   [ -f "$JSONL.sym-stamp" ] && [ "$(cat "$JSONL.sym-stamp")" = "$SYM_DUMP_STAMP" ]; then
 			ok "Reusing cached P-code dump ($JSONL)"
 		else
+			rm -f "$JSONL" "$JSONL.regs.json" "$JSONL.userops.json"
 			rm -rf "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.gpr" "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.rep" "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.lock" "$GHIDRA_PROJ/$GHIDRA_PROJ_NAME.lock~"
 			run_logged_task "Disassembling & exporting P-code (~1 min, no Ghidra auto-analysis)" "$TRANS_WORK/ghidra-console.log" \
 				env XDG_CONFIG_HOME="$GHIDRA_CONFIG" GHIDRA_HEADLESS_MAXMEM=4G "$HEADLESS" "$GHIDRA_PROJ" "$GHIDRA_PROJ_NAME" \
@@ -2398,6 +2417,7 @@ else
 				-postScript ApplyMetadataAndDump.java "$SYM_DIR" "$JSONL" \
 				-log "$GHIDRA_LOG" -scriptlog "$TRANS_WORK/script.log" \
 				|| die "Ghidra P-code export failed (see $TRANS_WORK/ghidra-console.log)"
+			printf '%s\n' "$SYM_DUMP_STAMP" > "$JSONL.sym-stamp"
 		fi
 
 		run_logged_task "Emitting C translation units (~3 min)" "$TRANS_WORK/emit.log" \
@@ -2487,7 +2507,7 @@ PY
 	printf '%s\n' "$EMIT_STAMP" >"$GEN_DIR/.emit-stamp"
 
 	if [ "$KEEP_GHIDRA" = no ]; then
-		rm -rf "$GHIDRA_PROJ" "$GHIDRA_CONFIG" "$JSONL" "$JSONL.regs.json" "$JSONL.userops.json"
+		rm -rf "$GHIDRA_PROJ" "$GHIDRA_CONFIG" "$JSONL" "$JSONL.regs.json" "$JSONL.userops.json" "$JSONL.sym-stamp"
 		ok "Cleaned temporary Ghidra project & P-code dump to save disk space"
 	fi
 fi
