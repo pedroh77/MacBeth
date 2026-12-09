@@ -19,6 +19,10 @@ import ghidra.program.model.symbol.*;
 public class ApplyMetadataAndDump extends GhidraScript {
 
     private final Set<Long> noReturn = new HashSet<>();
+    // Function entry -> secondary entry points recovered by FixEntries.java. Seeding the
+    // flow walk with them makes unreachable-but-valid entry blocks part of the dump, so
+    // emit.py can turn them into dispatchable g_<addr> wrappers instead of rt_fallback stubs.
+    private final Map<Long, List<Long>> extraEntries = new HashMap<>();
 
     private String vn(Varnode v) {
         if (v == null) return "null";
@@ -33,6 +37,11 @@ public class ApplyMetadataAndDump extends GhidraScript {
         TreeMap<Long, Instruction> seen = new TreeMap<>();
         ArrayDeque<Address> work = new ArrayDeque<>();
         work.add(f.getEntryPoint());
+        long fnEntry = f.getEntryPoint().getOffset();
+        for (long x : extraEntries.getOrDefault(fnEntry, Collections.emptyList())) {
+            Address ea = toAddr(x);
+            if (listing.getInstructionAt(ea) != null) work.add(ea);
+        }
         while (!work.isEmpty() && seen.size() < 200000) {
             Address a = work.poll();
             if (seen.containsKey(a.getOffset())) continue;
@@ -141,6 +150,34 @@ public class ApplyMetadataAndDump extends GhidraScript {
                 try {
                     fm.createFunction(names.get(addr), a, new AddressSet(a), SourceType.USER_DEFINED);
                 } catch (Exception ignored) {}
+            }
+        }
+
+        // Secondary entry points: only keep addresses that are real instruction starts. Some
+        // FixEntries candidates land inside an existing instruction (data/string false
+        // positives); disassembling those would corrupt the surrounding block.
+        File extraFile = new File(symDir, "extra_entries.json");
+        if (extraFile.isFile()) {
+            Listing listing = currentProgram.getListing();
+            String json = new String(Files.readAllBytes(extraFile.toPath()), "UTF-8");
+            java.util.regex.Matcher em = java.util.regex.Pattern
+                .compile("\"(\\d+)\"\\s*:\\s*\\[([^\\]]*)\\]").matcher(json);
+            while (em.find()) {
+                long parent = Long.parseUnsignedLong(em.group(1));
+                if (fm.getFunctionAt(toAddr(parent)) == null) continue;
+                for (String tok : em.group(2).split(",")) {
+                    tok = tok.trim();
+                    if (tok.isEmpty()) continue;
+                    long x = Long.parseUnsignedLong(tok);
+                    Address a = toAddr(x);
+                    if (listing.getInstructionAt(a) == null) {
+                        if (listing.getInstructionContaining(a) != null) continue;
+                        DisassembleCommand one = new DisassembleCommand(a, null, true);
+                        one.applyTo(currentProgram, monitor);
+                        if (listing.getInstructionAt(a) == null) continue;
+                    }
+                    extraEntries.computeIfAbsent(parent, k -> new ArrayList<>()).add(x);
+                }
             }
         }
 
