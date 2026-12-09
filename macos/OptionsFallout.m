@@ -1838,7 +1838,7 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
     [cv addSubview:mouseTip];
 
 #ifndef FNV_GAME_FALLOUT3
-    self.nvseModeCheck = [NSButton checkboxWithTitle:@"NVSE mode (experimental)"
+    self.nvseModeCheck = [NSButton checkboxWithTitle:@"NVSE mode"
                                               target:nil action:nil];
     self.nvseModeCheck.frame = NSMakeRect(24, 92, 432, 18);
     self.nvseModeCheck.state = opts.nvseMode ? NSControlStateValueOn : NSControlStateValueOff;

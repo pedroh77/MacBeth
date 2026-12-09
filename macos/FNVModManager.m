@@ -50,7 +50,10 @@ static NSArray<NSString *> *FNVKnownDataExtensions(void) {
 }
 
 static NSArray<NSString *> *FNVArchiveExtensions(void) {
-    return @[@"zip", @"7z", @"rar", @"tar", @"gz", @"tgz", @"xz", @"bz2"];
+    // "fomod" is a plain zip/7z archive that FOMOD installers ship as: classic FNV/FO3 packages
+    // ("The Mod Configuration Menu-42507-1-5.7z") are a double-packed archive whose inner file is
+    // exactly that, so a standalone .fomod has to be installable too.
+    return @[@"zip", @"7z", @"rar", @"tar", @"gz", @"tgz", @"xz", @"bz2", @"fomod"];
 }
 
 static BOOL FNVIsSkyrim(NSString *gameDir) {
@@ -723,6 +726,71 @@ static BOOL FNVExtractArchive(NSString *archive, NSString *destination, NSString
         *failure = detail;
     }
     return NO;
+}
+
+#pragma mark - Nested (.fomod) archives
+
+// Files an outer wrapper may carry next to a single inner .fomod: documentation and images only.
+static NSArray<NSString *> *FNVDocumentationExtensions(void) {
+    return @[@"txt", @"md", @"rtf", @"pdf", @"url", @"html", @"htm", @"jpg", @"jpeg", @"png", @"nfo"];
+}
+
+// Classic FNV/FO3 Nexus packages are double-packed: the outer archive holds a readme plus a single
+// .fomod, and that .fomod (itself a zip or 7z) is what contains the Data/ content. "The Mod
+// Configuration Menu-42507-1-5.7z" is the canonical example: Readme.txt + "The Mod Configuration
+// Menu.fomod" (MCM.esp, menus/, textures/, Config/, NVSE/, fomod/script.cs inside). Unwrap the inner
+// archive in place so the caller's normalisation and FOMOD detection see the real package.
+// Returns YES when there was nothing to unwrap (or the unwrap succeeded), NO on a failed extraction.
+static BOOL FNVUnwrapNestedFomodIfNeeded(NSString *extractDir, NSString **failure) {
+    if (extractDir.length == 0) return YES;
+    NSString *norm = FNVNormalizeDataRoot(extractDir);
+    if (FNVDirHasKnownDataContent(norm) || FNVDetectFomod(extractDir) != nil) return YES;
+
+    // A double-packed archive is a single top-level file with a .fomod extension, every other entry
+    // being documentation or images. Any real folder or another kind of file means "not this shape".
+    NSString *inner = nil;
+    for (NSString *leaf in FNVContentEntries(norm)) {
+        NSString *full = [norm stringByAppendingPathComponent:leaf];
+        if (FNVIsDirectory(full)) return YES;
+        if ([leaf.pathExtension.lowercaseString isEqualToString:@"fomod"]) {
+            if (inner) return YES;   // more than one: ambiguous, install it as it came
+            inner = full;
+            continue;
+        }
+        if (![FNVDocumentationExtensions() containsObject:leaf.pathExtension.lowercaseString]) return YES;
+    }
+    if (!inner) return YES;
+
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *unpacked = [extractDir.stringByDeletingLastPathComponent
+        stringByAppendingPathComponent:[NSString stringWithFormat:@"macbeth-fomod-%@", NSUUID.UUID.UUIDString]];
+    [fm createDirectoryAtPath:unpacked withIntermediateDirectories:YES attributes:nil error:NULL];
+    NSString *detail = nil;
+    if (!FNVExtractArchive(inner, unpacked, &detail)) {
+        if (failure) *failure = detail.length ? detail
+                                              : [NSString stringWithFormat:@"could not unpack %@",
+                                                                           inner.lastPathComponent];
+        [fm removeItemAtPath:unpacked error:NULL];
+        return NO;
+    }
+
+    // Replace the wrapper's content with the inner archive's. The inner fomod/ metadata is kept so
+    // FNVDetectFomod can still drive the wizard.
+    for (NSString *leaf in FNVContentEntries(extractDir)) {
+        [fm removeItemAtPath:[extractDir stringByAppendingPathComponent:leaf] error:NULL];
+    }
+    BOOL moved = YES;
+    for (NSString *leaf in FNVContentEntries(unpacked)) {
+        NSString *to = [extractDir stringByAppendingPathComponent:leaf];
+        [fm removeItemAtPath:to error:NULL];
+        if (![fm moveItemAtPath:[unpacked stringByAppendingPathComponent:leaf] toPath:to error:NULL]) moved = NO;
+    }
+    [fm removeItemAtPath:unpacked error:NULL];
+    if (!moved) {
+        if (failure) *failure = [NSString stringWithFormat:@"could not unpack %@", inner.lastPathComponent];
+        return NO;
+    }
+    return YES;
 }
 
 #pragma mark - TES4 plugin header parsing
@@ -2978,6 +3046,12 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
         [fm removeItemAtPath:temp error:NULL];
         return NO;
     }
+    // Double-packed classic package (readme + a single .fomod): unpack the inner archive first.
+    if (!FNVUnwrapNestedFomodIfNeeded(temp, &failure)) {
+        [self alertInstallFailure:url.lastPathComponent detail:failure ?: @"unknown error"];
+        [fm removeItemAtPath:temp error:NULL];
+        return NO;
+    }
 
     NSString *contentRoot = FNVNormalizeDataRoot(temp);
 
@@ -3115,8 +3189,11 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
     BOOL copied = NO;
     NSMutableArray<NSString *> *installedPlugins = [NSMutableArray array];
     for (NSString *leaf in FNVContentEntries(contentRoot)) {
-        if (fomodConfig && [leaf.lowercaseString isEqualToString:@"fomod"]) continue;
         NSString *from = [contentRoot stringByAppendingPathComponent:leaf];
+        // A top-level fomod/ is installer metadata, never Data/ content. Skipping it unconditionally
+        // also covers C#-scripted FOMODs (MCM 1.5: fomod/info.xml + fomod/script.cs, no
+        // ModuleConfig.xml), which have no wizard to consume it.
+        if ([leaf.lowercaseString isEqualToString:@"fomod"] && FNVIsDirectory(from)) continue;
         NSString *to = [destination stringByAppendingPathComponent:leaf];
         NSError *error = nil;
         if ([fm copyItemAtPath:from toPath:to error:&error]) {
@@ -3915,7 +3992,8 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
                              [NSString stringWithFormat:@"macbeth-import-%@", NSUUID.UUID.UUIDString]];
         [fm createDirectoryAtPath:temp withIntermediateDirectories:YES attributes:nil error:NULL];
         NSString *failure = nil;
-        if (!FNVExtractArchive(archive, temp, &failure)) {
+        if (!FNVExtractArchive(archive, temp, &failure) ||
+            !FNVUnwrapNestedFomodIfNeeded(temp, &failure)) {
             fprintf(stderr, "[modmgr] import: could not extract %s: %s\n", archive.lastPathComponent.UTF8String,
                     failure.UTF8String ?: "unknown error");
             [fm removeItemAtPath:temp error:NULL];
@@ -3958,8 +4036,8 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
             [fm createDirectoryAtPath:destination withIntermediateDirectories:YES attributes:nil error:NULL];
             BOOL copied = NO;
             for (NSString *leaf in FNVContentEntries(contentRoot)) {
-                if (fomodConfig && [leaf.lowercaseString isEqualToString:@"fomod"]) continue;
                 NSString *from = [contentRoot stringByAppendingPathComponent:leaf];
+                if ([leaf.lowercaseString isEqualToString:@"fomod"] && FNVIsDirectory(from)) continue;
                 NSString *to = [destination stringByAppendingPathComponent:leaf];
                 if (![fm copyItemAtPath:from toPath:to error:NULL]) continue;
                 copied = YES;
@@ -4170,7 +4248,8 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
                              [NSString stringWithFormat:@"macbeth-import-%@", NSUUID.UUID.UUIDString]];
         [fm createDirectoryAtPath:temp withIntermediateDirectories:YES attributes:nil error:NULL];
         NSString *failure = nil;
-        if (!FNVExtractArchive(archive, temp, &failure)) {
+        if (!FNVExtractArchive(archive, temp, &failure) ||
+            !FNVUnwrapNestedFomodIfNeeded(temp, &failure)) {
             fprintf(stderr, "[modmgr] import: could not extract %s: %s\n", archive.lastPathComponent.UTF8String,
                     failure.UTF8String ?: "unknown error");
             [fm removeItemAtPath:temp error:NULL];
@@ -5346,7 +5425,8 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
     [fm createDirectoryAtPath:temp withIntermediateDirectories:YES attributes:nil error:NULL];
 
     NSString *failure = nil;
-    if (!FNVExtractArchive(archive, temp, &failure)) {
+    if (!FNVExtractArchive(archive, temp, &failure) ||
+        !FNVUnwrapNestedFomodIfNeeded(temp, &failure)) {
         [self alertInstallFailure:archive.lastPathComponent detail:failure ?: @"unknown error"];
         [fm removeItemAtPath:temp error:NULL];
         return NO;
@@ -5406,8 +5486,8 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
         [fm createDirectoryAtPath:staging withIntermediateDirectories:YES attributes:nil error:NULL];
         BOOL copied = NO;
         for (NSString *leaf in FNVContentEntries(contentRoot)) {
-            if (fomodConfig && [leaf.lowercaseString isEqualToString:@"fomod"]) continue;
             NSString *from = [contentRoot stringByAppendingPathComponent:leaf];
+            if ([leaf.lowercaseString isEqualToString:@"fomod"] && FNVIsDirectory(from)) continue;
             NSString *to = [staging stringByAppendingPathComponent:leaf];
             if ([fm copyItemAtPath:from toPath:to error:NULL]) {
                 copied = YES;
@@ -5597,7 +5677,7 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
     if (query.location != NSNotFound) leaf = [leaf substringToIndex:query.location];
     NSString *ext = leaf.pathExtension.lowercaseString;
     if (ext.length == 0) return nil;
-    NSArray<NSString *> *archives = @[@"zip", @"7z", @"rar", @"tar", @"gz", @"tgz", @"xz", @"bz2"];
+    NSArray<NSString *> *archives = FNVArchiveExtensions();
     if (![archives containsObject:ext]) return nil;
     if (leaf.length <= ext.length + 1) return nil;
     return leaf;

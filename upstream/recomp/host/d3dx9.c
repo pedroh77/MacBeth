@@ -6,6 +6,7 @@
 #include "com.h"
 
 uint32_t d3d9_create_texture(uint32_t dev, int cube, uint32_t w, uint32_t h, uint32_t levels, uint32_t usage, uint32_t fmt, uint32_t pool);
+int d3d_fmt_block(uint32_t fmt);
 uint32_t d3d9_texture_level_data(uint32_t tex, uint32_t face, uint32_t level, uint32_t *pitch, uint32_t *size);
 void d3d9_texture_dirty(uint32_t tex);
 void d3d9_texture_check(uint32_t tex,uint32_t caller,const char *stage);
@@ -183,18 +184,48 @@ static uint32_t dds_load_bytes(uint32_t dev, const uint8_t *b, uint32_t n, int w
     if (!dds_parse_bytes(b, n, &d)) return 0;
     if (out_info) *out_info = d;
     uint32_t faces = want_cube && d.cube ? 6 : 1;
-    uint32_t tex = d3d9_create_texture(dev, faces == 6, d.w, d.h, d.mips, 0, d.fmt, 1 /* MANAGED */);
+    int blk = d3d_fmt_block(d.fmt);
+    // Compressed formats are stored in 4x4 blocks, so the level's own size is the padded extent.
+    uint32_t cw = blk ? ((d.w + 3u) & ~3u) : d.w;
+    uint32_t ch = blk ? ((d.h + 3u) & ~3u) : d.h;
+    uint32_t tex = d3d9_create_texture(dev, faces == 6, cw, ch, d.mips, 0, d.fmt, 1 /* MANAGED */);
     static unsigned seen;unsigned sample=__atomic_fetch_add(&seen,1,__ATOMIC_RELAXED);
     if(sample<64||(sample<4096&&sample%512==0))fprintf(stderr,"[dds-diag] caller=%#x tex=%#x bytes=%u w=%u h=%u levels=%u fmt=%#x faces=%u\n",caller,tex,n,d.w,d.h,d.mips,d.fmt,faces);
+    if (!tex) return 0;
     uint32_t off = d.data_off;
     for (uint32_t f = 0; f < faces; f++)
         for (uint32_t l = 0; l < d.mips; l++) {
             uint32_t pitch, size, dst = d3d9_texture_level_data(tex, f, l, &pitch, &size);
             if (!dst) continue;
-            uint32_t take = off + size <= n ? size : (off < n ? n - off : 0);
-            memcpy(MEM + dst, b + off, take);
+            if (blk) {
+                uint32_t sw = d.w >> l; if (!sw) sw = 1;
+                uint32_t sh = d.h >> l; if (!sh) sh = 1;
+                uint32_t src_row = ((sw + 3u) / 4u) * (uint32_t)blk, src_rows = (sh + 3u) / 4u;
+                uint32_t src_sz = src_row * src_rows;
+                if (pitch == src_row && size == src_sz) {
+                    uint32_t take = off + src_sz <= n ? src_sz : (off < n ? n - off : 0);
+                    memcpy(MEM + dst, b + off, take);
+                } else {
+                    // The surface is block-aligned wider than the level: copy row by row, never past
+                    // either the file or the destination level.
+                    memset(MEM + dst, 0, size);
+                    for (uint32_t r = 0; r < src_rows; r++) {
+                        if ((uint64_t)r * pitch >= size) break;
+                        uint32_t row_dst = dst + r * pitch, row_off = off + r * src_row;
+                        uint32_t avail = row_off < n ? n - row_off : 0, row_cap = size - r * pitch;
+                        uint32_t copy_n = src_row < pitch ? src_row : pitch;
+                        if (copy_n > avail) copy_n = avail;
+                        if (copy_n > row_cap) copy_n = row_cap;
+                        if (copy_n) memcpy(MEM + row_dst, b + row_off, copy_n);
+                    }
+                }
+                off += src_sz;
+            } else {
+                uint32_t take = off + size <= n ? size : (off < n ? n - off : 0);
+                memcpy(MEM + dst, b + off, take);
+                off += size;
+            }
             d3d9_texture_check(tex,caller,"dds-after-copy");
-            off += size;
         }
     d3d9_texture_dirty(tex);
     return tex;
@@ -204,7 +235,9 @@ static uint32_t dds_load(uint32_t dev, uint32_t src, uint32_t n, int want_cube, 
 }
 // Oblivion imports the plain D3DXCreateTexture / D3DXCreateTextureFromFileA entry points.
 static void D3DXCreateTexture_(CPU *c) {
-    uint32_t t = d3d9_create_texture(ARG(c, 0), 0, ARG(c, 1), ARG(c, 2), ARG(c, 3), ARG(c, 4), ARG(c, 5), ARG(c, 6));
+    uint32_t w = ARG(c, 1), h = ARG(c, 2), fmt = ARG(c, 5);
+    if (d3d_fmt_block(fmt)) { w = (w + 3u) & ~3u; h = (h + 3u) & ~3u; }
+    uint32_t t = d3d9_create_texture(ARG(c, 0), 0, w, h, ARG(c, 3), ARG(c, 4), fmt, ARG(c, 6));
     if (ARG(c, 7)) P32(ARG(c, 7), t);
     RET(c, t ? 0 : E_FAIL, 8);
 }

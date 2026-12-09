@@ -155,7 +155,8 @@ SHIM(SHGetFolderPathA) {
     const char *base = (ud && ud[0]) ? ud : "UserDocuments";
     mkdir(base, 0755);
     if ((csidl == 0x1c || csidl == 0x1a) &&
-        (strcmp(gd, "Fallout3") == 0 || strcmp(gd, "Skyrim") == 0 || strcmp(gd, "Oblivion") == 0)) {
+        (strcmp(gd, "Fallout3") == 0 || strcmp(gd, "FalloutNV") == 0 || strcmp(gd, "Skyrim") == 0 ||
+         strcmp(gd, "Oblivion") == 0)) {
         char local_dir[1024], win_path[256];
         snprintf(local_dir, sizeof local_dir, "%s/LocalAppData", base);
         mkdir(local_dir, 0755);
