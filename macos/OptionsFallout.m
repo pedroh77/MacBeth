@@ -25,8 +25,13 @@ static NSString *prefKey(NSString *suffix) {
 }
 
 // ---- Enhanced Visuals (Metal) preset ---------------------------------------------------------------
-// Shared shape across all four launchers. Tag 0 is Off with every field 0, which is the zero-overhead
-// case: no scene hook is registered and mtld3d never tracks depth or the scene camera (Issue #13).
+// Shared preset tags across all four launchers; Off (every field 0, preserving the GitHub Issue #13
+// zero-overhead invariant: no scene hook is registered and mtld3d never tracks depth or the scene
+// camera) and Subtle are identical, while Enhanced (SE Style) is calibrated per game:
+//   - Fallout 3: High GTAO, Bloom, Subtle tone mapping (preserves Capital Wasteland palette),
+//     God Rays, and Contact Shadows.
+//   - Fallout: New Vegas: High GTAO, Bloom (Strip neons / energy weapons), and Contact Shadows
+//     (Tone Mapping off to preserve Mojave's warm palette; God Rays off for open desert skies).
 typedef NS_ENUM(NSInteger, FNVSceneFXPresetKind) {
     FNVSceneFXPresetOff = 0,
     FNVSceneFXPresetSubtle = 1,
@@ -42,11 +47,19 @@ static FNVSceneFXConfig FNVSceneFXConfigForPreset(FNVSceneFXPresetKind preset) {
         fx.tonemap = 1;
         break;
     case FNVSceneFXPresetEnhanced:
+#ifdef FNV_GAME_FALLOUT3
         fx.gtao = 2;
         fx.bloom = 1;
-        fx.tonemap = 2;
+        fx.tonemap = 1;
         fx.godrays = 1;
         fx.contact_shadows = 1;
+#else
+        fx.gtao = 2;
+        fx.bloom = 1;
+        fx.tonemap = 0;
+        fx.godrays = 0;
+        fx.contact_shadows = 1;
+#endif
         break;
     case FNVSceneFXPresetOff:
     case FNVSceneFXPresetCustom:
@@ -1661,7 +1674,11 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
     [self.sceneFXPopup selectItemWithTag:opts.sceneFXPreset];
     self.sceneFXPopup.target = self;
     self.sceneFXPopup.action = @selector(sceneFXPresetChanged:);
-    self.sceneFXPopup.toolTip = @"Native Metal post-processing applied under the HUD before it is drawn: GTAO, filmic tone mapping, LDR-safe bloom, screen-space god rays and subtle depth of field. Off is the zero-overhead default.";
+#ifdef FNV_GAME_FALLOUT3
+    self.sceneFXPopup.toolTip = @"Native Metal post-processing applied under the HUD before it is drawn. Off is the zero-overhead default; Subtle enables Medium GTAO + Subtle tone mapping; Enhanced (SE Style) enables High GTAO, LDR-safe Bloom, Subtle tone mapping, God Rays, and Contact Shadows.";
+#else
+    self.sceneFXPopup.toolTip = @"Native Metal post-processing applied under the HUD before it is drawn. Off is the zero-overhead default; Subtle enables Medium GTAO + Subtle tone mapping; Enhanced (SE Style) enables High GTAO, LDR-safe Bloom, and Contact Shadows (Tone Mapping and God Rays stay off to suit Mojave's warm open-desert look).";
+#endif
     NSButton *sfxCustomizeBtn = [NSButton buttonWithTitle:@"Customize…" target:self action:@selector(sceneFXCustomizeClicked:)];
     sfxCustomizeBtn.frame = NSMakeRect(362, 403 + extraH + fpsH + sfxH, 94, 26);
     sfxCustomizeBtn.toolTip = @"Configure individual Enhanced Visuals (Metal) effects.";

@@ -25,8 +25,11 @@ static NSString *prefKey(NSString *suffix) {
 }
 
 // ---- Enhanced Visuals (Metal) preset ---------------------------------------------------------------
-// Shared shape across all four launchers. Tag 0 is Off with every field 0, which is the zero-overhead
-// case: no scene hook is registered and mtld3d never tracks depth or the scene camera (Issue #13).
+// Shared preset tags across all four launchers; Off (every field 0, preserving the GitHub Issue #13
+// zero-overhead invariant: no scene hook is registered and mtld3d never tracks depth or the scene
+// camera) and Subtle are identical, while Enhanced (SE Style) is calibrated per game. For Oblivion:
+// High GTAO, Subtle tone mapping (Cyrodiil is already vivid), God Rays, and Contact Shadows, with
+// Bloom off to avoid double-blooming Oblivion's native HDR/Bloom.
 typedef NS_ENUM(NSInteger, FNVSceneFXPresetKind) {
     FNVSceneFXPresetOff = 0,
     FNVSceneFXPresetSubtle = 1,
@@ -43,8 +46,8 @@ static FNVSceneFXConfig FNVSceneFXConfigForPreset(FNVSceneFXPresetKind preset) {
         break;
     case FNVSceneFXPresetEnhanced:
         fx.gtao = 2;
-        fx.bloom = 1;
-        fx.tonemap = 2;
+        fx.bloom = 0;
+        fx.tonemap = 1;
         fx.godrays = 1;
         fx.contact_shadows = 1;
         break;
@@ -971,7 +974,7 @@ static void saveOblivionOptions(OblivionOptions opts) {
     [self.sceneFXPopup selectItemWithTag:opts.sceneFXPreset];
     self.sceneFXPopup.target = self;
     self.sceneFXPopup.action = @selector(sceneFXPresetChanged:);
-    self.sceneFXPopup.toolTip = @"Native Metal post-processing applied under the HUD before it is drawn: GTAO, filmic tone mapping, LDR-safe bloom, screen-space god rays and subtle depth of field. Off is the zero-overhead default.";
+    self.sceneFXPopup.toolTip = @"Native Metal post-processing applied under the HUD before it is drawn. Off is the zero-overhead default; Subtle enables Medium GTAO + Subtle tone mapping; Enhanced (SE Style) enables High GTAO, Subtle tone mapping, God Rays, and Contact Shadows (Bloom off to avoid doubling Oblivion's native HDR/Bloom).";
     NSButton *sfxCustomizeBtn = [NSButton buttonWithTitle:@"Customize…" target:self action:@selector(sceneFXCustomizeClicked:)];
     sfxCustomizeBtn.frame = NSMakeRect(362, 502 + sfxH, 94, 26);
     sfxCustomizeBtn.toolTip = @"Configure individual Enhanced Visuals (Metal) effects.";

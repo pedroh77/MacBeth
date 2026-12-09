@@ -59,9 +59,11 @@ static NSString *const kPrefSceneFXContact     = @"SkyrimSceneFXContact";
 static NSString *const kPrefSceneFXDof         = @"SkyrimSceneFXDof";
 
 // ---- Enhanced Visuals (Metal) preset ---------------------------------------------------------------
-// Kept in its own small helper so all four launchers agree byte for byte on the tags and on what each
-// preset turns on. Tag 0 is Off with every field 0, which preserves the GitHub Issue #13 invariant: no
-// scene hook is registered and mtld3d never tracks depth or the scene camera.
+// Shared preset tags across all four launchers; Off (every field 0, preserving the GitHub Issue #13
+// zero-overhead invariant: no scene hook is registered and mtld3d never tracks depth or the scene
+// camera) and Subtle (GTAO Medium + Subtle tone mapping) are identical, while Enhanced (SE Style)
+// is calibrated per game (Skyrim: High GTAO, Bloom, Warm SE-Style tone mapping, God Rays, and
+// Contact Shadows).
 typedef NS_ENUM(NSInteger, FNVSceneFXPresetKind) {
     FNVSceneFXPresetOff = 0,
     FNVSceneFXPresetSubtle = 1,
@@ -1447,7 +1449,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     [self.sceneFXPopup selectItemWithTag:opts.sceneFXPreset];
     self.sceneFXPopup.target = self;
     self.sceneFXPopup.action = @selector(sceneFXPresetChanged:);
-    self.sceneFXPopup.toolTip = @"Native Metal post-processing applied under the HUD before it is drawn: GTAO, filmic tone mapping, LDR-safe bloom, screen-space god rays, contact shadows and subtle depth of field. Off is the zero-overhead default.";
+    self.sceneFXPopup.toolTip = @"Native Metal post-processing applied under the HUD before it is drawn. Off is the zero-overhead default; Subtle enables Medium GTAO + Subtle tone mapping; Enhanced (SE Style) enables High GTAO, LDR-safe Bloom, Warm (SE Style) tone mapping, God Rays, and Contact Shadows.";
     NSButton *sfxCustomizeBtn = [NSButton buttonWithTitle:@"Customize…" target:self action:@selector(sceneFXCustomizeClicked:)];
     sfxCustomizeBtn.frame = NSMakeRect(362, 362 + fpsH + sfxH, 94, 26);
     sfxCustomizeBtn.toolTip = @"Configure individual Enhanced Visuals (Metal) effects.";
