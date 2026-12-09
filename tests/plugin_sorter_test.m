@@ -943,7 +943,64 @@ static void FNVTestKnownGroups(void) {
              @"group names are parsed from the masterlist in declaration order");
 }
 
-#pragma mark - main
+static void FNVTestMessageSubs(void) {
+    NSString *yaml =
+        @"common:\n"
+        @"  - &alreadyInX\n"
+        @"    type: warn\n"
+        @"    content: 'Delete. Already included in {0}.'\n"
+        @"  - &commonWithSubs\n"
+        @"    type: warn\n"
+        @"    content: 'Requires {0} (version {1} or later).'\n"
+        @"    subs:\n"
+        @"      - 'SKSE'\n"
+        @"      - '1.7.3'\n"
+        @"plugins:\n"
+        @"  - name: 'RealisticWaterTwo - Waves.esp'\n"
+        @"    msg:\n"
+        @"      - <<: *alreadyInX\n"
+        @"        subs: [ 'RealisticWaterTwo - Legendary.esp' ]\n"
+        @"  - name: 'RealisticWaterTwo - Dragonborn.esp'\n"
+        @"    msg:\n"
+        @"      - <<: *alreadyInX\n"
+        @"        subs: [ 'RealisticWaterTwo - AllInOne.esp' ]\n"
+        @"  - name: 'BlockSubs.esp'\n"
+        @"    msg:\n"
+        @"      - type: warn\n"
+        @"        content: 'Use {0} instead of {1}.'\n"
+        @"        subs:\n"
+        @"          - 'NewPatch.esp' # trailing comment\n"
+        @"          - 'OldPatch.esp'\n"
+        @"  - name: 'AnchorOwnSubs.esp'\n"
+        @"    msg: [ *commonWithSubs ]\n";
+    NSString *ml = FNVWriteMasterlist(@"msg-subs.yaml", yaml);
+
+    FNVSortResult *res = [FNVPluginSorter sortPlugins:@[
+        FNVInput(@"Skyrim.esm", YES, YES, @[]),
+        FNVInput(@"RealisticWaterTwo - Waves.esp", NO, NO, @[@"Skyrim.esm"]),
+        FNVInput(@"RealisticWaterTwo - Dragonborn.esp", NO, NO, @[@"Skyrim.esm"]),
+        FNVInput(@"BlockSubs.esp", NO, NO, @[@"Skyrim.esm"]),
+        FNVInput(@"AnchorOwnSubs.esp", NO, NO, @[@"Skyrim.esm"]),
+    ]
+                                              gameDir:@"Skyrim"
+                                       masterlistPath:ml];
+    FNVCheck(res.sortedNames.count == 5, @"sort with LOOT subs: keeps all 5 plugins");
+    FNVCheck(FNVHasWarning(res.warnings, @"RealisticWaterTwo - Waves.esp: Delete. Already included in RealisticWaterTwo - Legendary.esp."),
+             @"inline subs: on <<: *anchor substitutes {0}");
+    FNVCheck(!FNVHasWarning(res.warnings, @"{0}"),
+             @"no raw {0} placeholder leaks into warnings");
+    FNVCheck(FNVHasWarning(res.warnings, @"RealisticWaterTwo - Dragonborn.esp: Delete. Already included in RealisticWaterTwo - AllInOne.esp."),
+             @"reusing the same anchor with different subs: does not leak previous plugin's subs");
+    FNVCheck(!FNVHasWarning(res.warnings, @"RealisticWaterTwo - Dragonborn.esp: Delete. Already included in RealisticWaterTwo - Legendary.esp."),
+             @"first plugin's subs: never overwrites anchor in anchors table");
+    FNVCheck(FNVHasWarning(res.warnings, @"BlockSubs.esp: Use NewPatch.esp instead of OldPatch.esp."),
+             @"block-list subs: substitutes multiple placeholders ({0} and {1}) and strips comments");
+    FNVCheck(FNVHasWarning(res.warnings, @"AnchorOwnSubs.esp: Requires SKSE (version 1.7.3 or later)."),
+             @"common: anchor with its own subs: expands when used via msg: [ *anchor ]");
+    FNVCheck([res.pluginNotes[@"realisticwatertwo - waves.esp"]
+                 containsString:@"Delete. Already included in RealisticWaterTwo - Legendary.esp."],
+             @"pluginNotes also receives the substituted message");
+}
 
 #pragma mark - main
 
@@ -980,6 +1037,7 @@ int main(int argc, const char *argv[]) {
         FNVTestUserRuleCycle();
         FNVTestUserRuleStore();
         FNVTestKnownGroups();
+        FNVTestMessageSubs();
 
         [NSFileManager.defaultManager removeItemAtPath:root error:NULL];
 

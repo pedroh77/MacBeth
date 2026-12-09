@@ -221,6 +221,43 @@ static NSArray<NSString *> *FNVSortParseFlowList(NSString *value) {
     return tokens;
 }
 
+// Single-pass substitution of LOOT {0}, {1}, ... message placeholders using `subs`.
+// Single-pass ensures a replacement value that happens to contain "{1}" is never re-expanded.
+static NSString *FNVSortApplySubs(NSString *content, NSArray<NSString *> *subs) {
+    if (!content.length || ![subs isKindOfClass:NSArray.class] || subs.count == 0) return content;
+    if ([content rangeOfString:@"{"].location == NSNotFound) return content;
+    NSMutableString *out = [NSMutableString stringWithCapacity:content.length + 32];
+    NSUInteger len = content.length;
+    NSUInteger i = 0;
+    while (i < len) {
+        unichar c = [content characterAtIndex:i];
+        if (c == '{') {
+            NSUInteger j = i + 1;
+            NSUInteger idx = 0;
+            BOOL hasDigit = NO;
+            while (j < len) {
+                unichar d = [content characterAtIndex:j];
+                if (d >= '0' && d <= '9') {
+                    hasDigit = YES;
+                    idx = idx * 10 + (NSUInteger)(d - '0');
+                    j++;
+                } else {
+                    break;
+                }
+            }
+            if (hasDigit && j < len && [content characterAtIndex:j] == '}' && idx < subs.count &&
+                [subs[idx] isKindOfClass:NSString.class]) {
+                [out appendString:subs[idx]];
+                i = j + 1;
+                continue;
+            }
+        }
+        [out appendFormat:@"%C", c];
+        i++;
+    }
+    return [out copy];
+}
+
 // True for .esm/.esp/.esl targets: only those participate in load-order rules.
 static BOOL FNVSortIsPluginFilename(NSString *name) {
     NSString *ext = name.lastPathComponent.pathExtension.lowercaseString;
@@ -496,6 +533,10 @@ FNVSortParseMasterlist(NSString *text,
         }
         if (FNVEvaluateCondition(pending[@"condition"], activeLower) != FNVCondTrue) return;
         NSMutableDictionary *stored = [pending mutableCopy];
+        if ([stored[@"content"] isKindOfClass:NSString.class]) {
+            stored[@"content"] = FNVSortApplySubs(stored[@"content"], stored[@"subs"]);
+        }
+        [stored removeObjectForKey:@"subs"];
         [stored removeObjectForKey:@"condition"];
         [entry[@"msgs"] addObject:stored];
     };
@@ -589,6 +630,52 @@ FNVSortParseMasterlist(NSString *text,
         return [paragraphs componentsJoinedByString:@" "];
     };
 
+    // Parses LOOT message `subs:` values in either inline flow-list form (`subs: [ 'A', 'B' ]`)
+    // or indented block-list form (`subs:` followed by `- '...'` lines indented deeper than baseIndent).
+    NSArray<NSString *> *(^parseSubs)(NSString *, NSUInteger, NSUInteger *) =
+        ^NSArray<NSString *> *(NSString *raw, NSUInteger baseIndent, NSUInteger *cursor) {
+        NSMutableArray<NSString *> *items = [NSMutableArray array];
+        NSString *trimmed = FNVSortTrim(raw);
+        if ([trimmed hasPrefix:@"["]) {
+            for (NSString *rawToken in FNVSortParseFlowList(trimmed)) {
+                NSString *resolved = FNVSortResolveScalar(rawToken, anchors);
+                if (resolved) [items addObject:resolved];
+            }
+            return [items copy];
+        }
+        if (trimmed.length > 0) {
+            NSString *resolved = FNVSortResolveScalar(trimmed, anchors);
+            if (resolved) [items addObject:resolved];
+            return [items copy];
+        }
+        NSUInteger position = *cursor;
+        while (position < byteCount) {
+            NSUInteger start = position;
+            if (bytes[start] == '\n') start++;
+            NSUInteger scan = start;
+            while (scan < byteCount && bytes[scan] != '\n') scan++;
+            NSUInteger end = scan;
+            if (end > start && bytes[end - 1] == '\r') end--;
+            NSUInteger lineIndent = 0;
+            while (start + lineIndent < end && bytes[start + lineIndent] == ' ') lineIndent++;
+            BOOL blank = (start + lineIndent == end);
+            if (!blank && lineIndent <= baseIndent) break;
+            if (!blank) {
+                NSString *line = FNVSortDecodeBytes(bytes + start, end - start);
+                if ([line rangeOfString:@"#"].location != NSNotFound) line = FNVSortStripComment(line);
+                line = FNVSortTrim(line);
+                if ([line hasPrefix:@"- "]) {
+                    NSString *resolved = FNVSortResolveScalar([line substringFromIndex:2], anchors);
+                    if (resolved) [items addObject:resolved];
+                }
+            }
+            position = scan;
+            if (position < byteCount && bytes[position] == '\n') position++;
+        }
+        *cursor = position;
+        return [items copy];
+    };
+
     // Prelude entries may be message mappings (type/content) or file/condition mappings
     // (name/display/condition) referenced from req/inc/after lists as "*anchor".
     void (^finishCapture)(void) = ^{
@@ -602,10 +689,15 @@ FNVSortParseMasterlist(NSString *text,
         captureIndent = -1;
     };
 
-    void (^captureKey)(NSString *, NSString *, NSUInteger *) =
-        ^(NSString *key, NSString *value, NSUInteger *cursor) {
+    void (^captureKey)(NSString *, NSString *, NSUInteger, NSUInteger *) =
+        ^(NSString *key, NSString *value, NSUInteger lineIndent, NSUInteger *cursor) {
         if (!key.length) return;
         if (!captureMessage) captureMessage = [NSMutableDictionary dictionary];
+        if ([key isEqualToString:@"subs"]) {
+            NSArray<NSString *> *subs = parseSubs(value, lineIndent, cursor);
+            if (subs.count) captureMessage[@"subs"] = subs;
+            return;
+        }
         BOOL blockScalar = FNVSortIsBlockScalarHeader(value) || value.length == 0;
         NSString *resolved = blockScalar ? foldedBlock((NSUInteger)captureIndent, cursor)
                                          : FNVSortUnquote(value);
@@ -617,7 +709,7 @@ FNVSortParseMasterlist(NSString *text,
         }
     };
 
-    // Handles "type:"/"content:" (including block scalars) inside a message mapping.
+    // Handles "type:"/"content:"/"subs:"/"condition:" inside a message mapping.
     void (^consumeMessageKey)(NSString *, NSUInteger *, NSUInteger, NSMutableDictionary *) =
         ^(NSString *value, NSUInteger *cursor, NSUInteger indent, NSMutableDictionary *target) {
         NSString *key = nil;
@@ -628,8 +720,11 @@ FNVSortParseMasterlist(NSString *text,
             target[@"type"] = FNVSortUnquote(raw);
             return;
         }
-        // Substitution values belong to the executable LOOT, not to the note we report.
-        if ([key isEqualToString:@"subs"]) return;
+        if ([key isEqualToString:@"subs"]) {
+            NSArray<NSString *> *subs = parseSubs(raw, indent, cursor);
+            if (subs.count) target[@"subs"] = subs;
+            return;
+        }
         if ([key isEqualToString:@"condition"]) {
             target[@"condition"] = FNVSortIsBlockScalarHeader(raw) || raw.length == 0
                                        ? foldedBlock(indent, cursor)
@@ -745,7 +840,7 @@ FNVSortParseMasterlist(NSString *text,
             if (captureAnchor.length && (NSInteger)indent > captureIndent) {
                 NSString *key = nil;
                 NSString *value = nil;
-                if (FNVSortSplitKeyValue(trimmed, &key, &value)) captureKey(key, value, &cursor);
+                if (FNVSortSplitKeyValue(trimmed, &key, &value)) captureKey(key, value, indent, &cursor);
                 continue;
             }
             finishCapture();
@@ -827,13 +922,13 @@ FNVSortParseMasterlist(NSString *text,
                     NSString *key = nil;
                     NSString *value = nil;
                     if (FNVSortSplitKeyValue(FNVSortTrim([trimmed substringFromIndex:2]), &key, &value)) {
-                        captureKey(key, value, &cursor);
+                        captureKey(key, value, indent, &cursor);
                     }
                     continue;
                 }
                 NSString *key = nil;
                 NSString *value = nil;
-                if (FNVSortSplitKeyValue(trimmed, &key, &value)) captureKey(key, value, &cursor);
+                if (FNVSortSplitKeyValue(trimmed, &key, &value)) captureKey(key, value, indent, &cursor);
                 continue;
             }
             finishCapture();
@@ -863,11 +958,9 @@ FNVSortParseMasterlist(NSString *text,
                     }
                     continue;
                 }
-                if (inMsg && pendingMsg && [key isEqualToString:@"content"]) {
-                    consumeMessageKey(trimmed, &cursor, indent, pendingMsg);
-                    continue;
-                }
-                if (inMsg && pendingMsg && [key isEqualToString:@"type"]) {
+                if (inMsg && pendingMsg &&
+                    ([key isEqualToString:@"content"] || [key isEqualToString:@"type"] ||
+                     [key isEqualToString:@"subs"])) {
                     consumeMessageKey(trimmed, &cursor, indent, pendingMsg);
                     continue;
                 }
@@ -933,6 +1026,10 @@ FNVSortParseMasterlist(NSString *text,
                                 continue;
                             }
                             NSMutableDictionary *stored = [resolved mutableCopy];
+                            if ([stored[@"content"] isKindOfClass:NSString.class]) {
+                                stored[@"content"] = FNVSortApplySubs(stored[@"content"], stored[@"subs"]);
+                            }
+                            [stored removeObjectForKey:@"subs"];
                             [stored removeObjectForKey:@"condition"];
                             [msgs addObject:stored];
                         } else if ([resolved isKindOfClass:NSString.class]) {
