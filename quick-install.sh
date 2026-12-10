@@ -2367,7 +2367,7 @@ fi
 # build adds hooks no --legacy-script-ext build can link). It lives next to the generated
 # TUs, so a stamp change regenerates the C from cached P-code without re-running Ghidra.
 EMIT_STAMP_INPUTS=("$SCRIPT_DIR/tools/translate/emit.py" "$SCRIPT_DIR/tools/translate/flaglive.py"
-	"$SCRIPT_DIR/tools/ghidra/ApplyMetadataAndDump.java")
+	"$SCRIPT_DIR/tools/ghidra/ApplyMetadataAndDump.java" "$SCRIPT_DIR/tools/ghidra/DumpPcode.java")
 SYM_STAMP_FILES=()
 if [ -n "$SYM_DIR" ]; then
 	for sym_file in functions.tsv jumptables.tsv extra_entries.json noreturn.txt; do
@@ -2465,7 +2465,7 @@ else
 			-postScript ResolveJumpTables.java \
 			-postScript ResolveCrtOperationTables.java apply "$PASS_OUT/crt-report.json" "$PASS_OUT/crt-extra.json" \
 			-postScript FixEntries.java "$PASS_OUT" \
-			-postScript DumpPcode.java "$JSONL" all \
+			-postScript DumpPcode.java "$JSONL" all --extra "$PASS_OUT/extra_entries.json" --extra "$PASS_OUT/crt-extra.json" \
 			-log "$GHIDRA_LOG"; then
 			warn "ResolveCrtOperationTables did not apply; retrying pass 2 without CRT table recovery"
 			rm -f "$PASS_OUT/crt-report.json" "$PASS_OUT/crt-extra.json"
@@ -2475,7 +2475,7 @@ else
 				-postScript FixNoReturn.java \
 				-postScript ResolveJumpTables.java \
 				-postScript FixEntries.java "$PASS_OUT" \
-				-postScript DumpPcode.java "$JSONL" all \
+				-postScript DumpPcode.java "$JSONL" all --extra "$PASS_OUT/extra_entries.json" \
 				-log "$GHIDRA_LOG" \
 				|| die "Ghidra pass 2/2 failed (see $TRANS_WORK/ghidra-console.log)"
 		fi

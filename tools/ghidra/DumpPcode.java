@@ -4,14 +4,16 @@
 // A varnode is [space, offset, size]; space is "register", "unique", "ram" or "const".
 // Also writes <out>.regs.json mapping register-space offsets to names (for readable C).
 //
-// Args: <out.jsonl> <mode> [limit]
+// Args: <out.jsonl> <mode> [limit] [--extra <extra_entries.json>]...
 //   mode = leaf  -> functions with no CALL/CALLIND and no unresolved BRANCHIND
 //   mode = all   -> every function
 //@category BYOG
 
 import java.io.*;
+import java.nio.file.*;
 import java.util.*;
 
+import ghidra.app.cmd.disassemble.DisassembleCommand;
 import ghidra.app.script.GhidraScript;
 import ghidra.program.model.address.*;
 import ghidra.program.model.lang.Register;
@@ -21,6 +23,12 @@ import ghidra.program.model.symbol.*;
 
 public class DumpPcode extends GhidraScript {
 
+    // Function entry -> secondary entry points recovered by FixEntries.java /
+    // ResolveCrtOperationTables.java. Seeding the flow walk with them makes
+    // unreachable-but-valid entry blocks part of the dump, so emit.py can turn them
+    // into dispatchable g_<addr> wrappers instead of rt_fallback stubs.
+    private final Map<Long, List<Long>> extraEntries = new HashMap<>();
+
     private String vn(Varnode v) {
         if (v == null) return "null";
         String sp = v.getAddress().getAddressSpace().getName();
@@ -28,6 +36,32 @@ public class DumpPcode extends GhidraScript {
         return "[\"" + sp + "\"," + Long.toUnsignedString(v.getOffset()) + "," + v.getSize() + "]";
     }
 
+    private void loadExtraEntries(File extraFile) throws Exception {
+        if (!extraFile.isFile()) return;
+        Listing listing = currentProgram.getListing();
+        FunctionManager fm = currentProgram.getFunctionManager();
+        String json = new String(Files.readAllBytes(extraFile.toPath()), "UTF-8");
+        java.util.regex.Matcher em = java.util.regex.Pattern
+            .compile("\"(\\d+)\"\\s*:\\s*\\[([^\\]]*)\\]").matcher(json);
+        while (em.find()) {
+            long parent = Long.parseUnsignedLong(em.group(1));
+            if (fm.getFunctionAt(toAddr(parent)) == null) continue;
+            for (String tok : em.group(2).split(",")) {
+                tok = tok.trim();
+                if (tok.isEmpty()) continue;
+                long x = Long.parseUnsignedLong(tok);
+                Address a = toAddr(x);
+                if (listing.getInstructionAt(a) == null) {
+                    if (listing.getInstructionContaining(a) != null) continue;
+                    DisassembleCommand one = new DisassembleCommand(a, null, true);
+                    one.applyTo(currentProgram, monitor);
+                    if (listing.getInstructionAt(a) == null) continue;
+                }
+                List<Long> list = extraEntries.computeIfAbsent(parent, k -> new ArrayList<>());
+                if (!list.contains(x)) list.add(x);
+            }
+        }
+    }
 
     // Body by control flow from the entry, independent of Ghidra's function-body bookkeeping:
     // fall-through, branches and resolved switch targets are followed; a jump to another
@@ -53,6 +87,11 @@ public class DumpPcode extends GhidraScript {
         TreeMap<Long, Instruction> seen = new TreeMap<>();
         ArrayDeque<Address> work = new ArrayDeque<>();
         work.add(f.getEntryPoint());
+        long fnEntry = f.getEntryPoint().getOffset();
+        for (long x : extraEntries.getOrDefault(fnEntry, Collections.emptyList())) {
+            Address ea = toAddr(x);
+            if (listing.getInstructionAt(ea) != null) work.add(ea);
+        }
         while (!work.isEmpty() && seen.size() < 200000) {
             Address a = work.poll();
             if (seen.containsKey(a.getOffset())) continue;
@@ -88,7 +127,16 @@ public class DumpPcode extends GhidraScript {
         String[] args = getScriptArgs();
         File out = new File(args[0]);
         String mode = args.length > 1 ? args[1] : "leaf";
-        int limit = args.length > 2 ? Integer.parseInt(args[2]) : Integer.MAX_VALUE;
+        int limit = Integer.MAX_VALUE;
+        for (int i = 2; i < args.length; i++) {
+            if ("--extra".equals(args[i]) && i + 1 < args.length) {
+                loadExtraEntries(new File(args[++i]));
+            } else if (args[i].startsWith("--extra=")) {
+                loadExtraEntries(new File(args[i].substring("--extra=".length())));
+            } else if (args[i].matches("\\d+")) {
+                limit = Integer.parseInt(args[i]);
+            }
+        }
         Listing listing = currentProgram.getListing();
 
         int written = 0, scanned = 0;
