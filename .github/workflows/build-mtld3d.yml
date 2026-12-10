@@ -6,7 +6,7 @@ on:
       release_tag:
         description: 'GitHub Release tag for libmtld3d-macos-arm64.dylib'
         required: false
-        default: 'mtld3d-v0.15.5-p7'
+        default: 'mtld3d-v0.15.5-p8'
   push:
     branches: [main]
     paths:
@@ -19,8 +19,8 @@ permissions:
 env:
   MTLD3D_REPO: https://github.com/pedroh77/mtld3d.git
   MTLD3D_BRANCH: feat/native-d3d-port
-  MTLD3D_COMMIT: 7e4c37c5698929488e7fd74c87145291beaf9f99
-  DEFAULT_RELEASE_TAG: mtld3d-v0.15.5-p7
+  MTLD3D_COMMIT: e7249a4aa7109099f769cb301201d38e10298c16
+  DEFAULT_RELEASE_TAG: mtld3d-v0.15.5-p8
   # mtld3d's Cargo config pins 26.0 for the Wine .so; the native dylib does not
   # need Wine, and the port supports macOS 14, so build with a 14.0 floor.
   MACOSX_DEPLOYMENT_TARGET: '14.0'
@@ -104,6 +104,6 @@ jobs:
             gh release create "${TAG}" \
               dist/libmtld3d-macos-arm64.dylib \
               dist/libmtld3d-macos-arm64.dylib.sha256 \
-              --title "mtld3d v0.15.5-p7 (Pre-HUD Metal scene hook + MSAA support)" \
+              --title "mtld3d v0.15.5-p8 (Real draw-call counting + FP depth preservation across HDR tonemap)" \
               --notes "${NOTES}"
           fi
