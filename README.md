@@ -99,6 +99,21 @@ This repository adapts **[FNV-iOS-Shim](https://github.com/arjuk95-dot/FNV-iOS-S
 
 ---
 
+## Recent Performance & Compatibility Updates (2026-12-09)
+
+* **Interpreter fallback removed from thousands of engine functions (biggest performance change of this cycle).** The P-code export only followed linear flow from each function entry, so the secondary entry points recovered by our entry-point pass (table-reached callbacks and hand-written CRT blocks) were never dumped and `emit.py` had to emit them as `rt_fallback` stubs. Every such call crossed the native → Unicorn boundary with full GPR/EFLAGS/x87/XMM marshalling, a global mutex and TCG emulation. Measured `rt_fallback` stubs before → after ([`b6fe8a8`](https://github.com/pedroh77/MacBeth/commit/b6fe8a8)):
+  * **Oblivion:** 5,436 → **14** (Steam) and 5,429 → **16** (GOG);
+  * **Fallout 3:** 14,410 → ~30 (Steam; ≈14 with the emitter coverage below) and 5 → 4 (GOG);
+  * **Fallout: New Vegas:** 5,198 → **5** (Steam) and 5,199 → **6** (GOG);
+  * **Skyrim:** 8 → ~2 (mostly unreachable entries). The leftovers are empty/mis-split symbols and rare legacy ISA probes, not engine code.
+* **Emitter SIMD coverage ([`a962ff2`](https://github.com/pedroh77/MacBeth/commit/a962ff2)):** `sqrtps`, `pshufb`, `pshuflw`, `psllw` and `packssdw` are translated natively; ISA-dispatched AVX2 branches (like AVX-512) now emit an unreachable runtime trap instead of sending the whole function to the interpreter.
+* **Translation cache invalidation ([`4fcf71c`](https://github.com/pedroh77/MacBeth/commit/4fcf71c)):** the generated-C stamp now covers the symbol map and the P-code dump script, so symbol updates are never silently ignored by a cached build.
+* **mtld3d `v0.15.5-p8` ([`217f0b3`](https://github.com/pedroh77/MacBeth/commit/217f0b3)):** first-person depth is snapshotted across post-world passes (fixes GTAO showing grass/foliage through held weapons under Enhanced Visuals, e.g. Oblivion HDR tonemapping), and depth-run scoring counts real draw commands; `quick-install.sh` downloads the new dylib and verifies its SHA-256.
+* **Oblivion FOV & frame pacing ([`6b480f4`](https://github.com/pedroh77/MacBeth/commit/6b480f4)):** menus and mouse hit-testing stay at 75° while the world FOV is applied at runtime, and the Tick Fix / High-FPS physics fix now writes the live Havok `fMaxTime` slot.
+* Reinstalling through the GUI installer picks all of this up automatically (it fetches the latest `main` on every install); for a local clone, `git pull` then rebuild. If an older `libmtld3d.dylib` is cached, remove `~/Library/Caches/MacBeth/mtld3d/` first.
+
+---
+
 ## Requirements & Supported Builds
 
 * **Apple Silicon Mac (`arm64`)** running **macOS 14 (Sonoma)** or later.
