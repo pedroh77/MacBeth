@@ -56,7 +56,7 @@ GAMES = {
         'app_name': 'Fallout 3',
         'exe_name': 'Fallout3',
         'game_dir': 'Fallout3',
-        'cloud': False,
+        'cloud': True,
     },
 }
 
