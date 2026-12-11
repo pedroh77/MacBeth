@@ -1,5 +1,8 @@
 {
   "sha256": "f3a0ebe3593b971522159458e0affbd1bf58dd3601ce220953744c7a7fb646d3",
+  "compatible_sha256": [
+    "035dba38fddd325b3ca18afdaacd086eecf7a8a33fce1abdb057e5cd831e1ee4"
+  ],
   "functions": 44596,
   "jumptables": 649,
   "extra_parents": 6386

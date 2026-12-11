@@ -35,6 +35,7 @@ F3_GOG_EXE_SHA256="df9f0e1ec2c5413a9cef2db2dde6d926b99707d528049af4eb15538587d55
 F3_STEAM_EXE_SHA256="c3f97c2255fa041a851c17cf372d69aaadd8694e2dc4230ba556001bbfbd2f3e"
 OBLIVION_STEAM_OG_EXE_SHA256="a8f313845c1545e9a60e1e995961eef4c033115da9443f6d756341df3c2b7dc6"
 OBLIVION_STEAM_UNPACKED_EXE_SHA256="f3a0ebe3593b971522159458e0affbd1bf58dd3601ce220953744c7a7fb646d3"
+OBLIVION_GOG_CLASSIC_EXE_SHA256="035dba38fddd325b3ca18afdaacd086eecf7a8a33fce1abdb057e5cd831e1ee4"
 OBLIVION_GOG_EXE_SHA256="d4104a034281002916f5f3ff37a71ff517f126dd3452d37d640764fd0a57815b"
 SKYRIM_STEAM_OG_EXE_SHA256="69362f77bc56bf17570a33106d020b6c67fd8f32a294b82f8b687b9cf71efc72"
 SKYRIM_STEAM_UNPACKED_CLI_SHA256="d97eb0cc0ceef0923d2234d42b382c0d033853356528b271bc043542b1f5e605"
@@ -2170,6 +2171,8 @@ elif [ "$GAME_ID" = skyrim ]; then
 elif [ "$GAME_ID" = oblivion ]; then
 	if [ "$ACTUAL_SHA" = "$OBLIVION_GOG_EXE_SHA256" ] && [ "$HAS_BIND" = no ]; then
 		ok "Verified DRM-free GOG Oblivion.exe (SHA-256 matches precomputed GOG symbols)"
+	elif [ "$ACTUAL_SHA" = "$OBLIVION_GOG_CLASSIC_EXE_SHA256" ] && [ "$HAS_BIND" = no ]; then
+		ok "Verified DRM-free GOG Classic Oblivion.exe (identical sections to Steam; matches precomputed symbols)"
 	elif [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_UNPACKED_EXE_SHA256" ] && [ "$HAS_BIND" = no ]; then
 		ok "Verified unpacked Steam Oblivion.exe (SHA-256 matches precomputed Steam symbols)"
 	elif [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_OG_EXE_SHA256" ] || [ "$HAS_BIND" = yes ]; then
@@ -2341,7 +2344,7 @@ SYM_DIR=""
 if [ "$GAME_ID" = oblivion ]; then
 	if [ "$ACTUAL_SHA" = "$OBLIVION_GOG_EXE_SHA256" ]; then
 		SYM_DIR="$SCRIPT_DIR/symbols/oblivion-gog"
-	elif [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_UNPACKED_EXE_SHA256" ]; then
+	elif [ "$ACTUAL_SHA" = "$OBLIVION_STEAM_UNPACKED_EXE_SHA256" ] || [ "$ACTUAL_SHA" = "$OBLIVION_GOG_CLASSIC_EXE_SHA256" ]; then
 		SYM_DIR="$SCRIPT_DIR/symbols/oblivion-steam"
 	fi
 elif [ "$GAME_ID" = fallout3 ]; then
@@ -2465,7 +2468,7 @@ else
 			-postScript ResolveJumpTables.java \
 			-postScript ResolveCrtOperationTables.java apply "$PASS_OUT/crt-report.json" "$PASS_OUT/crt-extra.json" \
 			-postScript FixEntries.java "$PASS_OUT" \
-			-postScript DumpPcode.java "$JSONL" all --extra "$PASS_OUT/extra_entries.json" --extra "$PASS_OUT/crt-extra.json" \
+			-postScript DumpPcode.java "$JSONL" all "extra=$PASS_OUT/extra_entries.json" "extra=$PASS_OUT/crt-extra.json" \
 			-log "$GHIDRA_LOG"; then
 			warn "ResolveCrtOperationTables did not apply; retrying pass 2 without CRT table recovery"
 			rm -f "$PASS_OUT/crt-report.json" "$PASS_OUT/crt-extra.json"
@@ -2475,7 +2478,7 @@ else
 				-postScript FixNoReturn.java \
 				-postScript ResolveJumpTables.java \
 				-postScript FixEntries.java "$PASS_OUT" \
-				-postScript DumpPcode.java "$JSONL" all --extra "$PASS_OUT/extra_entries.json" \
+				-postScript DumpPcode.java "$JSONL" all "extra=$PASS_OUT/extra_entries.json" \
 				-log "$GHIDRA_LOG" \
 				|| die "Ghidra pass 2/2 failed (see $TRANS_WORK/ghidra-console.log)"
 		fi

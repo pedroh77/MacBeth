@@ -133,6 +133,8 @@ public class DumpPcode extends GhidraScript {
                 loadExtraEntries(new File(args[++i]));
             } else if (args[i].startsWith("--extra=")) {
                 loadExtraEntries(new File(args[i].substring("--extra=".length())));
+            } else if (args[i].startsWith("extra=")) {
+                loadExtraEntries(new File(args[i].substring("extra=".length())));
             } else if (args[i].matches("\\d+")) {
                 limit = Integer.parseInt(args[i]);
             }

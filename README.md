@@ -160,7 +160,8 @@ This repository adapts **[FNV-iOS-Shim](https://github.com/arjuk95-dot/FNV-iOS-S
 
 | Store | Executable | SHA-256 | Symbols |
 |---|---|---|---|
-| **GOG** (Deluxe or GOTY, DRM-free) | `Oblivion.exe` | `d4104a034281002916f5f3ff37a71ff517f126dd3452d37d640764fd0a57815b` | `symbols/oblivion-gog/` |
+| **GOG** (Preservation Program / Oct 2026+) | `Oblivion.exe` | `d4104a034281002916f5f3ff37a71ff517f126dd3452d37d640764fd0a57815b` | `symbols/oblivion-gog/` |
+| **GOG** (Classic pre-Oct 2026 offline installer) | `Oblivion.exe` | `035dba38fddd325b3ca18afdaacd086eecf7a8a33fce1abdb057e5cd831e1ee4` | `symbols/oblivion-steam/` |
 | **Steam** (original, SteamStub v2.1) | `Oblivion.exe` | `a8f313845c1545e9a60e1e995961eef4c033115da9443f6d756341df3c2b7dc6` | strip first |
 | **Steam** (after Steamless helper) | `Oblivion.exe` | `f3a0ebe3593b971522159458e0affbd1bf58dd3601ce220953744c7a7fb646d3` | `symbols/oblivion-steam/` |
 
