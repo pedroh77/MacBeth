@@ -387,6 +387,63 @@ int main(void) {
             call_com(rt, 2, NULL, 0);
         }
 
+        // 10a. D3DXLoadSurfaceFromMemory channel conversion (issue #20): Scaleform uploads 256x1
+        //      HUD gradients in D3DFMT_A8B8G8R8 (32, RGBA) into D3DFMT_A8R8G8B8 (21, BGRA) surfaces.
+        {
+            uint8_t src_rgba[4 * 4] = {
+                220, 20, 30, 255,   // red (Health)
+                15, 45, 230, 255,   // blue (Magicka)
+                25, 200, 40, 255,   // green (Stamina)
+                10, 20, 30, 128,    // arbitrary alpha
+            };
+            // Lockable MANAGED A8R8G8B8 texture: inspect converted BGRA bytes directly.
+            uint32_t t_out = gmalloc(4);
+            uint32_t a_t[8] = { 4, 1, 1, 0, 21 /*A8R8G8B8*/, 1 /*MANAGED*/, t_out, 0 };
+            hr = call_com(dev, 23, a_t, 8);
+            uint32_t t = G32(t_out);
+            CHECK(hr == 0 && t != 0, "CreateTexture(4x1 A8R8G8B8 MANAGED) succeeded");
+            uint32_t s_out = gmalloc(4);
+            hr = call_com(t, 18, (uint32_t[]){ 0, s_out }, 2);
+            uint32_t surf = G32(s_out);
+            CHECK(hr == 0 && surf != 0, "GetSurfaceLevel(4x1 A8R8G8B8) succeeded");
+            CHECK(d3d9_mtld3d_surface_load(surf, src_rgba, 32 /*A8B8G8R8*/, 16, 4, 1) == 1,
+                  "d3d9_mtld3d_surface_load(A8B8G8R8 -> A8R8G8B8) succeeded");
+            uint32_t lr5 = gmalloc(8);
+            hr = call_com(surf, 13, (uint32_t[]){ lr5, 0, 0x10 }, 3);
+            CHECK(hr == 0, "A8R8G8B8 surface LockRect succeeded");
+            const uint8_t *dst = MEM + G32(lr5 + 4);
+            // Expect BGRA order: [B, G, R, A]
+            CHECK(dst[0] == 30 && dst[1] == 20 && dst[2] == 220 && dst[3] == 255,
+                  "Health red pixel converted from RGBA to BGRA");
+            CHECK(dst[4] == 230 && dst[5] == 45 && dst[6] == 15 && dst[7] == 255,
+                  "Magicka blue pixel converted from RGBA to BGRA");
+            CHECK(dst[8] == 40 && dst[9] == 200 && dst[10] == 25 && dst[11] == 255,
+                  "Stamina green pixel converted from RGBA to BGRA");
+            CHECK(dst[12] == 30 && dst[13] == 20 && dst[14] == 10 && dst[15] == 128,
+                  "Alpha preserved during RGBA -> BGRA conversion");
+            hr = call_com(surf, 14, NULL, 0);
+            CHECK(hr == 0, "A8R8G8B8 surface UnlockRect succeeded");
+            call_com(surf, 2, NULL, 0);
+            call_com(t, 2, NULL, 0);
+            gfree(lr5);
+
+            // Non-lockable DEFAULT A8R8G8B8 texture (exact Scaleform HUD path via SYSTEMMEM staging).
+            uint32_t td_out = gmalloc(4);
+            uint32_t a_td[8] = { 4, 1, 1, 0, 21 /*A8R8G8B8*/, 0 /*DEFAULT*/, td_out, 0 };
+            hr = call_com(dev, 23, a_td, 8);
+            uint32_t td = G32(td_out);
+            CHECK(hr == 0 && td != 0, "CreateTexture(4x1 A8R8G8B8 DEFAULT) succeeded");
+            uint32_t sd_out = gmalloc(4);
+            hr = call_com(td, 18, (uint32_t[]){ 0, sd_out }, 2);
+            uint32_t surfd = G32(sd_out);
+            CHECK(hr == 0 && surfd != 0, "GetSurfaceLevel(4x1 A8R8G8B8 DEFAULT) succeeded");
+            CHECK(d3d9_mtld3d_surface_load(surfd, src_rgba, 32 /*A8B8G8R8*/, 16, 4, 1) == 1,
+                  "d3d9_mtld3d_surface_load(A8B8G8R8 -> A8R8G8B8 DEFAULT) succeeded");
+            call_com(surfd, 2, NULL, 0);
+            call_com(td, 2, NULL, 0);
+            printf("PASS d3d9_mtld3d_surface_load(A8B8G8R8 -> A8R8G8B8 MANAGED & DEFAULT)\n");
+        }
+
         // 10b. SceneFX hook sync (zero-overhead invariant, GitHub Issue #13). The real
         // fnv_graphics_scene_fx_active() decides, so this drives it through FNV_SCENE_GTAO exactly
         // like a user would: the hook must stay unregistered with nothing enabled.

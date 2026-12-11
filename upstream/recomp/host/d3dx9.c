@@ -10,7 +10,7 @@ int d3d_fmt_block(uint32_t fmt);
 uint32_t d3d9_texture_level_data(uint32_t tex, uint32_t face, uint32_t level, uint32_t *pitch, uint32_t *size);
 void d3d9_texture_dirty(uint32_t tex);
 void d3d9_texture_check(uint32_t tex,uint32_t caller,const char *stage);
-int d3d9_surface_load(uint32_t s, const uint8_t *src, uint32_t src_pitch, uint32_t w, uint32_t h);
+int d3d9_surface_load(uint32_t s, const uint8_t *src, uint32_t src_fmt, uint32_t src_pitch, uint32_t w, uint32_t h);
 int d3d9_load_surface_from_surface(uint32_t dst, uint32_t drect, uint32_t src, uint32_t srect, uint32_t filter, uint32_t caller);
 void host_path(const char *win, char *out, size_t n);
 
@@ -279,10 +279,10 @@ static void D3DXCreateVolumeTextureFromFileInMemory_(CPU *c) {
     P32(ARG(c, 3), t); RET(c, 0, 4);
 }
 static void D3DXLoadSurfaceFromMemory_(CPU *c) {
-    uint32_t surf = ARG(c, 0), src = ARG(c, 3), pitch = ARG(c, 5), srcrect = ARG(c, 7);
+    uint32_t surf = ARG(c, 0), src = ARG(c, 3), src_fmt = ARG(c, 4), pitch = ARG(c, 5), srcrect = ARG(c, 7);
     uint32_t w = 0, h = 0;
     if (srcrect) { w = G32(srcrect + 8) - G32(srcrect); h = G32(srcrect + 12) - G32(srcrect + 4); }
-    int ok = src ? d3d9_surface_load(surf, MEM + src, pitch, w, h) : 0;
+    int ok = src ? d3d9_surface_load(surf, MEM + src, src_fmt, pitch, w, h) : 0;
     RET(c, ok ? 0 : D3DXERR_INVALIDDATA, 10);
 }
 static void D3DXLoadSurfaceFromSurface_(CPU *c) {

@@ -1794,8 +1794,13 @@ void d3d9_mtld3d_texture_dirty(uint32_t tex) {
     }
 }
 
-int d3d9_mtld3d_surface_load(uint32_t s, const uint8_t *src, uint32_t src_pitch, uint32_t w, uint32_t h) {
-    (void)w;
+static int surf_fmt_cpu(uint32_t f);
+static int unpack_bits_to_rgba(const uint8_t *bits, int32_t pitch, uint32_t fmt,
+                               uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, uint8_t *rgba);
+static int pack_rgba_to_bits(uint8_t *bits, int32_t pitch, uint32_t fmt,
+                             uint32_t x0, uint32_t y0, uint32_t w, uint32_t h, const uint8_t *rgba);
+
+int d3d9_mtld3d_surface_load(uint32_t s, const uint8_t *src, uint32_t src_fmt, uint32_t src_pitch, uint32_t w, uint32_t h) {
     void *hs = unwrap_host(s);
     if (!hs || !src) return 0;
     uint32_t desc[8] = {0};
@@ -1830,15 +1835,42 @@ int d3d9_mtld3d_surface_load(uint32_t s, const uint8_t *src, uint32_t src_pitch,
         target = tmp_sys;
     }
 
-    int blk = d3d_fmt_block(desc[0]);
+    uint32_t dst_fmt = desc[0];
+    int blk = d3d_fmt_block(dst_fmt);
+    uint32_t dst_w = desc[6] ? desc[6] : 1;
     uint32_t dst_h = desc[7] ? desc[7] : 1;
-    uint32_t rows = blk ? ((h ? h : dst_h) + 3u) / 4u : (h ? h : dst_h);
-    uint32_t dst_rows = blk ? (dst_h + 3u) / 4u : dst_h;
-    if (rows > dst_rows) rows = dst_rows;
+    uint32_t copy_w = (w && w < dst_w) ? w : dst_w;
+    uint32_t copy_h = (h && h < dst_h) ? h : dst_h;
     uint32_t dst_pitch = hlr.Pitch > 0 ? (uint32_t)hlr.Pitch : src_pitch;
-    uint32_t row_bytes = src_pitch < dst_pitch ? src_pitch : dst_pitch;
-    for (uint32_t r = 0; r < rows; r++)
-        memcpy((uint8_t *)hlr.pBits + (size_t)r * dst_pitch, src + (size_t)r * src_pitch, row_bytes);
+
+    int converted = 0;
+    if (!blk && src_fmt && src_fmt != dst_fmt && surf_fmt_cpu(src_fmt) && surf_fmt_cpu(dst_fmt) && dst_fmt != 23) {
+        uint32_t sbpp = (uint32_t)d3d_fmt_bpp(src_fmt), dbpp = (uint32_t)d3d_fmt_bpp(dst_fmt);
+        uint32_t cw = copy_w;
+        if (sbpp && src_pitch && cw * sbpp > src_pitch) cw = src_pitch / sbpp;
+        if (dbpp && dst_pitch && cw * dbpp > dst_pitch) cw = dst_pitch / dbpp;
+        uint8_t stack_rgba[1024 * 4];
+        uint8_t *rgba = cw <= 1024 ? stack_rgba : (uint8_t *)malloc((size_t)cw * 4);
+        if (rgba) {
+            int ok_conv = 1;
+            for (uint32_t r = 0; r < copy_h && ok_conv; r++) {
+                ok_conv = unpack_bits_to_rgba(src + (size_t)r * src_pitch, (int32_t)(src_pitch ? src_pitch : cw * sbpp),
+                                              src_fmt, 0, 0, cw, 1, rgba) &&
+                          pack_rgba_to_bits((uint8_t *)hlr.pBits + (size_t)r * dst_pitch, (int32_t)dst_pitch,
+                                            dst_fmt, 0, 0, cw, 1, rgba);
+            }
+            if (rgba != stack_rgba) free(rgba);
+            converted = ok_conv;
+        }
+    }
+    if (!converted) {
+        uint32_t rows = blk ? ((h ? h : dst_h) + 3u) / 4u : copy_h;
+        uint32_t dst_rows = blk ? (dst_h + 3u) / 4u : dst_h;
+        if (rows > dst_rows) rows = dst_rows;
+        uint32_t row_bytes = src_pitch < dst_pitch ? src_pitch : dst_pitch;
+        for (uint32_t r = 0; r < rows; r++)
+            memcpy((uint8_t *)hlr.pBits + (size_t)r * dst_pitch, src + (size_t)r * src_pitch, row_bytes);
+    }
 
     ((UnlockFn)host_vtbl(target)[14])(target);
     int ok = 1;

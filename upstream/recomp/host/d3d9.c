@@ -21,8 +21,8 @@ __attribute__((weak)) uint32_t d3d9_mtld3d_texture_level_data(uint32_t tex, uint
     (void)tex; (void)face; (void)level; (void)pitch; (void)size; return 0;
 }
 __attribute__((weak)) void d3d9_mtld3d_texture_dirty(uint32_t tex) { (void)tex; }
-__attribute__((weak)) int d3d9_mtld3d_surface_load(uint32_t s, const uint8_t *src, uint32_t src_pitch, uint32_t w, uint32_t h) {
-    (void)s; (void)src; (void)src_pitch; (void)w; (void)h; return 0;
+__attribute__((weak)) int d3d9_mtld3d_surface_load(uint32_t s, const uint8_t *src, uint32_t src_fmt, uint32_t src_pitch, uint32_t w, uint32_t h) {
+    (void)s; (void)src; (void)src_fmt; (void)src_pitch; (void)w; (void)h; return 0;
 }
 __attribute__((weak)) int d3d9_mtld3d_load_surface_from_surface(uint32_t dst, uint32_t drect, uint32_t src, uint32_t srect, uint32_t filter, uint32_t caller) {
     (void)dst; (void)drect; (void)src; (void)srect; (void)filter; (void)caller; return 0;
@@ -1106,8 +1106,79 @@ void d3d9_texture_dirty(uint32_t tex) {
     for (uint32_t f = 0; f < G32(OBJ_F(tex, T_FACES)); f++)
         for (uint32_t l = 0; l < G32(OBJ_F(tex, T_LEVELS)); l++) { surf_unpin(tex_surf(tex, f, l)); d3d_backend_dirty(tex_surf(tex, f, l)); }
 }
-int d3d9_surface_load(uint32_t s, const uint8_t *src, uint32_t src_pitch, uint32_t w, uint32_t h) {
-    if (d3d9_mtld3d_active()) return d3d9_mtld3d_surface_load(s, src, src_pitch, w, h);
+static int surf_load_fmt_supported(uint32_t f) {
+    return f == 20 || f == 21 || f == 22 || f == 23 || f == 32 || f == 33;
+}
+static int convert_surface_rows(uint8_t *dst, uint32_t dst_pitch, uint32_t dst_fmt,
+                                const uint8_t *src, uint32_t src_pitch, uint32_t src_fmt,
+                                uint32_t w, uint32_t h) {
+    if (!surf_load_fmt_supported(src_fmt) || !surf_load_fmt_supported(dst_fmt) || dst_fmt == 23)
+        return 0;
+    uint32_t sbpp = (uint32_t)d3d_fmt_bpp(src_fmt), dbpp = (uint32_t)d3d_fmt_bpp(dst_fmt);
+    if (!sbpp || !dbpp) return 0;
+    if (src_pitch && w * sbpp > src_pitch) w = src_pitch / sbpp;
+    if (dst_pitch && w * dbpp > dst_pitch) w = dst_pitch / dbpp;
+    uint8_t stack_rgba[1024 * 4];
+    uint8_t *rgba = w <= 1024 ? stack_rgba : (uint8_t *)malloc((size_t)w * 4);
+    if (!rgba) return 0;
+    for (uint32_t y = 0; y < h; y++) {
+        const uint8_t *sp = src + (size_t)y * src_pitch;
+        uint8_t *rp = rgba;
+        if (src_fmt == 32) {
+            memcpy(rp, sp, (size_t)w * 4);
+        } else if (src_fmt == 33) {
+            for (uint32_t x = 0; x < w; x++, sp += 4, rp += 4) {
+                rp[0] = sp[0]; rp[1] = sp[1]; rp[2] = sp[2]; rp[3] = 255;
+            }
+        } else if (src_fmt == 21) {
+            for (uint32_t x = 0; x < w; x++, sp += 4, rp += 4) {
+                rp[0] = sp[2]; rp[1] = sp[1]; rp[2] = sp[0]; rp[3] = sp[3];
+            }
+        } else if (src_fmt == 22) {
+            for (uint32_t x = 0; x < w; x++, sp += 4, rp += 4) {
+                rp[0] = sp[2]; rp[1] = sp[1]; rp[2] = sp[0]; rp[3] = 255;
+            }
+        } else if (src_fmt == 23) {
+            for (uint32_t x = 0; x < w; x++, sp += 2, rp += 4) {
+                uint16_t c = (uint16_t)(sp[0] | ((uint16_t)sp[1] << 8));
+                int r5 = (c >> 11) & 31, g6 = (c >> 5) & 63, b5 = c & 31;
+                rp[0] = (uint8_t)((r5 << 3) | (r5 >> 2));
+                rp[1] = (uint8_t)((g6 << 2) | (g6 >> 4));
+                rp[2] = (uint8_t)((b5 << 3) | (b5 >> 2));
+                rp[3] = 255;
+            }
+        } else {
+            for (uint32_t x = 0; x < w; x++, sp += 3, rp += 4) {
+                rp[0] = sp[2]; rp[1] = sp[1]; rp[2] = sp[0]; rp[3] = 255;
+            }
+        }
+        uint8_t *dp = dst + (size_t)y * dst_pitch;
+        rp = rgba;
+        if (dst_fmt == 32) {
+            memcpy(dp, rp, (size_t)w * 4);
+        } else if (dst_fmt == 33) {
+            for (uint32_t x = 0; x < w; x++, rp += 4, dp += 4) {
+                dp[0] = rp[0]; dp[1] = rp[1]; dp[2] = rp[2]; dp[3] = 255;
+            }
+        } else if (dst_fmt == 21) {
+            for (uint32_t x = 0; x < w; x++, rp += 4, dp += 4) {
+                dp[0] = rp[2]; dp[1] = rp[1]; dp[2] = rp[0]; dp[3] = rp[3];
+            }
+        } else if (dst_fmt == 22) {
+            for (uint32_t x = 0; x < w; x++, rp += 4, dp += 4) {
+                dp[0] = rp[2]; dp[1] = rp[1]; dp[2] = rp[0]; dp[3] = 255;
+            }
+        } else {
+            for (uint32_t x = 0; x < w; x++, rp += 4, dp += 3) {
+                dp[0] = rp[2]; dp[1] = rp[1]; dp[2] = rp[0];
+            }
+        }
+    }
+    if (rgba != stack_rgba) free(rgba);
+    return 1;
+}
+int d3d9_surface_load(uint32_t s, const uint8_t *src, uint32_t src_fmt, uint32_t src_pitch, uint32_t w, uint32_t h) {
+    if (d3d9_mtld3d_active()) return d3d9_mtld3d_surface_load(s, src, src_fmt, src_pitch, w, h);
     if (!s || OBJ_KIND(s) != K_SURF || !src) return 0;
     uint32_t dst_w = G32(OBJ_F(s, S_W)), dst_h = G32(OBJ_F(s, S_H)), fmt = G32(OBJ_F(s, S_FMT));
     uint32_t dst_pitch = 0, dst_sz = 0;
@@ -1115,11 +1186,18 @@ int d3d9_surface_load(uint32_t s, const uint8_t *src, uint32_t src_pitch, uint32
     uint32_t d = surf_pin(s);
     if (!d) return 0;
     int blk = d3d_fmt_block(fmt);
-    uint32_t rows = blk ? ((h ? h : dst_h) + 3) / 4 : (h ? h : dst_h);
+    uint32_t copy_w = (w && w < dst_w) ? w : dst_w;
+    uint32_t copy_h = (h && h < dst_h) ? h : dst_h;
+    if (!blk && src_fmt && src_fmt != fmt &&
+        convert_surface_rows(MEM + d, dst_pitch, fmt, src, src_pitch, src_fmt, copy_w, copy_h)) {
+        surf_unpin(s);
+        d3d_backend_dirty(s);
+        return 1;
+    }
+    uint32_t rows = blk ? ((h ? h : dst_h) + 3) / 4 : copy_h;
     uint32_t dst_rows = blk ? (dst_h + 3) / 4 : dst_h;
     if (rows > dst_rows) rows = dst_rows;
     uint32_t row_bytes = src_pitch < dst_pitch ? src_pitch : dst_pitch;
-    (void)w;
     for (uint32_t r = 0; r < rows; r++)
         memcpy(MEM + d + (size_t)r * dst_pitch, src + (size_t)r * src_pitch, row_bytes);
     surf_unpin(s);

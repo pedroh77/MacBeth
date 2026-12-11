@@ -140,6 +140,31 @@ static void test_compress_dxt(uint32_t format) {
 int main(int argc,char **argv){
     assert(argc==3);int surface=!strcmp(argv[1],"surface");uint32_t format=(uint32_t)strtoul(argv[2],NULL,0);
     MEM=fnv_reserve_guest();assert(MEM!=MAP_FAILED);make_vtables();stack=gmalloc(256);
+    if(!strcmp(argv[1],"surface-load-convert")){
+        uint32_t dst = new_surface(0, 4, 1, 21 /*A8R8G8B8*/, 0, 1, 0, 0, 0, 0);
+        const uint8_t src_rgba[16] = {
+            220, 20, 30, 255,   // red (Health)
+            15, 45, 230, 255,   // blue (Magicka)
+            25, 200, 40, 255,   // green (Stamina)
+            10, 20, 30, 128,    // alpha
+        };
+        assert(d3d9_surface_load(dst, src_rgba, 32 /*A8B8G8R8*/, 16, 4, 1) == 1);
+        uint32_t pd = surf_pin(dst);
+        assert(MEM[pd + 0] == 30 && MEM[pd + 1] == 20 && MEM[pd + 2] == 220 && MEM[pd + 3] == 255);
+        assert(MEM[pd + 4] == 230 && MEM[pd + 5] == 45 && MEM[pd + 6] == 15 && MEM[pd + 7] == 255);
+        assert(MEM[pd + 8] == 40 && MEM[pd + 9] == 200 && MEM[pd + 10] == 25 && MEM[pd + 11] == 255);
+        assert(MEM[pd + 12] == 30 && MEM[pd + 13] == 20 && MEM[pd + 14] == 10 && MEM[pd + 15] == 128);
+        surf_unpin(dst);
+        uint32_t dst_rgba = new_surface(0, 4, 1, 32 /*A8B8G8R8*/, 0, 1, 0, 0, 0, 0);
+        const uint8_t src_xrgb[16] = { 30, 20, 220, 0, 230, 45, 15, 0, 40, 200, 25, 0, 30, 20, 10, 0 };
+        assert(d3d9_surface_load(dst_rgba, src_xrgb, 22 /*X8R8G8B8*/, 16, 4, 1) == 1);
+        pd = surf_pin(dst_rgba);
+        assert(MEM[pd + 0] == 220 && MEM[pd + 1] == 20 && MEM[pd + 2] == 30 && MEM[pd + 3] == 255);
+        assert(MEM[pd + 4] == 15 && MEM[pd + 5] == 45 && MEM[pd + 6] == 230 && MEM[pd + 7] == 255);
+        surf_unpin(dst_rgba);
+        printf("PASS: d3d9_surface_load format conversion (A8B8G8R8->A8R8G8B8, X8R8G8B8->A8B8G8R8)\n");
+        return 0;
+    }
     if(!strcmp(argv[1],"compress-dxt")){test_compress_dxt(format);return 0;}
     if(!strcmp(argv[1],"cube-chain")){
         uint32_t source=new_texture(0,K_CUBE,64,64,7,0,format,2),dest=new_texture(0,K_CUBE,16,16,5,0,format,0);

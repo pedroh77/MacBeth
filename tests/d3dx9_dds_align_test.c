@@ -88,7 +88,12 @@ uint32_t d3d9_texture_level_data(uint32_t tex, uint32_t face, uint32_t level, ui
 }
 void d3d9_texture_dirty(uint32_t tex) { (void)tex; dirty_calls++; }
 void d3d9_texture_check(uint32_t tex, uint32_t caller, const char *stage) { (void)tex; (void)caller; (void)stage; }
-int d3d9_surface_load(uint32_t s, const uint8_t *src, uint32_t src_pitch, uint32_t w, uint32_t h) { (void)s; (void)src; (void)src_pitch; (void)w; (void)h; return 0; }
+static uint32_t last_surf_load_fmt, last_surf_load_w, last_surf_load_h;
+int d3d9_surface_load(uint32_t s, const uint8_t *src, uint32_t src_fmt, uint32_t src_pitch, uint32_t w, uint32_t h) {
+    (void)s; (void)src; (void)src_pitch;
+    last_surf_load_fmt = src_fmt; last_surf_load_w = w; last_surf_load_h = h;
+    return 1;
+}
 int d3d9_load_surface_from_surface(uint32_t dst, uint32_t drect, uint32_t src, uint32_t srect, uint32_t filter, uint32_t caller) {
     (void)dst; (void)drect; (void)src; (void)srect; (void)filter; (void)caller;
     return 0;
@@ -238,6 +243,33 @@ static void test_failed_create_is_clean(void) {
     free(file);
 }
 
+static void test_load_surface_from_memory_forwards_src_format(void) {
+    uint32_t stack = gmalloc(256);
+    uint32_t srcrect = gmalloc(16);
+    uint32_t pixels = gmalloc(256 * 4);
+    P32(srcrect + 0, 0); P32(srcrect + 4, 0); P32(srcrect + 8, 256); P32(srcrect + 12, 1);
+    CPU c = {0};
+    SETREG(&c, R_ESP, stack);
+    P32(stack + 0, 0x12345678u);
+    P32(stack + 4 + 4 * 0, 0x2000u);   // pDestSurface
+    P32(stack + 4 + 4 * 1, 0);         // pDestPalette
+    P32(stack + 4 + 4 * 2, 0);         // pDestRect
+    P32(stack + 4 + 4 * 3, pixels);    // pSrcMemory
+    P32(stack + 4 + 4 * 4, 32u);       // SrcFormat = D3DFMT_A8B8G8R8
+    P32(stack + 4 + 4 * 5, 256u * 4u); // SrcPitch
+    P32(stack + 4 + 4 * 6, 0);         // pSrcPalette
+    P32(stack + 4 + 4 * 7, srcrect);   // pSrcRect
+    P32(stack + 4 + 4 * 8, 1u);        // Filter
+    P32(stack + 4 + 4 * 9, 0);         // ColorKey
+    last_surf_load_fmt = last_surf_load_w = last_surf_load_h = 0;
+    D3DXLoadSurfaceFromMemory_(&c);
+    assert(REG(&c, R_EAX) == 0);
+    assert(REG(&c, R_ESP) == stack + 4 + 4 * 10);
+    assert(last_surf_load_fmt == 32u && last_surf_load_w == 256u && last_surf_load_h == 1u);
+    printf("PASS: D3DXLoadSurfaceFromMemory forwards SrcFormat=%u (%ux%u)\n",
+           last_surf_load_fmt, last_surf_load_w, last_surf_load_h);
+}
+
 int main(void) {
     MEM = fnv_reserve_guest();
     assert(MEM != MAP_FAILED);
@@ -246,5 +278,6 @@ int main(void) {
     test_multi_mip_block_align();
     test_uncompressed_not_aligned();
     test_failed_create_is_clean();
+    test_load_surface_from_memory_forwards_src_format();
     return 0;
 }

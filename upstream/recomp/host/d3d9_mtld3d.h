@@ -67,7 +67,7 @@ uint32_t d3d9_mtld3d_create_texture(uint32_t dev, int cube, uint32_t w, uint32_t
 uint32_t d3d9_mtld3d_texture_level_data(uint32_t tex, uint32_t face, uint32_t level,
                                         uint32_t *pitch, uint32_t *size);
 void d3d9_mtld3d_texture_dirty(uint32_t tex);
-int d3d9_mtld3d_surface_load(uint32_t s, const uint8_t *src, uint32_t src_pitch,
+int d3d9_mtld3d_surface_load(uint32_t s, const uint8_t *src, uint32_t src_fmt, uint32_t src_pitch,
                              uint32_t w, uint32_t h);
 int d3d9_mtld3d_load_surface_from_surface(uint32_t dst, uint32_t drect, uint32_t src,
                                           uint32_t srect, uint32_t filter, uint32_t caller);
