@@ -124,3 +124,33 @@ Previously `OptionsSkyrim.m` hardcoded `vsync = YES` in `FNVLaunchSettings` and 
 - **Recommended VSync guidance:**
   - **VSync ON:** Best when using **Frame Generation 2x** targeting the display refresh (e.g., 30 real -> 60 presented FPS on a 60 Hz display), because `FNVPostProcess.m` applies the 60 Hz VSync margin (`1 / (ref_hz + 2) ≈ 16.13 ms` per drawable slot) for a flat `16.67 ms` cadence; also best when native FPS holds 60/80/120 Hz cleanly.
   - **VSync OFF:** Best for native rendering **without Frame Gen** when GPU-bound in the 35–55 FPS range on a 60 Hz display (avoids vblank half-rate drops), or when running **Unlocked / > 60 FPS** for minimum latency.
+
+---
+
+## 7. Addendum (2026-12-11) — Oblivion ANE Optimization & Fanless M1 Thermal Comparison (Apple FG vs. LSFG Perf)
+
+### 7.1 Symptom
+In Oblivion (`2176x1360 -> 2560x1600` 85% MetalFX Spatial, `MSAA 4x`, `Enhanced Visuals` with `gtao=2`, `tm=1`, `gr=1`, `sscs=1`, `60 Hz VSync`) on a fanless `MacBookAir10,1` (Apple M1, macOS 27.2), **Apple Frame Gen 2x (ANE)** held `60 FPS` for ~30 seconds and then dropped to **`36.92 FPS`** (`GPU: 33.02 ms`, `ANE avg: 11.0 ms` in `oblivion.log`). In the exact same spot, **LSFG 3.1 (Perf)** held **`~52–54 FPS`** (and recovered to `60 FPS` when stationary). Looking at the sky or opening `ESC` restored `60 FPS` on Apple FG.
+
+### 7.2 Optimizations Kept in `macos/FNVAppleFG.m`
+1. **Single per-ring-slot 4:2:0 YUV pre-conversion (`g_ring_yuv_luma/chroma/pb/epoch`, `FG_RING_SLOTS = 6`):** Each captured frame is converted to `1280x720` 4:2:0 once inside its capture command buffer instead of converting both `prev` and `curr` on a separate command buffer per pair.
+2. **Direct off-GPU ANE submission:** When both ring slots are pre-converted, `fg_ane_submit` calls `[processor processWithParameters:completionHandler:]` directly with zero extra `MTLCommandBuffer` and zero GPU-queue contention (retaining `processWithCommandBuffer:` only as a cold-start fallback for the first pair after session creation).
+3. **Static-pixel early-out in `fg_blend_yuv`:** Pixels with `w >= 0.999h` (HUD, sky, static areas) skip the 5-tap Catmull-Rom luma filter and YUV→RGB math.
+
+- **Measured ANE latency (`oblivion.log`):** dropped from **`11.0 ms`** to **`8.6–9.0 ms`** at `1280x720 2x` (~8 MB extra memory for 6 YUV ring buffers, zero added input latency).
+
+### 7.3 Experiment Tested & Reverted (2-Deep FIFO / 2-Frame-Behind Pipeline)
+To test whether `fg_wait_for_seq` (up to 14 ms) was stalling the presenter thread when GPU-bound, a 2-deep ready-result FIFO (`FG_RES_QUEUE = 2`, `FG_RING_SLOTS = 8`) without blocking waits was benchmarked live in Oblivion. Throttled FPS was unchanged (`27.80 FPS / 43.29 ms GPU` in town and `51.06 FPS / 20.49 ms GPU` looking at sky at 100% `2560x1600`; `36.00 FPS / 34.29 ms GPU` in town at 85% `2176x1360`), proving the drop was not caused by `fg_wait_for_seq`. Because slipping to 2 frames behind adds +1 base frame of input lag and +32–64 MB VRAM, that change was reverted, keeping only the Section 7.2 optimizations.
+
+### 7.4 Empirical Thermal Root Cause (Same Town Scene, 85% `2176x1360 -> 2560x1600`, MSAA 4x, Enhanced Visuals)
+
+| Mode & View | Draws (VB) | FPS | GPU Time | Frame Interval | Metal Memory |
+| --- | --- | --- | --- | --- | --- |
+| **LSFG 3.1 (Perf)** — Town | 1597 | 54.13 | 21.52 ms | 18.47 ms | 1.20 GB |
+| **Apple FG 2x (ANE)** — Town (after ~30 s) | 1581 | 36.00 | 34.29 ms | 27.78 ms | 1.25 GB |
+| **Apple FG 2x (ANE)** — Empty sky (right after) | 225 | 60.00 | 19.30 ms | 16.67 ms | 1.25 GB |
+
+- **Smoking gun:** Looking at the empty sky (`225` draws) under Apple FG took **`19.30 ms` GPU**—almost the same as the entire town (`1597` draws) under LSFG Perf (**`21.52 ms` GPU**).
+- **Cause:** On a fanless M1 Air, the **GPU and Neural Engine share the same TDP/thermal envelope**. With **LSFG (Perf)**, the ANE draws `0 W` and the GPU runs at ~65% duty cycle (`~21.5 ms / 33.3 ms`), keeping clocks higher for longer and allowing recovery to `60 FPS`. With **Apple FG (ANE)**, running GPU + ANE continuously pushes the SoC over the thermal cliff (`~396 MHz` GPU clock) sooner and holds the GPU pinned at low clocks while facing heavy scenes.
+- **Practical guidance:** On fanless M1 Air with heavy settings (`85% + MSAA 4x + Enhanced Visuals`), **LSFG (Perf)** is thermally preferable; to stay above the thermal cliff with **Apple FG 2x**, lower render scale to **`75%` (`1920x1200`)** or use **`MSAA 2x`**. On actively cooled Apple Silicon Macs (MacBook Pro, Mac mini, Mac Studio) or 4K / 120 Hz displays without thermal throttling, the kept ANE pre-conversion and static early-out remain a clean performance win.
+

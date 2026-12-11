@@ -171,6 +171,10 @@ static int g_ane_size_valid;
 static int g_ane_w, g_ane_h;
 static id<MTLTexture> g_ane_in_luma[2], g_ane_in_chroma[2];
 static CVPixelBufferRef g_ane_in_pb[2];
+static id<MTLTexture> g_ring_yuv_luma[FG_RING_SLOTS], g_ring_yuv_chroma[FG_RING_SLOTS];
+static CVPixelBufferRef g_ring_yuv_pb[FG_RING_SLOTS];
+static int g_ring_yuv_epoch[FG_RING_SLOTS];
+static int g_ane_pool_epoch;
 static id<MTLTexture> g_ane_out_luma[FG_ANE_OUTPUTS], g_ane_out_chroma[FG_ANE_OUTPUTS];
 static CVPixelBufferRef g_ane_out_pb[FG_ANE_OUTPUTS];
 static _Atomic int g_ane_out_busy[FG_ANE_OUTPUTS];
@@ -629,6 +633,7 @@ static NSString *const kFGShaderSource =
     "  const half w = weight.sample(sL, v.uv).r;\n"
     "  const half3 a = prev.sample(sL, v.uv).rgb;\n"
     "  const half3 b = next.sample(sL, v.uv).rgb;\n"
+    "  if (w >= 0.999h) return float4(float3(mix(a, b, 0.5h)), 1.0f);\n"
     "  const half y = half(sampleCatmullRom(genLuma, sL, v.uv, float2(genLuma.get_width(), genLuma.get_height())).x);\n"
     "  const half2 c = half2(genChroma.sample(sL, v.uv).rg);\n"
     "  return float4(float3(stabilized(yuvToRgb(y, c), a, b, w)), 1.0f);\n"
@@ -948,6 +953,12 @@ static void fg_ane_release_pool(void) {
         g_ane_in_chroma[i] = nil;
         if (g_ane_in_pb[i]) { CVPixelBufferRelease(g_ane_in_pb[i]); g_ane_in_pb[i] = NULL; }
     }
+    for (int i = 0; i < FG_RING_SLOTS; i++) {
+        g_ring_yuv_luma[i] = nil;
+        g_ring_yuv_chroma[i] = nil;
+        if (g_ring_yuv_pb[i]) { CVPixelBufferRelease(g_ring_yuv_pb[i]); g_ring_yuv_pb[i] = NULL; }
+        g_ring_yuv_epoch[i] = 0;
+    }
     for (int i = 0; i < FG_ANE_OUTPUTS; i++) {
         g_ane_out_luma[i] = nil;
         g_ane_out_chroma[i] = nil;
@@ -1016,6 +1027,11 @@ static void fg_ane_set_ready(id<MTLDevice> dev, VTFrameProcessor *processor,
         if (!fg_ane_make_yuv(dev, config.sourcePixelBufferAttributes, w, h,
                              &g_ane_in_pb[i], &g_ane_in_luma[i], &g_ane_in_chroma[i])) ok = 0;
     }
+    for (int i = 0; i < FG_RING_SLOTS && ok; i++) {
+        if (!fg_ane_make_yuv(dev, config.sourcePixelBufferAttributes, w, h,
+                             &g_ring_yuv_pb[i], &g_ring_yuv_luma[i], &g_ring_yuv_chroma[i])) ok = 0;
+        g_ring_yuv_epoch[i] = 0;
+    }
     for (int i = 0; i < FG_ANE_OUTPUTS && ok; i++) {
         if (!fg_ane_make_yuv(dev, config.destinationPixelBufferAttributes, w, h,
                              &g_ane_out_pb[i], &g_ane_out_luma[i], &g_ane_out_chroma[i])) ok = 0;
@@ -1026,6 +1042,7 @@ static void fg_ane_set_ready(id<MTLDevice> dev, VTFrameProcessor *processor,
         g_ane_processor = processor;
         g_ane_w = w;
         g_ane_h = h;
+        g_ane_pool_epoch++;
         g_ane_size_valid = 1;
         atomic_store(&g_ane_ready, 1);
         atomic_store(&g_ane_disabled_until, 0.0);
@@ -1256,10 +1273,14 @@ static void fg_ane_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
     int epoch = g_epoch;
     VTFrameProcessor *processor = g_ane_processor;
     int w = g_ane_w, h = g_ane_h;
+    int use_preconv = (g_ane_pool_epoch > 0 &&
+                       g_ring_yuv_epoch[prev_slot] == g_ane_pool_epoch &&
+                       g_ring_yuv_epoch[curr_slot] == g_ane_pool_epoch &&
+                       g_ring_yuv_pb[prev_slot] && g_ring_yuv_pb[curr_slot]);
     id<MTLTexture> in_luma[2] = { g_ane_in_luma[0], g_ane_in_luma[1] };
     id<MTLTexture> in_chroma[2] = { g_ane_in_chroma[0], g_ane_in_chroma[1] };
-    CVPixelBufferRef in_pb0 = g_ane_in_pb[0];
-    CVPixelBufferRef in_pb1 = g_ane_in_pb[1];
+    CVPixelBufferRef in_pb0 = use_preconv ? g_ring_yuv_pb[prev_slot] : g_ane_in_pb[0];
+    CVPixelBufferRef in_pb1 = use_preconv ? g_ring_yuv_pb[curr_slot] : g_ane_in_pb[1];
     if (in_pb0) CVPixelBufferRetain(in_pb0);
     if (in_pb1) CVPixelBufferRetain(in_pb1);
     id<MTLTexture> out_luma[3] = {nil, nil, nil};
@@ -1277,11 +1298,10 @@ static void fg_ane_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
     id<MTLTexture> ring_curr = g_ring[curr_slot];
     os_unfair_lock_unlock(&g_lock);
 
-    id<MTLCommandBuffer> cb = nil;
-    if (processor && w > 0 && h > 0 && in_pb0 && in_pb1 && outs_ok && ring_prev && ring_curr) {
-        cb = [g_cmd_queue commandBuffer];
-    }
-    if (!cb) {
+    int inputs_ok = (processor && w > 0 && h > 0 && in_pb0 && in_pb1 && outs_ok &&
+                     (use_preconv || (ring_prev && ring_curr)));
+    id<MTLCommandBuffer> cb = (!use_preconv && inputs_ok) ? [g_cmd_queue commandBuffer] : nil;
+    if (!inputs_ok || (!use_preconv && !cb)) {
         if (in_pb0) CVPixelBufferRelease(in_pb0);
         if (in_pb1) CVPixelBufferRelease(in_pb1);
         for (int i = 0; i < want; i++) {
@@ -1293,22 +1313,6 @@ static void fg_ane_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
         fg_wait_notify(curr_seq, epoch);
         return;
     }
-
-    // The pair is converted into the session's own planes and handed to VideoToolbox's frame
-    // processor inside the same command buffer, which waits for the conversion before it runs.
-    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
-    [e setComputePipelineState:(g_w == (NSUInteger)w && g_h == (NSUInteger)h) ? g_pso_420 : g_pso_420_scaled];
-    [e setTexture:ring_prev atIndex:0];
-    [e setTexture:in_luma[0] atIndex:1];
-    [e setTexture:in_chroma[0] atIndex:2];
-    [e dispatchThreadgroups:MTLSizeMake(((NSUInteger)w / 2 + 15) / 16, ((NSUInteger)h / 2 + 15) / 16, 1)
-     threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    [e setTexture:ring_curr atIndex:0];
-    [e setTexture:in_luma[1] atIndex:1];
-    [e setTexture:in_chroma[1] atIndex:2];
-    [e dispatchThreadgroups:MTLSizeMake(((NSUInteger)w / 2 + 15) / 16, ((NSUInteger)h / 2 + 15) / 16, 1)
-     threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
-    [e endEncoding];
 
     VTFrameProcessorFrame *previous = [[VTFrameProcessorFrame alloc] initWithBuffer:in_pb0
                                                                presentationTimeStamp:CMTimeMake(0, 2400)];
@@ -1335,7 +1339,6 @@ static void fg_ane_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
         }
     }
     if (!params) {
-        [cb commit];
         if (in_pb0) CVPixelBufferRelease(in_pb0);
         if (in_pb1) CVPixelBufferRelease(in_pb1);
         for (int i = 0; i < want; i++) {
@@ -1351,11 +1354,7 @@ static void fg_ane_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
     id<MTLTexture> l0 = out_luma[0], l1 = out_luma[1], l2 = out_luma[2];
     id<MTLTexture> c0 = out_chroma[0], c1 = out_chroma[1], c2 = out_chroma[2];
     CVPixelBufferRef p0 = out_pb[0], p1 = out_pb[1], p2 = out_pb[2];
-    double t0 = fg_now();
-    [processor processWithCommandBuffer:cb parameters:params];
-    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
-        BOOL ok = (b.status == MTLCommandBufferStatusCompleted);
-        double spent = fg_now() - t0;
+    void (^finish_ane)(BOOL, double) = ^(BOOL ok, double spent) {
         dispatch_async(g_fg_dq, ^{
             if (in_pb0) CVPixelBufferRelease(in_pb0);
             if (in_pb1) CVPixelBufferRelease(in_pb1);
@@ -1383,6 +1382,37 @@ static void fg_ane_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
             }
             fg_finish_inflight();
         });
+    };
+
+    double t0 = fg_now();
+    if (use_preconv) {
+        // Fast path: both frames were already converted to 4:2:0 inside their capture command
+        // buffers, so submit directly to the Neural Engine with zero GPU queue contention.
+        [processor processWithParameters:params completionHandler:^(id<VTFrameProcessorParameters> p, NSError *e) {
+            (void)p;
+            finish_ane(e == nil, fg_now() - t0);
+        }];
+        return;
+    }
+
+    // Cold-start fallback for the first pair right after ANE session creation: convert both
+    // frames on a separate command buffer before running the frame processor.
+    id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
+    [e setComputePipelineState:(g_w == (NSUInteger)w && g_h == (NSUInteger)h) ? g_pso_420 : g_pso_420_scaled];
+    [e setTexture:ring_prev atIndex:0];
+    [e setTexture:in_luma[0] atIndex:1];
+    [e setTexture:in_chroma[0] atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake(((NSUInteger)w / 2 + 15) / 16, ((NSUInteger)h / 2 + 15) / 16, 1)
+     threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [e setTexture:ring_curr atIndex:0];
+    [e setTexture:in_luma[1] atIndex:1];
+    [e setTexture:in_chroma[1] atIndex:2];
+    [e dispatchThreadgroups:MTLSizeMake(((NSUInteger)w / 2 + 15) / 16, ((NSUInteger)h / 2 + 15) / 16, 1)
+     threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+    [e endEncoding];
+    [processor processWithCommandBuffer:cb parameters:params];
+    [cb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+        finish_ane(b.status == MTLCommandBufferStatusCompleted, fg_now() - t0);
     }];
     [cb commit];
 }
@@ -2189,6 +2219,7 @@ static void fg_pipeline_resync(void) {
     g_pres_slot = -1;
     g_ring_head = 0;
     g_pend_valid = 0;
+    for (int i = 0; i < FG_RING_SLOTS; i++) g_ring_yuv_epoch[i] = 0;
     fg_release_res_locked();
     fg_release_ext_locked();
     fg_cut_reset();
@@ -2209,6 +2240,7 @@ static void fg_release_all(void) {
     g_ready = 0;
     for (int i = 0; i < FG_RING_SLOTS; i++) {
         g_ring[i] = nil;
+        g_ring_yuv_epoch[i] = 0;
         g_ring_depth[i] = nil;
         g_ring_scene[i] = nil;
         g_ring_has_ui[i] = 0;
@@ -2282,10 +2314,6 @@ static void fg_ane_drop(void) {
     atomic_store(&g_ane_ready, 0);
     fg_ane_release_pool();
     fg_ane_end_later(old, 0);
-}
-
-static void fg_drop_result(void) {
-    fg_release_res_locked();
 }
 
 static int fg_setup_locked(id<MTLDevice> dev, NSUInteger w, NSUInteger h, MTLPixelFormat drawable_fmt) {
@@ -2408,7 +2436,7 @@ static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> 
                     (unsigned long long)g_res_prev_seq, (unsigned long long)g_res_curr_seq,
                     (unsigned long long)prev_seq);
         }
-        fg_drop_result();
+        fg_release_res_locked();
     }
 
     // 2. Show the previous real frame, with the generated image(s) in front of it when ready.
@@ -2512,6 +2540,25 @@ static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> 
                       sourceSize:MTLSizeMake(g_w, g_h, 1)
                         toTexture:g_ring[slot] destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
             [blit endEncoding];
+        }
+        // Pre-convert this frame once into the slot's 4:2:0 YUV buffer inside cmd so ANE
+        // can run directly off-GPU on completion without contending with the next frame's GPU queue.
+        g_ring_yuv_epoch[slot] = 0;
+        if (captured && g_ane_size_valid && g_ane_w > 0 && g_ane_h > 0 &&
+            g_ring_yuv_luma[slot] && g_ring_yuv_chroma[slot] &&
+            fg_preferred_engine() != FG_ENGINE_METALFX &&
+            g_pso_420 && g_pso_420_scaled) {
+            id<MTLComputeCommandEncoder> yce = [cmd computeCommandEncoder];
+            if (yce) {
+                [yce setComputePipelineState:(g_w == (NSUInteger)g_ane_w && g_h == (NSUInteger)g_ane_h) ? g_pso_420 : g_pso_420_scaled];
+                [yce setTexture:g_ring[slot] atIndex:0];
+                [yce setTexture:g_ring_yuv_luma[slot] atIndex:1];
+                [yce setTexture:g_ring_yuv_chroma[slot] atIndex:2];
+                [yce dispatchThreadgroups:MTLSizeMake(((NSUInteger)g_ane_w / 2 + 15) / 16, ((NSUInteger)g_ane_h / 2 + 15) / 16, 1)
+                    threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+                [yce endEncoding];
+                g_ring_yuv_epoch[slot] = g_ane_pool_epoch;
+            }
         }
         // Capture optional real 3D scene depth + NiCamera + coupled MetalFX Temporal scaler metadata.
         g_ring_cam[slot].valid = 0;
