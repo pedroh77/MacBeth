@@ -1327,6 +1327,49 @@ static void saveOblivionOptions(OblivionOptions opts) {
             };
         }
 
+        // Bethesda's stock Oblivion_default.ini ships fJoystickLookUDMult/LRMult = 0.0020, but
+        // Oblivion.exe clamps DirectInput axes via DIPROP_RANGE to [-100, +100] and truncates
+        // (axis * mult) to int32 via _ftol2, so 100 * 0.0020 = 0.20 -> 0 (dead right stick).
+        // Upgrade missing or broken (|val| <= 0.01) values to a usable 0.2000 while preserving
+        // any user-customized sensitivity.
+        BOOL hasJoyUD = NO, hasJoyLR = NO;
+        double joyUD = 0.0, joyLR = 0.0;
+        NSString *curSection = nil;
+        NSCharacterSet *ws = NSCharacterSet.whitespaceAndNewlineCharacterSet;
+        for (NSString *rawLine in lines) {
+            NSString *trimmed = [rawLine stringByTrimmingCharactersInSet:ws];
+            if (trimmed.length == 0 || [trimmed hasPrefix:@";"] || [trimmed hasPrefix:@"#"]) continue;
+            if ([trimmed hasPrefix:@"["] && [trimmed hasSuffix:@"]"] && trimmed.length >= 2) {
+                curSection = [[trimmed substringWithRange:NSMakeRange(1, trimmed.length - 2)]
+                    stringByTrimmingCharactersInSet:ws].lowercaseString;
+                continue;
+            }
+            if (![curSection isEqualToString:@"controls"]) continue;
+            NSRange eq = [trimmed rangeOfString:@"="];
+            if (eq.location == NSNotFound) continue;
+            NSString *key = [[trimmed substringToIndex:eq.location] stringByTrimmingCharactersInSet:ws].lowercaseString;
+            NSString *val = [[trimmed substringFromIndex:eq.location + 1] stringByTrimmingCharactersInSet:ws];
+            if ([key isEqualToString:@"fjoysticklookudmult"]) {
+                char *end = NULL;
+                double v = strtod(val.UTF8String, &end);
+                if (end != val.UTF8String) { hasJoyUD = YES; joyUD = v; }
+            } else if ([key isEqualToString:@"fjoysticklooklrmult"]) {
+                char *end = NULL;
+                double v = strtod(val.UTF8String, &end);
+                if (end != val.UTF8String) { hasJoyLR = YES; joyLR = v; }
+            }
+        }
+        NSMutableDictionary *controls = [NSMutableDictionary dictionary];
+        if (!hasJoyUD || fabs(joyUD) <= 0.01) {
+            controls[@"fjoysticklookudmult"] = @[@"fJoystickLookUDMult", @"0.2000"];
+        }
+        if (!hasJoyLR || fabs(joyLR) <= 0.01) {
+            controls[@"fjoysticklooklrmult"] = @[@"fJoystickLookLRMult", @"0.2000"];
+        }
+        if (controls.count > 0) {
+            settings[@"controls"] = controls;
+        }
+
         FNVApplyIniSettings(lines, settings);
         NSError *iniError = nil;
         [[lines componentsJoinedByString:@"\n"] writeToFile:mainIni atomically:YES encoding:NSISOLatin1StringEncoding error:&iniError];
