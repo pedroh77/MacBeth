@@ -896,6 +896,250 @@ static void rt_oblivion_fov_update(CPU *c) {
         applied_sg = world_sg;
     }
 }
+
+// True 360-degree analog movement + framerate-independent smooth right-stick camera look for
+// Oblivion 1.2.0416 (GOG & Steam). Vanilla Oblivion's DirectInput path quantizes look axes via
+// (int)(axis * 0.20) and reduces the left stick to 8-way digital Forward/Back/Left/Right keys.
+// Set FNV_OBLIVION_LEGACY_STICKS=1 to fall back to vanilla DirectInput stick behavior.
+typedef struct {
+    uint32_t packet;
+    uint16_t buttons;
+    uint8_t left_trigger, right_trigger;
+    int16_t lx, ly, rx, ry;
+} rt_oblivion_pad_state;
+_Static_assert(sizeof(rt_oblivion_pad_state) == 16, "FNVPadState ABI");
+
+extern int fnv_analog_enabled(void) __attribute__((weak));
+extern void fnv_pad_snapshot(rt_oblivion_pad_state *state) __attribute__((weak));
+
+static inline int rt_oblivion_analog_sticks_enabled(void) {
+    static int enabled = -1;
+    if (__builtin_expect(enabled < 0, 0)) {
+        const char *env = getenv("FNV_OBLIVION_LEGACY_STICKS");
+        enabled = !(env && env[0] && env[0] != '0') &&
+                  fnv_analog_enabled != NULL && fnv_pad_snapshot != NULL;
+    }
+    return enabled;
+}
+
+static uint32_t g_ob_player_cc = 0;
+static int g_ob_analog_active = 0;
+static float g_ob_dir_x = 0.0f;
+static float g_ob_dir_y = 0.0f;
+
+static inline void rt_oblivion_analog_reset_move(void) {
+    if (g_ob_analog_active) {
+        g_ob_analog_active = 0;
+        rt_mem_write_f32(0x00b14e58u, 1.0f);
+    }
+}
+
+// bhkCharacterController::Move(CharacterMoveInput *in) at 0x00896000 is invoked virtually through
+// rt_call. Redirecting its world-space horizontal displacement (dx, dy) along our exact unit
+// direction vector gives true 360-degree ground/swim/sneak movement while preserving Oblivion's
+// dt, speed stats, encumbrance, slopes, collisions, jumping, and vertical dz.
+static void rt_oblivion_analog_move_hook(CPU *c, uint32_t esp) {
+    if (!g_ob_analog_active || !g_ob_player_cc) return;
+    if ((uint32_t)LD(c->r + 4, 4) != g_ob_player_cc) return; // ECX = bhkCharacterController*
+    uint32_t in = (uint32_t)LDM(esp + 4u, 4);                // CharacterMoveInput*
+    if (in < 0x10000u || in >= 0xF0000000u) return;
+    float dx = rt_mem_read_f32(in + 0x10u);
+    float dy = rt_mem_read_f32(in + 0x14u);
+    float len = hypotf(dx, dy);
+    if (len > 1e-5f) {
+        rt_mem_write_f32(in + 0x10u, g_ob_dir_x * len);
+        rt_mem_write_f32(in + 0x14u, g_ob_dir_y * len);
+    }
+}
+
+static void rt_oblivion_analog_hook(CPU *c, uint32_t esp, uint32_t ra) {
+    if (!rt_oblivion_analog_sticks_enabled()) return;
+    if (!fnv_analog_enabled()) {
+        rt_oblivion_analog_reset_move();
+        return;
+    }
+
+    if (ra == 0x005fcb43u) {
+        // Inside Actor::UpdateAnimation (0x005fcab0): ESI = Actor*, [frame_esp + 0x4c] holds the
+        // live bhkCharacterController* returned by Actor::GetCharacterController (0x0065a2c0).
+        uint32_t player = (uint32_t)LDM(0x00b333c4u, 4); // g_thePlayer
+        if (player && (uint32_t)LD(c->r + 24, 4) == player) {
+            uint32_t cc = (uint32_t)LDM(esp + 4u + 0x4cu, 4);
+            if (cc >= 0x10000u && cc < 0xF0000000u) g_ob_player_cc = cc;
+        }
+        return;
+    }
+
+    uint32_t ebx = (uint32_t)LD(c->r + 12, 4); // PlayerCharacter*
+    if (ebx < 0x10000u || ebx >= 0xF0000000u) return;
+
+    if (ra == 0x00671b21u) {
+        // Right stick camera look: runs unconditionally right before vanity (0x00671b56) and
+        // normal 1st/3rd-person (0x00671c44..0x00671da0) camera rotation.
+        static uint64_t last_ns = 0;
+        static float rem_x = 0.0f, rem_y = 0.0f;
+        uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        float dt = (last_ns != 0 && now_ns > last_ns) ? (float)((double)(now_ns - last_ns) / 1e9) : (1.0f / 60.0f);
+        last_ns = now_ns;
+        if (dt < 0.001f) dt = 0.001f;
+        if (dt > 0.05f) dt = 0.05f;
+
+        if (MEM[ebx + 0x748u] != 0) { rem_x = 0.0f; rem_y = 0.0f; return; }
+
+        rt_oblivion_pad_state ps;
+        fnv_pad_snapshot(&ps);
+        float rx = (float)ps.rx / 32767.0f;
+        float ry = (float)ps.ry / 32767.0f;
+        float r = sqrtf(rx * rx + ry * ry);
+        const float dz = 0.12f;
+        if (r <= dz) { rem_x = 0.0f; rem_y = 0.0f; return; }
+
+        float m = (r - dz) / (1.0f - dz);
+        if (m > 1.0f) m = 1.0f;
+        float curved = 0.15f * m + 0.85f * m * m * m;
+        float ux = rx / r;
+        float uy = -ry / r; // stick up = pitch up = negative mouse Y
+
+        // Counts/sec are multiplied by Oblivion's live fMouseSensitivity ([0x00b14ee8], default
+        // 0.0020 rad/count), so the in-game Sensitivity slider scales right-stick speed natively.
+        rem_x += ux * curved * 750.0f * dt;
+        rem_y += uy * curved * 550.0f * dt;
+        int32_t dx = (int32_t)truncf(rem_x);
+        int32_t dy = (int32_t)truncf(rem_y);
+        rem_x -= (float)dx;
+        rem_y -= (float)dy;
+        if (MEM[0x00b14f38u] != 0) dy = -dy; // Invert Y
+
+        uint32_t frame_esp = esp + 4u;
+        if (dx != 0) {
+            int32_t nx = (int32_t)(uint32_t)LD(c->r + 24, 4) + dx;
+            ST(c->r + 24, (uint32_t)nx, 4);
+            STM(frame_esp + 0x6cu, (uint32_t)nx, 4);
+        }
+        if (dy != 0) {
+            int32_t ny = (int32_t)(uint32_t)LD(c->r + 28, 4) + dy;
+            ST(c->r + 28, (uint32_t)ny, 4);
+            STM(frame_esp + 0x68u, (uint32_t)ny, 4);
+        }
+        return;
+    }
+
+    if (MEM[ebx + 0x748u] != 0) {
+        rt_oblivion_analog_reset_move();
+        return;
+    }
+
+    rt_oblivion_pad_state ps;
+    fnv_pad_snapshot(&ps);
+    float lx = (float)ps.lx / 32767.0f;
+    float ly = (float)ps.ly / 32767.0f;
+    float r = sqrtf(lx * lx + ly * ly);
+    const float dz = 0.14f;
+    if (r <= dz) {
+        rt_oblivion_analog_reset_move();
+        return;
+    }
+
+    float mag = (r - dz) / (1.0f - dz);
+    if (mag > 1.0f) mag = 1.0f;
+    float ux = lx / r;
+    float uy = ly / r;
+
+    uint32_t frame_esp = esp + 8u; // PUSH EAX + return address
+    uint32_t flags = (uint32_t)LDM(frame_esp + 0x14u, 4);
+
+    if (ra == 0x006725a7u) {
+        // On-foot / swimming / sneaking movement (ActorProcess::SetMovementFlags at 0x006725a5).
+        // Respect keyboard WASD if pressed.
+        if ((flags & 0xFu) != 0u) {
+            rt_oblivion_analog_reset_move();
+            return;
+        }
+
+        const float run_thresh = 0.94f;
+        float speed_scale;
+        if ((flags & 0x200u) != 0u) {
+            if (mag < run_thresh) {
+                flags = (flags & ~0x200u) | 0x100u;
+                float t = mag / run_thresh;
+                float curved = 0.35f * t + 0.65f * t * t;
+                speed_scale = 0.18f + 0.82f * curved;
+            } else {
+                flags = (flags & ~0x100u) | 0x200u;
+                float t = (mag - run_thresh) / (1.0f - run_thresh);
+                speed_scale = 0.78f + 0.22f * t;
+            }
+        } else {
+            flags = (flags & ~0x200u) | 0x100u;
+            float curved = 0.35f * mag + 0.65f * mag * mag;
+            speed_scale = 0.18f + 0.82f * curved;
+        }
+
+        // Drive Oblivion's built-in analog animation/root-motion speed scalar ([0x00b14e58]).
+        rt_mem_write_f32(0x00b14e58u, speed_scale);
+
+        // 8-sector animation flags for legs/torso while Havok velocity uses exact 360-degree dir.
+        const float k_oct = 0.38268343f; // sin(22.5 deg)
+        if (uy >  k_oct) flags |= 0x1u; // Forward
+        if (uy < -k_oct) flags |= 0x2u; // Back
+        if (ux < -k_oct) flags |= 0x4u; // Left
+        if (ux >  k_oct) flags |= 0x8u; // Right
+
+        // CharacterMoveInput::(dx, dy) in bhkCharacterController::Move is in character-local space
+        // (+X = right, +Y = forward); Havok rotates it into world space by the player's yaw.
+        g_ob_dir_x = ux;
+        g_ob_dir_y = uy;
+        g_ob_analog_active = 1;
+
+        // Keep TCL/noclip world-space velocity vector in sync too.
+        float fx = rt_mem_read_f32(frame_esp + 0x3cu);
+        float fy = rt_mem_read_f32(frame_esp + 0x40u);
+        float fz = rt_mem_read_f32(frame_esp + 0x44u);
+        float flen = hypotf(fx, fy);
+        if (flen > 1e-5f) {
+            float rux = fy / flen;
+            float ruy = -fx / flen;
+            rt_mem_write_f32(frame_esp + 0x48u, (fx * uy + rux * ux) * speed_scale);
+            rt_mem_write_f32(frame_esp + 0x4cu, (fy * uy + ruy * ux) * speed_scale);
+            rt_mem_write_f32(frame_esp + 0x50u, (fz * uy) * speed_scale);
+        }
+
+        STM(frame_esp + 0x14u, flags, 4);
+        STM(esp + 4u, flags, 4);
+    } else if (ra == 0x0067252eu) {
+        // Mounted / horse movement (HorseProcess::SetMovementFlags at 0x0067252c).
+        rt_oblivion_analog_reset_move();
+        if ((flags & 0x33u) != 0u) return;
+
+        static uint64_t last_horse_ns = 0;
+        uint64_t now_ns = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+        float dt = (last_horse_ns != 0 && now_ns > last_horse_ns)
+                       ? (float)((double)(now_ns - last_horse_ns) / 1e9)
+                       : (1.0f / 60.0f);
+        last_horse_ns = now_ns;
+        if (dt < 0.001f) dt = 0.001f;
+        if (dt > 0.05f) dt = 0.05f;
+
+        if (uy * mag > 0.20f) flags |= 0x1u;
+        else if (uy * mag < -0.20f) flags |= 0x2u;
+
+        if ((flags & 0x200u) != 0u && mag < 0.94f) flags = (flags & ~0x200u) | 0x100u;
+        else if ((flags & 0x200u) == 0u) flags |= 0x100u;
+
+        uint32_t horse = (uint32_t)LD(c->r + 24, 4); // ESI = Horse*
+        if (fabsf(ux * mag) > 0.08f && horse >= 0x10000u && horse < 0xF0000000u &&
+            fn_index(0x00659b90u) >= 0) {
+            float turn_rad = (ux * mag) * 1.8f * dt;
+            uint32_t bits = 0;
+            memcpy(&bits, &turn_rad, 4);
+            rt_oblivion_call_guest(c, 0x00659b90u, 1, horse, 1, &bits);
+            flags |= (ux < 0.0f) ? 0x10u : 0x20u;
+        }
+
+        STM(frame_esp + 0x14u, flags, 4);
+        STM(esp + 4u, flags, 4);
+    }
+}
 #endif
 #endif
 
@@ -981,6 +1225,21 @@ void rt_call(CPU *c, uint32_t a) {
             uint32_t ra = (uint32_t)LDM(esp, 4), arg0 = (uint32_t)LDM(esp + 4, 4), arg1 = (uint32_t)LDM(esp + 8, 4);
             fprintf(stderr, "[voice-cb +%llums] call %#x ra=%#x arg0=%#x arg1=%#x\n",
                     (unsigned long long)rt_trace_ms(), a, ra, arg0, arg1);
+        }
+    }
+#endif
+#ifdef FNV_GAME_OBLIVION
+    {
+        uint32_t esp = (uint32_t)LD(c->r + 16, 4);
+        if (__builtin_expect(esp >= 0x10000u && esp < 0xF0000000u, 1)) {
+            if (__builtin_expect(a == 0x00896000u, 0)) {
+                rt_oblivion_analog_move_hook(c, esp);
+            } else {
+                uint32_t ra = (uint32_t)LDM(esp, 4);
+                if (__builtin_expect(ra == 0x00671b21u || ra == 0x006725a7u ||
+                                     ra == 0x0067252eu || ra == 0x005fcb43u, 0))
+                    rt_oblivion_analog_hook(c, esp, ra);
+            }
         }
     }
 #endif

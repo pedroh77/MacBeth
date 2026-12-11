@@ -225,6 +225,18 @@ static void Dev_GetDeviceState(CPU *c) {
             connected ? -(int32_t)ps.ry : 0, // +16 lRy (Right Stick Y -> Xbox 360 INI iJoystickLookUpDown=5)
             connected ? -(int32_t)ps.ry : 0, // +20 lRz (Right Stick Y -> Oblivion default iJoystickLookUpDown=6)
         };
+#if defined(FNV_GAME_OBLIVION) && !defined(DINPUT_TEST_FORCE_GAMEPAD)
+        // Oblivion's native DirectInput joystick handler quantizes look axes to integer counts
+        // and converts move axes into 8-way digital key presses (with an AlwaysRun inversion bug
+        // above 98%). Keep buttons/D-pad here and let rt_dispatch.c drive true 360-degree analog
+        // movement + framerate-independent smooth camera look unless legacy sticks are requested.
+        static int legacy_sticks = -1;
+        if (legacy_sticks < 0) {
+            const char *env = getenv("FNV_OBLIVION_LEGACY_STICKS");
+            legacy_sticks = (env && env[0] && env[0] != '0');
+        }
+        if (!legacy_sticks) memset(raw, 0, sizeof raw);
+#endif
         for (unsigned i = 0; i < 6u && (i + 1u) * 4u <= n; i++) {
             int32_t lo = (int32_t)G32(dev_axis_min_va(obj, i));
             int32_t hi = (int32_t)G32(dev_axis_max_va(obj, i));
