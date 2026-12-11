@@ -1613,9 +1613,9 @@ static void fg_mfx_publish(id<MTLTexture> out, int out_index, uint64_t prev_seq,
 
 static void fg_mfx_encode(id<MTLDevice> dev, CVPixelBufferRef vectors, uint64_t prev_seq, uint64_t curr_seq,
                           int prev_slot, int curr_slot, double interval, int epoch) {
-    if (epoch != g_epoch || !g_mfx || !g_mfx_size_valid) { atomic_store(&g_inflight, 0); return; }
+    if (epoch != g_epoch || !g_mfx || !g_mfx_size_valid) { fg_wait_notify(curr_seq, epoch); fg_finish_inflight(); return; }
     id<MTLTexture> field = fg_wrap_motion(dev, vectors);
-    if (!field) { atomic_store(&g_inflight, 0); return; }
+    if (!field) { fg_wait_notify(curr_seq, epoch); fg_finish_inflight(); return; }
     CVPixelBufferRetain(vectors);
 
     int vec_w = g_me_vec_w, vec_h = g_me_vec_h;
@@ -1625,20 +1625,22 @@ static void fg_mfx_encode(id<MTLDevice> dev, CVPixelBufferRef vectors, uint64_t 
         g_mfx_vectors = fg_texture(dev, MTLPixelFormatRG16Float, (NSUInteger)vec_w, (NSUInteger)vec_h,
                                    MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite);
     }
-    if (!g_mfx_vectors) { CVPixelBufferRelease(vectors); atomic_store(&g_inflight, 0); return; }
+    if (!g_mfx_vectors) { CVPixelBufferRelease(vectors); fg_wait_notify(curr_seq, epoch); fg_finish_inflight(); return; }
     int out_index = fg_mfx_take_output();
-    if (out_index < 0) { CVPixelBufferRelease(vectors); atomic_store(&g_inflight, 0); return; }
+    if (out_index < 0) { CVPixelBufferRelease(vectors); fg_wait_notify(curr_seq, epoch); fg_finish_inflight(); return; }
 
-    // History: a pair that was not fed leaves the interpolator describing a frame older than the one
-    // it is given, so the stream is started again instead of being continued from it.
+    // History: a pair that was not fed leaves the interpolator's multi-frame history stale, so
+    // reset history for that pass. Only suppress output on initial cold-start (g_mfx_first);
+    // when a pair was skipped under GPU load, prevColorTexture and colorTexture are still two
+    // consecutive frames of the same scene, so discarding the output would feed a reset loop.
     int reset = g_mfx_first || (g_mfx_last_curr != prev_seq);
-    if (reset) { g_mfx_warmup = g_mfx_first ? 2 : 1; g_mfx_first = 0; }
+    if (g_mfx_first) { g_mfx_warmup = 2; g_mfx_first = 0; }
     g_mfx_last_curr = curr_seq;
     int produces = (g_mfx_warmup == 0);
     if (!produces) g_mfx_warmup--;
 
     id<MTLCommandBuffer> cb = [g_cmd_queue commandBuffer];
-    if (!cb) { CVPixelBufferRelease(vectors); atomic_store(&g_mfx_out_busy[out_index], 0); atomic_store(&g_inflight, 0); return; }
+    if (!cb) { CVPixelBufferRelease(vectors); atomic_store(&g_mfx_out_busy[out_index], 0); fg_wait_notify(curr_seq, epoch); fg_finish_inflight(); return; }
     if (g_mfx_depth_clear) {
         // Captured content has no depth: a plane at the far plane is the honest answer, and MetalFX
         // refuses a depth texture whose contents were never written.
@@ -1729,6 +1731,7 @@ static void fg_mfx_encode(id<MTLDevice> dev, CVPixelBufferRef vectors, uint64_t 
             fg_finish_inflight();
         });
     }];
+    if (!produces) fg_wait_notify(curr_seq, epoch);
     [cb commit];
 }
 
@@ -1748,18 +1751,20 @@ static void fg_mfx_encode_camera(id<MTLDevice> dev, id<MTLTexture> ring_prev, id
                                  double interval, int epoch) {
     (void)dev;
     if (epoch != g_epoch || !g_mfx || !g_mfx_size_valid || !g_pso_cam_motion || !g_mfx_dense) {
-        atomic_store(&g_inflight, 0);
+        fg_wait_notify(curr_seq, epoch);
+        fg_finish_inflight();
         return;
     }
     NSUInteger in_w = g_mfx_in_w ? g_mfx_in_w : g_w;
     NSUInteger in_h = g_mfx_in_h ? g_mfx_in_h : g_h;
     if (depth_curr.width != in_w || depth_curr.height != in_h ||
         g_mfx_dense.width != in_w || g_mfx_dense.height != in_h) {
-        atomic_store(&g_inflight, 0);
+        fg_wait_notify(curr_seq, epoch);
+        fg_finish_inflight();
         return;
     }
     int out_index = fg_mfx_take_output();
-    if (out_index < 0) { atomic_store(&g_inflight, 0); return; }
+    if (out_index < 0) { fg_wait_notify(curr_seq, epoch); fg_finish_inflight(); return; }
 
     double dx = curr_cam->pos[0] - prev_cam->pos[0];
     double dy = curr_cam->pos[1] - prev_cam->pos[1];
@@ -1783,7 +1788,8 @@ static void fg_mfx_encode_camera(id<MTLDevice> dev, id<MTLTexture> ring_prev, id
     int use_ui = (prev_has_ui && curr_has_ui && scene_prev && scene_curr) ? 1 : 0;
     int ui_changed = (use_ui != g_mfx_last_ui);
     int reset = g_mfx_first || (g_mfx_last_curr != prev_seq) || cam_cut || ui_changed;
-    if (reset) { g_mfx_warmup = g_mfx_first ? 2 : 1; g_mfx_first = 0; }
+    if (g_mfx_first) { g_mfx_warmup = 2; g_mfx_first = 0; }
+    else if (cam_cut) { g_mfx_warmup = 1; }
     g_mfx_last_ui = use_ui;
     g_mfx_last_curr = curr_seq;
     int produces = (g_mfx_warmup == 0);
@@ -1792,7 +1798,8 @@ static void fg_mfx_encode_camera(id<MTLDevice> dev, id<MTLTexture> ring_prev, id
     id<MTLCommandBuffer> cb = [g_cmd_queue commandBuffer];
     if (!cb) {
         atomic_store(&g_mfx_out_busy[out_index], 0);
-        atomic_store(&g_inflight, 0);
+        fg_wait_notify(curr_seq, epoch);
+        fg_finish_inflight();
         return;
     }
 
@@ -1874,6 +1881,7 @@ static void fg_mfx_encode_camera(id<MTLDevice> dev, id<MTLTexture> ring_prev, id
             fg_finish_inflight();
         });
     }];
+    if (!produces) fg_wait_notify(curr_seq, epoch);
     [cb commit];
 }
 
@@ -1896,7 +1904,7 @@ static void fg_mfx_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
     FGCameraSnap prev_cam = g_ring_cam[prev_slot];
     FGCameraSnap curr_cam = g_ring_cam[curr_slot];
     os_unfair_lock_unlock(&g_lock);
-    if (epoch != g_epoch || !ring_prev || !ring_curr) { atomic_store(&g_inflight, 0); return; }
+    if (epoch != g_epoch || !ring_prev || !ring_curr) { fg_wait_notify(curr_seq, epoch); fg_finish_inflight(); return; }
 
     // Fast path: when both frames have valid 3D NiCamera snapshots and real hardware scene depth,
     // compute exact analytical pixel motion vectors on the GPU and skip VideoToolbox optical flow.
@@ -1918,16 +1926,17 @@ static void fg_mfx_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
     if (!fg_me_ensure(dev, (int)g_w, (int)g_h, motion_rung)) {
         // A rung the Media Engine will not build for this frame is not asked for again.
         if (motion_rung < 2 && g_me_refused_count < 3) g_me_refused[g_me_refused_count++] = motion_rung;
-        atomic_store(&g_inflight, 0);
+        fg_wait_notify(curr_seq, epoch);
+        fg_finish_inflight();
         return;
     }
     int sw = (int)g_w / g_me_divisor, sh = (int)g_h / g_me_divisor;
     int divisor = g_me_divisor;
     id<MTLTexture> luma_prev = g_me_luma[0];
     id<MTLTexture> luma_curr = g_me_luma[1];
-    if (!luma_prev || !luma_curr) { atomic_store(&g_inflight, 0); return; }
+    if (!luma_prev || !luma_curr) { fg_wait_notify(curr_seq, epoch); fg_finish_inflight(); return; }
     id<MTLCommandBuffer> cb = [g_cmd_queue commandBuffer];
-    if (!cb) { atomic_store(&g_inflight, 0); return; }
+    if (!cb) { fg_wait_notify(curr_seq, epoch); fg_finish_inflight(); return; }
     id<MTLComputeCommandEncoder> e = [cb computeCommandEncoder];
     [e setComputePipelineState:g_pso_luma];
     [e setTexture:ring_prev atIndex:0];
@@ -1954,7 +1963,7 @@ static void fg_mfx_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
             if (session) CFRelease(session);
             if (prev_pb) CVPixelBufferRelease(prev_pb);
             if (curr_pb) CVPixelBufferRelease(curr_pb);
-            dispatch_async(g_fg_dq, ^{ atomic_store(&g_inflight, 0); });
+            dispatch_async(g_fg_dq, ^{ fg_wait_notify(curr_seq, epoch); fg_finish_inflight(); });
             return;
         }
         dispatch_async(g_fg_dq, ^{
@@ -1962,7 +1971,8 @@ static void fg_mfx_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
                 if (session) CFRelease(session);
                 if (prev_pb) CVPixelBufferRelease(prev_pb);
                 if (curr_pb) CVPixelBufferRelease(curr_pb);
-                atomic_store(&g_inflight, 0);
+                fg_wait_notify(curr_seq, epoch);
+                fg_finish_inflight();
                 return;
             }
             VTMotionEstimationSessionEstimateMotionVectors(
@@ -1973,7 +1983,7 @@ static void fg_mfx_submit(id<MTLDevice> dev, uint64_t prev_seq, uint64_t curr_se
                         if (session) CFRelease(session);
                         if (prev_pb) CVPixelBufferRelease(prev_pb);
                         if (curr_pb) CVPixelBufferRelease(curr_pb);
-                        dispatch_async(g_fg_dq, ^{ atomic_store(&g_inflight, 0); });
+                        dispatch_async(g_fg_dq, ^{ fg_wait_notify(curr_seq, epoch); fg_finish_inflight(); });
                         return;
                     }
                     CVPixelBufferRetain(vectors);
@@ -2037,10 +2047,11 @@ static void fg_launch_pair(int engine, uint64_t prev_seq, uint64_t curr_seq, int
         fg_ane_submit(g_dev, prev_seq, curr_seq, prev_slot, curr_slot);
     } else if (engine == FG_ENGINE_METALFX) {
         if (!g_mfx_size_valid) fg_mfx_ensure_resources(g_dev, g_w, g_h, g_w, g_h, nil);
-        if (!g_mfx || !g_mfx_size_valid) { atomic_store(&g_inflight, 0); return; }
+        if (!g_mfx || !g_mfx_size_valid) { fg_wait_notify(curr_seq, g_epoch); fg_finish_inflight(); return; }
         fg_mfx_submit(g_dev, prev_seq, curr_seq, prev_slot, curr_slot, interval, motion_rung);
     } else {
-        atomic_store(&g_inflight, 0);
+        fg_wait_notify(curr_seq, g_epoch);
+        fg_finish_inflight();
     }
 }
 
@@ -2342,14 +2353,19 @@ static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> 
     if (atomic_load(&g_engine_ok) && fg_now() >= atomic_load(&g_resume_at) && prev_seq > 0 &&
         !(g_res_valid && g_res_epoch == epoch && g_res_curr_seq == prev_seq && g_res_count > 0)) {
         // Wait long enough for a healthy async ANE/MetalFX pass (~5-8 ms at 4K) to land even when
-        // the base game runs at 100-140+ FPS (short interval), avoiding selective drop loops.
-        double wait_sec = fmin(0.014, fmax(0.009, interval * 0.55));
-        os_unfair_lock_unlock(&g_lock);
-        fg_wait_for_seq(prev_seq, epoch, wait_sec);
-        os_unfair_lock_lock(&g_lock);
-        if (!g_ready || g_epoch != epoch) {
+        // the base game runs at 100-140+ FPS (short interval). Back off rapidly during a miss
+        // streak so sustained GPU contention never stalls the presenter thread by 9-14 ms/frame.
+        double wait_sec = (g_miss_streak < 3) ? fmin(0.014, fmax(0.009, interval * 0.55))
+                        : (g_miss_streak < 6) ? 0.002
+                        : 0.0;
+        if (wait_sec > 0.0) {
             os_unfair_lock_unlock(&g_lock);
-            return out;
+            fg_wait_for_seq(prev_seq, epoch, wait_sec);
+            os_unfair_lock_lock(&g_lock);
+            if (!g_ready || g_epoch != epoch) {
+                os_unfair_lock_unlock(&g_lock);
+                return out;
+            }
         }
     }
     g_frame_no++;
