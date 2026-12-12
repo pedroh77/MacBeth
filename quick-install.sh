@@ -2904,7 +2904,21 @@ cleanup_source_leftovers() {
 
 cleanup_build_cache() {
 	if [ "$KEEP_CACHE" = no ]; then
-		rm -rf "$CACHE_ROOT"
+		if [ -d "$CACHE_ROOT" ]; then
+			# Preserve $CACHE_ROOT/repo (synced by MacBeth Installer.app) so
+			# tools/steam_play.py and future GUI installs stay intact.
+			if [ -d "$CACHE_ROOT/repo" ]; then
+				local entry
+				shopt -s nullglob dotglob
+				for entry in "$CACHE_ROOT"/*; do
+					[ "$entry" = "$CACHE_ROOT/repo" ] && continue
+					rm -rf "$entry"
+				done
+				shopt -u nullglob dotglob
+			else
+				rm -rf "$CACHE_ROOT"
+			fi
+		fi
 		ok "Cleaned build & translation cache ($CACHE_ROOT; pass --keep-cache to retain it)"
 	else
 		ok "Kept build & translation cache at $CACHE_ROOT (--keep-cache)"
@@ -3038,8 +3052,8 @@ if [ "$WANT_DMG" = no ]; then
 	LSREG="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
 	[ -x "$LSREG" ] && "$LSREG" -f "$DEST_DIR/$APP_NAME.app" >/dev/null 2>&1 || true
 	cleanup_source_leftovers
-	cleanup_build_cache
 	setup_steam_cloud
+	cleanup_build_cache
 	ok "Placed $APP_NAME.app in $DEST_DIR"
 	printf '\n%s✔ Done!%s %s is ready.\n' "$GREEN$BOLD" "$RESET" "$DEST_DIR/$APP_NAME.app"
 	printf '  Double-click it in Applications (or Launchpad/Spotlight) to play.\n'
