@@ -122,10 +122,110 @@ Decisão adotada para o MacBeth:
   latência em modo janela.
 - **Manter `FNV_REFRESH_CADENCE=1` opt-in** para quem prioriza cadência exata de
   16,67 ms aceitando a fila do compositor.
-- Para atingir 16,67 ms sem latência de compositor no futuro, o caminho técnico
-  viável no macOS é testar **direct-to-display fullscreen exclusivo** (contornando
-  o WindowServer) ou painéis **ProMotion / VRR (120 Hz)**.
 
 Os logs, JSONs, capturas, `timings.txt`, `visual-comparison.txt` e scripts de
-teste ficaram arquivados em
+teste em janela ficaram arquivados em
 `~/.codex/visualizations/2026/12/16/01a27fbd-5665-75e2-a09b-f03945e1fa06/pacing60`.
+
+---
+
+## Investigação em Fullscreen (Direct-to-Display)
+
+Em seguida, testamos a hipótese recomendada acima no MacBeth `9bd9938`: verificar
+se **Fullscreen nativo** (`FNVDisplayModeFullscreen` via `toggleFullScreen:`) ou
+**Borderless Fullscreen** (`FNV_BORDERLESS=1`), com a `CAMetalLayer` do `mtld3d`
+(`opaque = YES`, `framebufferOnly = YES`, `drawableSize = 2560 × 1600` casando
+1:1 com o painel físico do MacBook Air M1), entra em **Direct-to-Display** e
+quebra o piso de 23,7–32,4 ms observado em janela.
+
+### Método (Fullscreen)
+
+- Mesmo MacBook Air M1 (8 GB RAM), painel interno 60 Hz (`2560 × 1600` físicos,
+  *backing* de desktop `2880 × 1800` a 2×), Save 24 (Strip, câmera parada),
+  limite de 60 FPS, FG desligado, VSync desativado nas preferências do jogo,
+  `FNV_RENDER_SCALE=50` (`1280 × 800 -> 2560 × 1600` com MetalFX Spatial, mantendo
+  `scene_gpu_ms` em ~7,5–8,5 ms para folga ampla em 60 Hz) e `MTL_HUD_ENABLED=0`.
+- Binário diagnóstico construído em `/tmp` (sem alterar o repositório), adicionando
+  apenas chaves de ambiente para alternar `displaySyncEnabled`,
+  `maximumDrawableCount` (`2` vs `3`), remoção do limitador de CPU (`nocap`) e
+  `afterMinimumDuration: 14 ms`, além de registrar `[mb-diag-win]` e
+  `[mb-diag-layer]` no quadro 600 (após o carregamento do save).
+- Todas as 17 execuções (matriz de 11 casos + confirmação de 6 casos) rodaram
+  sequencialmente em clones APFS isolados com `HOME` limpo, monitoramento térmico
+  contínuo (`pmset -g therm`: **nominal em 100% das execuções**) e análise pelo
+  mesmo `tools/bench/visible_pacing.py --target 60 --refresh 60 --warmup 3 --seconds 8`.
+
+### Matriz inicial (11 execuções)
+
+| Caso | Modo / *drawable* | FPS jogo | FPS tela | `display_ms` P95/P99 (ms) | `hook -> shown` P50/P95 (ms) | `gpu_end -> shown` P50 (ms) | `input -> shown` P50/P95 (ms) | Atrasados (>25 ms) | Não exibidos |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `win_off` (controle janela) | Janela / 1126×704 | 60,03 | 60,01 | 24,94 / 30,96 | 8,63 / 12,24 | 6,31 | 24,42 / 30,49 | 4,38% | 0 |
+| `fs_native_off` (imediato) | Nativo / 2560×1600 | 59,99 | 60,00 | 21,14 / 23,02 | **4,26 / 8,33** | **0,21** | **21,05 / 24,86** | **0,21%** | 0 |
+| `fs_native_cadence` (`afterMinDur` 16,17 ms, 3 draw.) | Nativo / 2560×1600 | 59,94 | 59,87 | **16,67 / 16,67** | 27,49 / 32,87 | 23,78 | 44,40 / 50,76 | 0,21% | 0 |
+| `fs_native_min14` (`afterMinDur` 14 ms, 3 draw.) | Nativo / 2560×1600 | 59,99 | 60,00 | **16,67 / 16,67** | 32,07 / 32,14 | 27,86 | 49,02 / 50,63 | **0,00%** | 0 |
+| `fs_native_sync2` (`displaySync=1`, 2 draw., cap 60) | Nativo / 2560×1600 | 59,62 | 59,50 | **16,67 / 16,67** | **16,17 / 16,23** | **12,21** | **33,15** / 41,76 | 0,84% | 0 |
+| `fs_native_sync2_nocap` (`displaySync=1`, 2 draw., sem cap) | Nativo / 2560×1600 | 59,87 | 59,87 | **16,67 / 16,67** | 32,03 / 32,14 | 27,80 | 48,59 / 50,60 | 0,21% | 0 |
+| `fs_native_sync3_nocap` (`displaySync=1`, 3 draw., sem cap) | Nativo / 2560×1600 | 60,00 | 60,00 | **16,67 / 16,67** | 48,69 / 48,81 | 44,41 | 65,26 / 67,11 | **0,00%** | 0 |
+| `fs_native_backing_sync2_nocap` (`1440×900 -> 2560×1600`) | Nativo / 2560×1600 | 59,74 | 59,87 | **16,67 / 16,67** | **16,17 / 16,21** | **12,77** | **32,98 / 35,06** | 0,21% | 0 |
+| `fs_borderless_off` (imediato) | Borderless / 2560×1600 | 60,00 | 60,03 | 21,00 / 22,42 | 6,98 / 22,06 | 1,59 | 22,81 / 39,01 | 0,63% | 0 |
+| `fs_borderless_cadence` (`afterMinDur` 16,17 ms, 3 draw.) | Borderless / 2560×1600 | 60,01 | 60,00 | **16,67 / 16,67** | 25,91 / 25,97 | 21,95 | 42,89 / 44,76 | **0,00%** | 0 |
+| `fs_borderless_sync2_nocap` (`displaySync=1`, 2 draw., sem cap) | Borderless / 2560×1600 | 58,98 | 58,87 | **16,67** / 33,33 | **16,17 / 16,25** | **12,12** | **33,18** / 45,72 | 1,91% | 0 |
+
+### Confirmação em Fullscreen nativo (6 execuções, `FNV_FRAME_LATENCY=1` e `cadence` + 2 drawables)
+
+Para testar a reprodutibilidade do ganho de 16,17 ms (e verificar se
+`FNV_FRAME_LATENCY=1` eliminava a alternância entre 16,2 ms e 32,0 ms), rodamos
+seis execuções adicionais em Fullscreen nativo (`2560 × 1600`):
+
+| Caso | FPS jogo | FPS tela | `display_ms` P95/P99 (ms) | `hook -> shown` P50/P95 (ms) | `gpu_end -> shown` P50 (ms) | `wait` / `acq` P50 (ms) | `input -> shown` P50/P95 (ms) | Atrasados (>25 ms) |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `sync2_nocap_q1_r1` (`displaySync=1`, 2 draw., `Q=1`) | 59,86 | 59,87 | **16,67 / 16,67** | 32,13 / 32,17 | 27,99 | 0,00 / 16,54 | 48,95 / 50,90 | 0,21% |
+| `sync2_cap_q1_r1` (`displaySync=1`, 2 draw., cap 60, `Q=1`) | 59,98 | 60,00 | **16,67 / 16,67** | 30,37 / 30,44 | 26,93 | 16,52 / 0,02 | 48,19 / 49,82 | **0,00%** |
+| `cadence_draw2` (`FNV_REFRESH_CADENCE=1`, 2 draw.) | 59,60 | 59,62 | **16,67 / 16,67** | **16,25 / 16,27** | **12,14** | 1,85 / 14,67 | **33,18** / 42,32 | 0,63% |
+| `off_q1` (imediato, `Q=1`) | 59,99 | 59,88 | 19,07 / 21,24 | 8,36 / 20,69 | 3,46 | 16,49 / 0,03 | 25,35 / 39,18 | 0,63% |
+| `sync2_cap_q1_r2` (`displaySync=1`, 2 draw., cap 60, `Q=1`) | **47,15** | **47,82** | 33,33 / 50,00 | 16,23 / 32,80 | 12,50 | 0,37 / 16,15 | 33,04 / 44,08 | **22,83%** |
+| `sync2_nocap_q1_r2` (`displaySync=1`, 2 draw., `Q=1`) | 59,11 | 59,12 | **16,67** / 33,33 | **16,22 / 16,25** | **12,18** | 0,00 / 16,53 | **33,16** / 45,52 | 1,48% |
+
+### Diagnóstico técnico e decisão final (Fullscreen)
+
+1. **Direct-to-Display está ativo e beneficia o modo padrão atual (`fs_native_off`)**:
+   - Em Fullscreen nativo imediato, `gpu_end -> shown` cai de **6,31 ms** (janela)
+     para **0,21 ms**, `hook -> shown` cai para **4,26 ms** (P95 **8,33 ms**),
+     `input -> shown` cai para **21,05 ms** (P95 **24,86 ms**) e os quadros
+     atrasados caem **20×** (de **4,38%** para **0,21%**), sem qualquer alteração
+     no código do MacBeth.
+2. **O piso sincronizado de 16,17–16,25 ms depende de `maximumDrawableCount = 2` em Direct-to-Display — mas falha como padrão**:
+   - Tanto `displaySyncEnabled = YES` quanto `FNV_REFRESH_CADENCE=1`
+     (`afterMinimumDuration:`) conseguem atingir **16,17–16,25 ms** de
+     `hook -> shown` (**−16 ms** ante o piso de 32 ms em janela, com
+     `display_ms` P95/P99 = **16,67 ms**) quando `maximumDrawableCount = 2`
+     opera em Direct-to-Display (1 drawable sendo varrido pelo controlador de
+     display + 1 pronto para o próximo vblank).
+   - Porém, a confirmação revelou **dois bloqueios objetivos** para adotar
+     `maximumDrawableCount = 2` por padrão:
+     - **Alternância não determinística do compositor**: execuções idênticas
+       (`sync2_nocap_q1_r1` vs `r2`, `sync2_cap_q1_r1` vs `r2`) ainda caíram no
+       patamar de **30,4–32,1 ms** (~2 ciclos) em metade das sessões, mesmo com
+       `opaque=1`, `fbOnly=1`, `2560 × 1600` e `FNV_FRAME_LATENCY=1`.
+     - **Inanição de *drawables* sob *jitter***: com apenas 2 drawables em
+       Direct-to-Display, não há folga para sobrepor CPU (~10 ms) + GPU (~8 ms)
+       além de 16,67 ms. Todas as execuções em 16,2 ms perderam quadros
+       (`58,87–59,87 FPS`, `late 0,21–1,91%`), e `sync2_cap_q1_r2` colapsou para
+       **47,82 FPS** (**22,83% atrasados**, P95 **33,33 ms** / P99 **50,00 ms**).
+       Em cenários mais pesados como The Tops (Save 31, CPU ~15,9 ms), 2
+       drawables degradariam severamente a fluidez.
+
+**Decisão final consolidada:**
+- **Manter o código atual (`macos/FNVPostProcess.m` e `maximumDrawableCount = 3`) inalterado.**
+- **Recomendar Fullscreen nativo** (`FNVDisplayModeFullscreen`, já o padrão do
+  MacBeth) com apresentação imediata (`FNV_REFRESH_CADENCE` desligado) para a
+  melhor combinação de latência (**4,26 ms** `hook -> shown`, **21,05 ms**
+  `input -> shown`) e estabilidade (**0,21%** atrasados, 60,00 FPS).
+- **Manter `FNV_REFRESH_CADENCE=1` opt-in com 3 drawables** para quem busca
+  P95/P99 travado em 16,67 ms sem risco de colapso de FPS por falta de
+  drawables.
+
+Os logs, JSONs, registros térmicos e resumos das 17 execuções em Fullscreen
+ficaram arquivados em
+`~/.codex/visualizations/2026/12/16/01a27fbd-5665-75e2-a09b-f03945e1fa06/fs-pacing`
+e `.../fs-pacing/confirm`.
