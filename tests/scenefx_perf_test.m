@@ -325,9 +325,18 @@ static int count_files(NSString *dir, NSString *suffix) {
     return n;
 }
 
+// mkdtemp() under $TMPDIR (else /tmp), so the Python driver can keep these directories inside its
+// own temp dir. NSTemporaryDirectory() would not do: it ignores TMPDIR.
+static char *make_temp_dir(char *buf, size_t size, const char *prefix) {
+    const char *base = getenv("TMPDIR");
+    if (!base || !base[0]) base = "/tmp";
+    snprintf(buf, size, "%s/%s-XXXXXX", base, prefix);
+    return mkdtemp(buf);
+}
+
 static void archive_test(id<MTLDevice> dev, id<MTLCommandQueue> q) {
-    char tmpl[] = "/tmp/fnv-scenefx-archive-XXXXXX";
-    char *dir = mkdtemp(tmpl);
+    char tmpl[PATH_MAX];
+    char *dir = make_temp_dir(tmpl, sizeof tmpl, "fnv-scenefx-archive");
     CHECK(dir != NULL, "mkdtemp failed");
     if (!dir) return;
     NSString *cache = [NSString stringWithUTF8String:dir];
@@ -419,7 +428,8 @@ static void archive_test(id<MTLDevice> dev, id<MTLCommandQueue> q) {
     chmod(ro.fileSystemRepresentation, 0755);
 
     unsetenv("FNV_SCENEFX_CACHE_DIR");
-    remove(dir); // the directory is empty by now (no files were written into it)
+    // Not remove(): the archive written above and readonly/ are still in the directory.
+    [[NSFileManager defaultManager] removeItemAtPath:cache error:NULL];
     fnv_scene_fx_reset();
     fnv_graphics_set_scene_fx(NULL);
 }
@@ -636,8 +646,8 @@ int main(void) {
         id<MTLCommandQueue> q = [dev newCommandQueue];
         if (!q) { puts("SKIP: no Metal command queue"); return 77; }
 
-        char tmpl[] = "/tmp/fnv-scenefx-perf-XXXXXX";
-        char *dir = mkdtemp(tmpl);
+        char tmpl[PATH_MAX];
+        char *dir = make_temp_dir(tmpl, sizeof tmpl, "fnv-scenefx-perf");
         if (dir) {
             setenv("FNV_SCENEFX_CACHE_DIR", dir, 1);
             remove(dir);
@@ -685,7 +695,8 @@ int main(void) {
         printf("GPU timing: %s\n", g_failures == before ? "ok" : "FAILED");
 
         fnv_scene_fx_reset();
-        if (dir) rmdir(dir);
+        // SceneFX re-created the directory removed above and wrote its archive into it.
+        if (dir) [[NSFileManager defaultManager] removeItemAtPath:@(dir) error:NULL];
         printf("%d checks, %d failures\n", g_checks, g_failures);
         if (g_failures) return 1;
         puts("scenefx_perf_test: PASS");
