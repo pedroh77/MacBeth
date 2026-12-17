@@ -181,6 +181,19 @@ def digest(path):
     return h.hexdigest()
 
 
+def cache_fme_index(content):
+    """Wrap only the plugin scan in our build. Unknown upstream revisions remain usable."""
+    marker = b'static void build_edids(void) {'
+    call = b'        scan_plugin(p, (int)i);'
+    if content.count(marker) != 1 or content.count(call) != 1:
+        print('  FME: unknown editor index layout, using upstream scan', flush=True)
+        return content, False
+    version = hashlib.sha256(content + (FS / 'fme_index.h').read_bytes()).hexdigest()[:16]
+    include = f'#define FME_INDEX_VERSION 0x{version}ULL\n#include "fme_index.h"\n'.encode()
+    return (content.replace(marker, include + marker)
+                   .replace(call, b'        scan_cached_plugin(p, (int)i);')), True
+
+
 def fme_sources():
     """The FNV-Mac-Extension translation units, read from upstream/fme/fme.mk."""
     mk = F / 'fme.mk'
@@ -483,6 +496,8 @@ def main():
     p.add_argument('--out', type=Path, default=Path('build'))
     p.add_argument('--app-name', default=None, help='bundle display name without .app')
     p.add_argument('--jobs', type=int, default=min(os.cpu_count() or 2, 8))
+    p.add_argument('--hot-tus', default=os.environ.get('FNV_HOT_TUS', ''),
+                   help='comma-separated generated TU stems to promote from O1 to O2 (FNV_HOT_TUS)')
     p.add_argument('--tu-opt', choices=['O1', 'O2', 'O3'],
                    default=os.environ.get('FNV_TU_OPT', 'O1'),
                    help='optimisation level for generated guest TUs (default O1, env FNV_TU_OPT)')
@@ -614,6 +629,11 @@ def main():
             sources += [args.generated / 'table.c', args.generated / 'stubs.c']
             sources += sorted(args.generated.glob('tu_*.c'))
 
+    hot_tus = {name.strip() for name in args.hot_tus.split(',') if name.strip()}
+    unknown = hot_tus - {s.stem for s in sources if s.name.startswith('tu_') and s.parent == args.generated}
+    if unknown:
+        p.error(f'unknown --hot-tus for this generated game: {sorted(unknown)}')
+
     args.out.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=args.out) as temp:
         tmp = Path(temp)
@@ -654,6 +674,8 @@ def main():
             se_matched = set()
             patched = False
             is_generated = bool(args.generated and source.parent.resolve() == args.generated.resolve())
+            if fme_build and source == F / 'fme_script.c':
+                content, patched = cache_fme_index(content)
             if args.game == 'skyrim' and is_generated:
                 content, patched = patch_generated_tu(content)
             if (script_ext_active or fme_patch_active) and is_generated:
@@ -673,7 +695,8 @@ def main():
                 # Generated guest TUs default to -O1 (they are huge; -O2 buys little for a lot of
                 # build time) but --tu-opt/FNV_TU_OPT allows O2/O3, and use the fixed guest window
                 # so the base is a constant, not a live global.
-                flags = ['-' + args.tu_opt, '-DRT_FIXED_MEM', '-I', str(R)]
+                level = 'O2' if source.stem in hot_tus and args.tu_opt == 'O1' else args.tu_opt
+                flags = ['-' + level, '-DRT_FIXED_MEM', '-I', str(R)]
                 if not probe and not host_check and not args.no_call_trace:
                     flags.append('-DRT_CALLTRACE')
                 src_config = tu_fme_config if b'fme_hook_rt.h' in content else tu_config
@@ -900,6 +923,8 @@ def main():
         # Describes the generated guest translation units; the host, macOS and FME sources are
         # built with -O2 (or -O3 for the extension).
         info['FNVOptimizationLevel'] = args.tu_opt
+        if hot_tus and args.tu_opt == 'O1':
+            info['FNVHotTranslationUnits'] = sorted(hot_tus)
         icon_source = M / 'Assets' / profile['icon']
         info.update(compile_icon(tmp, resources_dir, icon_source))
         try:
