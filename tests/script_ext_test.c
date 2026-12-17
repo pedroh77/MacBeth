@@ -1276,7 +1276,11 @@ int main(void) {
     assert(info_str_v && strcmp(GSTR(info_str_v->str_addr), "Defaults:\n4.00 [Vanilla]\n70.00% [PN]") == 0);
 
     // 17. GetModINISetting (0x21C0) & SetModINISetting (0x21C1)
-    char tmp_template[] = "/tmp/fnv_mcm_ini_XXXXXX";
+    // The root goes under $TMPDIR (else /tmp), so the Python driver can keep it in its own temp dir.
+    const char *tmp_base = getenv("TMPDIR");
+    if (!tmp_base || !tmp_base[0]) tmp_base = "/tmp";
+    char tmp_template[1024];
+    snprintf(tmp_template, sizeof tmp_template, "%s/fnv_mcm_ini_XXXXXX", tmp_base);
     char *tmp_root = mkdtemp(tmp_template);
     assert(tmp_root != NULL);
     setenv("FNV_ROOT", tmp_root, 1);
@@ -1292,6 +1296,14 @@ int main(void) {
     assert(call_exec(&cpu, 0x21C0u, 0u, res_ptr) == 1u && read_double(res_ptr) == 0.0);
     assert(call_exec(&cpu, 0x21C1u, 0u, res_ptr) == 1u && read_double(res_ptr) == 0.0);
     unsetenv("FNV_ROOT");
+    // Remove what SetModINISetting created under the root, deepest first, then the root itself.
+    static const char *const ini_paths[] = {"Data/Config/MCM.ini", "Data/Config", "Data"};
+    for (size_t i = 0; i < sizeof ini_paths / sizeof *ini_paths; i++) {
+        char p[1100];
+        snprintf(p, sizeof p, "%s/%s", tmp_root, ini_paths[i]);
+        remove(p);
+    }
+    rmdir(tmp_root);
 
     // 18. Unimplemented opcode sentinel returns AL=1 and zeroes result without trapping
     double sentinel_pre = 123.0;
