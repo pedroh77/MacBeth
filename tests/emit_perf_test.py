@@ -13,8 +13,10 @@
    (emitted as b_<e0>) still compiles without a musttail diagnostic.
 """
 import atexit
+import importlib.util
 import json
 import re
+import struct
 import subprocess
 import sys
 import tempfile
@@ -25,6 +27,9 @@ from native_test_toolchain import COMPILER, PLATFORM_FLAGS, LIBRARIES
 ROOT = Path(__file__).resolve().parents[1]
 EMIT = ROOT / "tools/translate/emit.py"
 RECOMP = ROOT / "upstream/recomp"
+EMIT_SPEC = importlib.util.spec_from_file_location("emit_perf_module", EMIT)
+emit_module = importlib.util.module_from_spec(EMIT_SPEC)
+EMIT_SPEC.loader.exec_module(emit_module)
 
 # Every mkdtemp() below goes inside SCRATCH, which is removed when the script exits, also when a
 # failed assert stops it part-way.
@@ -70,13 +75,15 @@ def ret(a):
 class Emitted:
     """A directory of emitted C for one synthetic program, plus helpers to build and run it."""
 
-    def __init__(self, fns, userops=(), extras=None, tmp=None):
+    def __init__(self, fns, userops=(), extras=None, pe=None, tmp=None):
         self.tmp = Path(tmp or tempfile.mkdtemp(prefix="fnv-emit-perf-", dir=SCRATCH.name))
         jsonl = self.tmp / "test.jsonl"
         jsonl.write_text("\n".join(json.dumps(f) for f in fns) + "\n")
         jsonl.with_name("test.jsonl.userops.json").write_text(json.dumps(list(userops)))
         self.out = self.tmp / "out"
         cmd = [sys.executable, str(EMIT), str(jsonl), str(self.out)]
+        if pe:
+            cmd += ["--pe", str(pe)]
         if extras:
             path = self.tmp / "extra.json"
             path.write_text(json.dumps({str(k): v for k, v in extras.items()}))
@@ -765,8 +772,167 @@ void t2(CPU *c) { uint8_t *R = c->r; uint8_t UQ[256] = {0}; UQ[0] = R[0]; RT_MUS
 probe_asm = te.asm(source_text=probe, name="musttail_probe.s")
 assert probe_asm.count("\tb\t_g_401000") >= 2, probe_asm
 
+def direct_emitter(fn, extras=None):
+    """Create an emitter with clean class-level state for focused analysis assertions."""
+    emit_module.FnEmitter.extras = extras or {}
+    emit_module.FnEmitter.primary_entries = {fn["entry"]}
+    emitter = emit_module.FnEmitter(fn)
+    emitter.extra = [x for x in emitter.extras.get(fn["entry"], [])
+                     if x in emitter.addrs and x != fn["entry"]
+                     and x not in emitter.primary_entries]
+    emitter.frame_ebp = emitter.can_use_frame_ebp(
+        sorted(fn["insns"], key=lambda i: i["a"]), fn["entry"])
+    return emitter
+
+
+def stack_access_fn(entry, base, commuted=False):
+    temp = uni(0x100)
+    add_inputs = [const(8), reg(base)] if commuted else [reg(base), const(8)]
+    return {"entry": entry, "name": f"stack_{entry:x}", "insns": [
+        insn(entry, 1, "STACK ACCESS", [
+            ["INT_ADD", temp, add_inputs],
+            load(reg(0), temp),
+            store(temp, reg(0)),
+        ]),
+        ret(entry + 1),
+    ]}
+
+
 # ---------------------------------------------------------------------------------------------
-# 5) tools/build.py --tu-opt / FNV_TU_OPT (generated guest TU optimisation level)
+# 6) stack-address tracking, EBP frame soundness, and read-only PE loads
+# ---------------------------------------------------------------------------------------------
+stack_fns = [
+    stack_access_fn(0x410000, 16, commuted=True),   # const + ESP
+    stack_access_fn(0x410100, 16),                 # ESP + const
+    {"entry": 0x410200, "name": "stack_sub", "insns": [
+        insn(0x410200, 1, "STACK ACCESS", [
+            ["INT_SUB", uni(0x100), [reg(16), const(8)]],
+            load(reg(0), uni(0x100)),
+            store(uni(0x100), reg(0)),
+        ]),
+        ret(0x410201),
+    ]},
+]
+stack_em = Emitted(stack_fns)
+assert "LDV(GM(" in stack_em.text and "STV(GM(" in stack_em.text, stack_em.text
+assert not re.search(r"\b(?:LDM|STM)\(", stack_em.text), stack_em.text
+
+ebp_entry = 0x411000
+ebp_valid = {"entry": ebp_entry, "name": "ebp_valid", "insns": [
+    insn(ebp_entry, 1, "PUSH EBP", [["INT_SUB", reg(16), [reg(16), const(4)]]]),
+    insn(ebp_entry + 1, 1, "MOV EBP,ESP", [copy(reg(20), reg(16))]),
+    insn(ebp_entry + 2, 1, "STACK ACCESS", [
+        ["INT_ADD", uni(0x100), [const(8), reg(20)]],
+        load(reg(0), uni(0x100)),
+        store(uni(0x100), reg(0)),
+    ]),
+    insn(ebp_entry + 3, 1, "POP EBP", [copy(reg(20), reg(16))]),
+    ret(ebp_entry + 4),
+    insn(ebp_entry + 5, 1, "LATER BLOCK", [
+        ["INT_ADD", uni(0x200), [reg(20), const(8)]],
+        load(reg(4), uni(0x200)),
+    ]),
+]}
+assert direct_emitter(ebp_valid).frame_ebp
+ebp_em = Emitted([ebp_valid])
+assert "LDV(GM(" in ebp_em.text and "STV(GM(" in ebp_em.text, ebp_em.text
+assert not re.search(r"\b(?:LDM|STM)\(", ebp_em.text), ebp_em.text
+
+ebp_clobber = {"entry": 0x411100, "name": "ebp_clobber", "insns": [
+    insn(0x411100, 1, "PUSH EBP", [["INT_SUB", reg(16), [reg(16), const(4)]]]),
+    insn(0x411101, 1, "MOV EBP,ESP", [copy(reg(20), reg(16))]),
+    insn(0x411102, 1, "MOV EBP,EAX", [copy(reg(20), reg(0))]),
+    insn(0x411103, 1, "STACK ACCESS", [
+        ["INT_ADD", uni(0x100), [reg(20), const(8)]],
+        load(reg(0), uni(0x100)),
+        store(uni(0x100), reg(0)),
+    ]),
+    ret(0x411104),
+]}
+assert not direct_emitter(ebp_clobber).frame_ebp
+ebp_clobber_em = Emitted([ebp_clobber])
+assert "LDM(" in ebp_clobber_em.text and "STM(" in ebp_clobber_em.text, ebp_clobber_em.text
+
+ebp_secondary = {"entry": 0x411200, "name": "ebp_secondary", "insns": [
+    insn(0x411200, 1, "PUSH EBP", [["INT_SUB", reg(16), [reg(16), const(4)]]]),
+    insn(0x411201, 1, "MOV EBP,ESP", [copy(reg(20), reg(16))]),
+    insn(0x411202, 1, "STACK ACCESS", [
+        ["INT_ADD", uni(0x100), [reg(20), const(8)]],
+        load(reg(0), uni(0x100)),
+        store(uni(0x100), reg(0)),
+    ]),
+    ret(0x411203),
+    insn(0x411204, 1, "SECONDARY", [copy(reg(0), reg(0))]),
+]}
+assert not direct_emitter(ebp_secondary, {0x411200: [0x411204]}).frame_ebp
+ebp_secondary_em = Emitted([ebp_secondary], extras={0x411200: [0x411204]})
+assert "LDM(" in ebp_secondary_em.text and "STM(" in ebp_secondary_em.text, ebp_secondary_em.text
+
+ebp_after_pop = {"entry": 0x411300, "name": "ebp_after_pop", "insns": [
+    insn(0x411300, 1, "PUSH EBP", [["INT_SUB", reg(16), [reg(16), const(4)]]]),
+    insn(0x411301, 1, "MOV EBP,ESP", [copy(reg(20), reg(16))]),
+    insn(0x411302, 1, "POP EBP", [copy(reg(20), reg(16))]),
+    insn(0x411303, 1, "READ EBP", [
+        ["INT_ADD", uni(0x100), [reg(20), const(8)]],
+        load(reg(0), uni(0x100)),
+        store(uni(0x100), reg(0)),
+    ]),
+    ret(0x411304),
+]}
+assert not direct_emitter(ebp_after_pop).frame_ebp
+ebp_after_pop_em = Emitted([ebp_after_pop])
+assert "LDM(" in ebp_after_pop_em.text and "STM(" in ebp_after_pop_em.text, ebp_after_pop_em.text
+
+stale_entry = 0x411400
+stale_fn = {"entry": stale_entry, "name": "stale_stack_temp", "insns": [
+    insn(stale_entry, 1, "LEA", [["INT_ADD", uni(0x100), [reg(16), const(8)]]]),
+    insn(stale_entry + 1, 1, "LOAD", [load(reg(0), uni(0x100))]),
+    ret(stale_entry + 2),
+]}
+stale_em = Emitted([stale_fn])
+assert "LDM((uint32_t)(t100),4)" in stale_em.text
+assert "LDV(GM(t100)" not in stale_em.text, stale_em.text
+
+pe_path = Path(SCRATCH.name) / "sections.exe"
+pe = bytearray(0x400)
+pe_off, opt_sz = 0x80, 0xE0
+struct.pack_into("<I", pe, 0x3c, pe_off)
+pe[pe_off:pe_off + 4] = b"PE\0\0"
+struct.pack_into("<H", pe, pe_off + 6, 2)
+struct.pack_into("<H", pe, pe_off + 20, opt_sz)
+opt_off = pe_off + 24
+struct.pack_into("<H", pe, opt_off, 0x10b)
+struct.pack_into("<I", pe, opt_off + 28, 0x400000)
+section_off = opt_off + opt_sz
+struct.pack_into("<III", pe, section_off + 8, 0x100, 0x1000, 0x80)
+struct.pack_into("<I", pe, section_off + 36, 0x40000000)
+rw_section = section_off + 40
+struct.pack_into("<III", pe, rw_section + 8, 0x100, 0x2000, 0x80)
+struct.pack_into("<I", pe, rw_section + 36, 0xC0000000)
+pe_path.write_bytes(pe)
+assert emit_module.parse_pe_ro_ranges(pe_path) == [(0x401000, 0x401100)]
+pe_fn = {"entry": 0x411500, "name": "pe_loads", "insns": [
+    insn(0x411500, 1, "LOADS", [
+        load(uni(0x100), const(0x401000)),
+        load(uni(0x110), const(0x402000)),
+        load(uni(0x120, 10), const(0x401020)),
+        load(uni(0x130, 10), const(0x402020)),
+        load(uni(0x140, 16), const(0x401040)),
+        store(const(0x401010), const(1)),
+        store(const(0x402010), const(2)),
+    ]),
+    ret(0x411501),
+]}
+pe_em = Emitted([pe_fn], pe=pe_path)
+assert "LDV(GM(0x401000u),4)" in pe_em.text, pe_em.text
+assert "LD(GM(0x401040u),16)" in pe_em.text, pe_em.text
+assert "LDM((uint32_t)" in pe_em.text and "0x402000" in pe_em.text, pe_em.text
+assert "f80_get(GM(0x401020u))" in pe_em.text, pe_em.text
+assert "LDMF(" in pe_em.text and "0x402020" in pe_em.text, pe_em.text
+assert "STM(" in pe_em.text and "0x401010" in pe_em.text and "0x402010" in pe_em.text, pe_em.text
+
+# ---------------------------------------------------------------------------------------------
+# 7) tools/build.py --tu-opt / FNV_TU_OPT (generated guest TU optimisation level)
 # ---------------------------------------------------------------------------------------------
 BUILD = ROOT / "tools/build.py"
 
@@ -793,6 +959,7 @@ assert bad.returncode != 0 and "tu-opt" in bad.stderr, (bad.returncode, bad.stde
 
 print("PASS: emit.py flag traffic (0 flags for flag-free, exactly 1 for partial, caller flags "
       "preserved at run time), LOCK RMW lowered to RT_ATOMIC_* / ARM64 LSE (single- and 8-thread, "
-      "zero rt_lock calls on the aligned path), RT_MUSTTAIL tail jumps compile to `b _g_...`, and "
-      "tools/build.py --tu-opt/FNV_TU_OPT selects the generated TU optimisation level",
+      "zero rt_lock calls on the aligned path), RT_MUSTTAIL tail jumps compile to `b _g_...`, "
+      "stack/frame tracking and PE read-only loads are sound, and tools/build.py --tu-opt/FNV_TU_OPT "
+      "selects the generated TU optimisation level",
       flush=True)

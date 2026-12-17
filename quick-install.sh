@@ -2446,6 +2446,7 @@ else
 
 		run_logged_task "Emitting C translation units (~3 min)" "$TRANS_WORK/emit.log" \
 			python3 "$SCRIPT_DIR/tools/translate/emit.py" "$JSONL" "$GEN_DIR" \
+			--pe "$EXE_PATH" \
 			--extra "$SYM_DIR/extra_entries.json" \
 			${EMIT_HOOK_ARGS[@]+"${EMIT_HOOK_ARGS[@]}"} \
 			|| die "C translation failed (see $TRANS_WORK/emit.log)"
@@ -2522,6 +2523,7 @@ PY
 
 		run_logged_task "Emitting C translation units" "$TRANS_WORK/emit.log" \
 			python3 "$SCRIPT_DIR/tools/translate/emit.py" "$JSONL" "$GEN_DIR" \
+			--pe "$EXE_PATH" \
 			--extra "$PASS_OUT/merged-extra-entries.json" \
 			${EMIT_HOOK_ARGS[@]+"${EMIT_HOOK_ARGS[@]}"} \
 			|| die "C translation failed (see $TRANS_WORK/emit.log)"

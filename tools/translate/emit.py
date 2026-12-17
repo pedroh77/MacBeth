@@ -10,6 +10,7 @@ import argparse
 import json
 import os
 import re
+import struct
 import sys
 from collections import Counter
 
@@ -48,6 +49,34 @@ class HookError(Exception):
 
 def hx(v):
     return format(v, "x")
+
+
+def parse_pe_ro_ranges(path):
+    """Return image-address ranges for readable, non-writable PE32 sections."""
+    try:
+        with open(path, "rb") as f:
+            data = f.read()
+        pe_off = struct.unpack_from("<I", data, 0x3c)[0]
+        if data[pe_off:pe_off + 4] != b"PE\0\0":
+            return []
+        section_count = struct.unpack_from("<H", data, pe_off + 6)[0]
+        opt_sz = struct.unpack_from("<H", data, pe_off + 20)[0]
+        opt_off = pe_off + 24
+        if struct.unpack_from("<H", data, opt_off)[0] != 0x10b:
+            return []
+        img_base = struct.unpack_from("<I", data, opt_off + 28)[0]
+        ranges = []
+        section_off = opt_off + opt_sz
+        for i in range(section_count):
+            off = section_off + 40 * i
+            vsize, vaddr, rsize = struct.unpack_from("<III", data, off + 8)
+            chars = struct.unpack_from("<I", data, off + 36)[0]
+            size = max(vsize, rsize)
+            if chars & 0x40000000 and not chars & 0x80000000 and size > 0:
+                ranges.append((img_base + vaddr, img_base + vaddr + size))
+        return sorted(ranges)
+    except (OSError, struct.error):
+        return []
 
 
 # x86 registers kept in C locals (fast path): the 8 GPRs (offsets 0..31) and the flag bytes.
@@ -114,6 +143,7 @@ class FnEmitter:
     extras = {}         # function entry -> [secondary entry addresses] (FixEntries.java)
     jump_targets = set()  # addresses entered by a jump from another function (pass 1)
     userops = []        # CALLOTHER index -> name (from <in>.userops.json)
+    ro_ranges = []
     hooks = {}          # guest address -> [C body] from --hooks hooks.txt files
     hook_gate = None    # --hook-gate: C expression guarding every emitted hook
     hooked = set()      # hook addresses emitted inside a translation unit
@@ -133,10 +163,8 @@ class FnEmitter:
             # locals so SAVE_REGS / LOAD_REGS spill and reload them around the hook
             self.gr.update(GPR_NAMES)
             self.gw.update(GPR_NAMES)
-        # stack accesses (thread-private) skip the x86 memory-ordering fences: ESP-based always,
-        # EBP-based only when the function sets EBP up as its frame pointer
-        ins0 = sorted(fn["insns"], key=lambda i: i["a"])[:3]
-        self.frame_ebp = len(ins0) >= 2 and ins0[0]["m"] == "PUSH EBP" and ins0[1]["m"] == "MOV EBP,ESP"
+        # EBP-based stack accesses are enabled only after whole-function soundness analysis.
+        self.frame_ebp = False
         self.stack_u = set()
         # MMX (8-byte views of the x87 registers) would alias the double representation
         self.no_st = any(v and v[0] == "register" and 4352 <= v[1] < 4480 and v[2] != 10
@@ -207,6 +235,8 @@ class FnEmitter:
                     return self.ulocal[off][0]
                 return f"U2F(LD(UQ+{self.uoff(off)},10))"
             if sp == "ram":
+                if self.is_ro_ram(off, 10):
+                    return f"f80_get(GM(0x{hx(off)}u))"
                 return f"LDMF(0x{hx(off)}u)"
         wide = n > 8
         if sp == "const":
@@ -229,8 +259,13 @@ class FnEmitter:
                 return self.ulocal[off][0]
             return f"LD(UQ+{self.uoff(off)},{n})" if wide else f"LDV(UQ+{self.uoff(off)},{n})"
         if sp == "ram":
+            if self.is_ro_ram(off, n):
+                return f"LD(GM(0x{hx(off)}u),{n})" if wide else f"LDV(GM(0x{hx(off)}u),{n})"
             return f"LDMW(0x{hx(off)}u,{n})" if wide else f"LDM(0x{hx(off)}u,{n})"
         raise Unsupported(f"space {sp}")
+
+    def is_ro_ram(self, addr, n):
+        return n > 0 and any(lo <= addr and addr + n <= hi for lo, hi in self.ro_ranges)
 
     def rdU(self, v):
         if v[2] == 10:
@@ -338,6 +373,39 @@ class FnEmitter:
         if v[0] == "register" and (v[1] == 16 or (v[1] == 20 and self.frame_ebp)) and v[2] == 4:
             return True
         return v[0] == "unique" and v[1] in self.stack_u
+
+    def can_use_frame_ebp(self, insns, e0):
+        if (self.extra or len(insns) < 2 or insns[0]["a"] != e0
+                or insns[0]["m"] != "PUSH EBP" or insns[1]["m"] != "MOV EBP,ESP"):
+            return False
+
+        def overlaps_ebp(v):
+            return (v is not None and v[0] == "register"
+                    and v[1] < 24 and 20 < v[1] + v[2])
+
+        writes_ebp = []
+        for i, insn in enumerate(insns[2:], 2):
+            if any(overlaps_ebp(out) for _opc, out, _operands in insn["ops"]):
+                writes_ebp.append(i)
+        if any(insns[i]["m"] not in ("POP EBP", "LEAVE") for i in writes_ebp):
+            return False
+
+        for i in writes_ebp:
+            exited = False
+            for j in range(i + 1, len(insns)):
+                insn = insns[j]
+                if any(overlaps_ebp(v) for _opc, _out, operands in insn["ops"] for v in operands):
+                    return False
+                if any(opc == "CBRANCH" for opc, _out, _operands in insn["ops"]):
+                    return False
+                if (any(opc in ("RETURN", "BRANCH", "BRANCHIND")
+                        for opc, _out, _operands in insn["ops"])
+                        or insn["m"].split()[0].upper() in ("RET", "RETN", "JMP")):
+                    exited = True
+                    break
+            if not exited:
+                return False
+        return True
 
     # ---- x86 LOCK-prefixed read-modify-write -> native LSE atomics ----------------------------
     # A LOCK instruction is a single p-code instruction: CALLOTHER LOCK, LOAD, <modify>, STORE,
@@ -509,7 +577,12 @@ class FnEmitter:
         opc, out, ins = o
         # track unique temps that hold stack addresses (ESP/EBP +/- const)
         if out and out[0] == "unique":
-            if opc in ("INT_ADD", "INT_SUB") and len(ins) == 2 and self.is_stack_addr(ins[0]) and ins[1][0] == "const":
+            if (opc == "INT_ADD" and len(ins) == 2
+                    and ((self.is_stack_addr(ins[0]) and ins[1][0] == "const")
+                         or (self.is_stack_addr(ins[1]) and ins[0][0] == "const"))):
+                self.stack_u.add(out[1])
+            elif (opc == "INT_SUB" and len(ins) == 2
+                    and self.is_stack_addr(ins[0]) and ins[1][0] == "const"):
                 self.stack_u.add(out[1])
             elif opc == "COPY" and self.is_stack_addr(ins[0]):
                 self.stack_u.add(out[1])
@@ -544,6 +617,9 @@ class FnEmitter:
         if opc == "COPY":
             return self.wr(out, self.rdU(ins[0]) if n > 8 else self.rd(ins[0]))
         if opc == "LOAD":
+            if ins[1][0] == "const" and self.is_ro_ram(ins[1][1], n):
+                addr = f"0x{hx(ins[1][1])}u"
+                return self.wr(out, f"LD(GM({addr}),{n})" if n > 8 else f"LDV(GM({addr}),{n})")
             addr = self.rd(ins[1]) if ins[1][2] <= 8 else self.rdU(ins[1])
             if self.is_stack_addr(ins[1]):
                 return self.wr(out, f"LD(GM({addr}),{n})" if n > 8 else f"LDV(GM({addr}),{n})")
@@ -688,6 +764,8 @@ class FnEmitter:
                 return self.wr(out, fg(ins[0]) if ins[0][2] == 10 else f"U2F({self.rdU(ins[0])})")
             return self.wr(out, self.rdU(ins[0]) if n > 8 else f"(V){self.rdU(ins[0])}", from_u=False)
         if opc == "LOAD":
+            if ins[1][0] == "const" and self.is_ro_ram(ins[1][1], 10):
+                return self.wr(out, f"f80_get(GM(0x{hx(ins[1][1])}u))")
             addr = self.rd(ins[1])
             if self.is_stack_addr(ins[1]):
                 return self.wr(out, f"f80_get(GM({addr}))")
@@ -801,6 +879,7 @@ class FnEmitter:
         e0 = fn["entry"]
         self.extra = [x for x in self.extras.get(e0, []) if x in self.addrs and x != e0
                       and x not in self.primary_entries]
+        self.frame_ebp = self.can_use_frame_ebp(insns, e0)
         body = []
         if insns[0]["a"] != fn["entry"]:
             if fn["entry"] not in self.addrs:
@@ -809,6 +888,7 @@ class FnEmitter:
         for k, insn in enumerate(insns):
             a = insn["a"]
             self.ptargets = set()
+            self.stack_u.clear()
             mn = insn["m"].split()[0].upper()
             if mn == "CPUID":
                 self.gw.update(["eax", "ebx", "ecx", "edx"]); self.gr.add("eax")
@@ -1082,6 +1162,7 @@ def main():
     ap.add_argument("outdir")
     ap.add_argument("--per-tu", type=int, default=400)
     ap.add_argument("--extra", help="extra_entries.json from FixEntries.java")
+    ap.add_argument("--pe", help="PE32 executable for read-only section detection")
     ap.add_argument("--x87-abi", action="store_true", help="carry only ST0/ST1 across calls (experimental, slower)")
     ap.add_argument("--hooks", action="append", default=[], metavar="PATH",
                     help="declarative hook list: '<hex addr> <C body>' per line (repeatable)")
@@ -1090,6 +1171,9 @@ def main():
     args = ap.parse_args()
     global X87_ABI
     X87_ABI = args.x87_abi
+    FnEmitter.ro_ranges = []
+    if args.pe:
+        FnEmitter.ro_ranges = parse_pe_ro_ranges(args.pe)
     FnEmitter.liveness_stats = [0, 0, 0, 0, 0]
     try:
         FnEmitter.hooks = load_hooks(args.hooks)
