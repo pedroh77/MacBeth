@@ -15,6 +15,7 @@
 #include <time.h>
 #include <unistd.h>
 #include "shims.h"
+#include "FNVFrameTrace.h"
 
 __attribute__((weak)) const char *host_game_dir(void) { return "FalloutNV"; }
 static const char *game_dir_name(void) { return host_game_dir(); }
@@ -824,7 +825,13 @@ SHIM(ReadFileEx) {
     FileObj *f = fobj(ARG(c, 0)); uint32_t buf = ARG(c, 1), n = ARG(c, 2), ov = ARG(c, 3), cb = ARG(c, 4);
     if (!f || !ov) { file_put(f); SETERR(6); RET(c, 0, 5); return; }
     off_t off = (off_t)(((uint64_t)G32(ov + 12) << 32) | G32(ov + 8));
+    uint64_t start_ns = fnv_frame_trace() ? trace_clock_ns(0) : 0;
     ssize_t r = pread(f->fd, MEM + buf, n, off);
+    if (start_ns) {
+        uint64_t end = trace_clock_ns(0);
+        fprintf(stderr, "[mb-frame] read_ex end=%.9f bytes=%zd duration_ms=%.5f\n",
+                end/1e9, r, (end-start_ns)/1e6);
+    }
     file_put(f);
     if (r < 0) { SETERR(38); RET(c, 0, 5); return; }
     P32(ov, 0); P32(ov + 4, (uint32_t)r);

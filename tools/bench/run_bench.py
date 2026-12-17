@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """Run the Skyrim intro-cart benchmark across render-scale / upscaler configs.
 
-The game is driven headlessly by FNV_INPUT_SCRIPT (tools/bench/cart_intro.script)
+By default the game is driven headlessly by FNV_INPUT_SCRIPT (tools/bench/cart_intro.script)
 so no window focus or physical input is involved.  Each run writes a log; the
 [metal] frame / [perf] lines are parsed and reduced to one row per 2 s window,
 one row per run and one summary row per configuration.
 
 The measured window is the cart ride, i.e. real guest + Metal work rather than a
-menu or a movie.  Frames that compile shaders are excluded.  The mouse
+menu or a movie.  mtld3d trace results include compile stalls. Legacy windows also report a steady subset.  The mouse
 acceleration setting is pinned so it cannot confound the render comparison.
 """
 from __future__ import annotations
@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import csv
 import json
+import math
 import os
 import random
 import re
@@ -25,6 +26,13 @@ import time
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+if __package__:
+    from . import frame_trace
+else:
+    if str(HERE) not in sys.path:
+        sys.path.insert(0, str(HERE))
+    import frame_trace
+
 DEFAULT_APP = Path('/tmp/skyrim-bench-build/Skyrim.app/Contents/MacOS/Skyrim')
 DEFAULT_ROOT = Path(os.path.expanduser(
     '~/Library/Application Support/Steam/steamapps/common/Skyrim'))
@@ -81,7 +89,8 @@ def parse_log(path: Path, sync_script_frame: int) -> dict:
     """Return sync frame, parsed perf windows and dumped frame paths."""
     syncs, windows, dumps = [], [], []
     current = None
-    for line in path.read_text(errors='replace').splitlines():
+    lines = path.read_text(errors='replace').splitlines()
+    for line in lines:
         m = WAITSTEADY_RE.search(line)
         if m:
             syncs.append(int(m.group(1)))
@@ -106,7 +115,7 @@ def parse_log(path: Path, sync_script_frame: int) -> dict:
         if ok:
             windows.append(row)
 
-    out = {'sync_frames': syncs, 'windows': windows, 'dumps': dumps,
+    out = {'trace': frame_trace.parse(lines), 'sync_frames': syncs, 'windows': windows, 'dumps': dumps,
            'measure_start': None, 'measure_end': None}
     if len(syncs) >= 2:
         sync = syncs[1]  # confirmation dialog
@@ -171,7 +180,7 @@ def run_one(cfg: dict, repeat: int, args, out_dir: Path) -> dict:
     log_path = run_dir / 'run.log'
     env = dict(os.environ)
     env.update({
-        'FNV_HEADLESS': '1',
+        'FNV_FRAME_TRACE': '1',
         'FNV_STDERR': '1',
         'SKYRIM_SKIP_LAUNCHER': '1',
         'SKYRIM_ROOT': str(args.root),
@@ -184,6 +193,10 @@ def run_one(cfg: dict, repeat: int, args, out_dir: Path) -> dict:
         'FNV_DUMP_DIR': str(run_dir),
         'FNV_QUIT_AFTER': str(args.quit_after),
     })
+    if args.visible:
+        env.pop('FNV_HEADLESS', None)
+    else:
+        env['FNV_HEADLESS'] = '1'
     if args.novsync:
         env['FNV_NOVSYNC'] = '1'
     cmd = [str(args.app)]
@@ -207,11 +220,20 @@ def run_one(cfg: dict, repeat: int, args, out_dir: Path) -> dict:
         lo = hi = None
     window = [w for w in parsed['windows'] if lo is not None and lo <= w['frame'] <= hi]
     agg = aggregate(window)
+    trace = parsed['trace']
+    metrics = frame_trace.summarize(trace, lo, hi, args.target_fps) if lo is not None else {}
+    if not agg['n_windows'] and metrics.get('guest_fps'):
+        agg.update(n_windows=1, fps_mean=metrics['guest_fps'],
+                   gpu_ms_mean=metrics['scene_gpu_ms'].get('mean', float('nan')),
+                   cpu_ms_mean=metrics['cpu_ms']['mean'], present_ms_mean=metrics['present_ms']['mean'],
+                   max_interval_ms_mean=metrics['interval_ms']['maximum'],
+                   draws_mean=float('nan'), thermal_max=float('nan'))
     result = {
         'config': cfg['name'], 'scale': cfg['scale'], 'upscaler': cfg['upscaler'],
         'aa': cfg['aa'], 'repeat': repeat, 'rc': rc, 'wall_s': round(wall, 1),
         'sync_frames': parsed['sync_frames'], 'measure_start': lo,
         'measure_end': hi, 'dumps': parsed['dumps'],
+        'frame_metrics': metrics, 'perf_kv': trace['perf_kv'],
         **agg,
     }
     if agg.get('n_windows', 0) == 0:
@@ -235,7 +257,7 @@ def summarize(results: list[dict]) -> list[dict]:
                'aa': cfg['aa'], 'runs': len(runs)}
         for key in ('fps_mean', 'gpu_ms_mean', 'cpu_ms_mean', 'present_ms_mean',
                     'max_interval_ms_mean', 'draws_mean', 'thermal_max'):
-            vals = [r[key] for r in runs if isinstance(r.get(key), (int, float))]
+            vals = [r[key] for r in runs if isinstance(r.get(key), (int, float)) and math.isfinite(r[key])]
             row[key] = statistics.fmean(vals) if vals else float('nan')
             row[key + '_stdev'] = statistics.stdev(vals) if len(vals) > 1 else 0.0
         rows.append(row)
@@ -263,6 +285,8 @@ def main() -> int:
                    default=None, help='name:scale:upscaler:aa (repeatable)')
     p.add_argument('--repeats', type=int, default=1)
     p.add_argument('--cooldown', type=float, default=20.0, help='seconds between runs')
+    p.add_argument('--visible', action='store_true', help='show the game to measure presentedTime')
+    p.add_argument('--target-fps', type=int, default=60, help='cadence for the late-frame metric')
     p.add_argument('--novsync', action='store_true', help='allow uncapped frames (GPU cost only)')
     p.add_argument('--quit-after', type=float, default=300.0, help='FNV_QUIT_AFTER safety net')
     p.add_argument('--window-start', type=int, default=MEASURE_START,
@@ -274,6 +298,8 @@ def main() -> int:
     p.add_argument('--keep-order', action='store_true')
     args = p.parse_args()
 
+    if args.target_fps <= 0:
+        p.error('target FPS must be positive')
     args.app = args.app.resolve()
     args.root = args.root.resolve()
     args.user = args.user.resolve()
@@ -297,7 +323,10 @@ def main() -> int:
             time.sleep(args.cooldown)
         results.append(run_one(cfg, repeat, args, args.out))
 
-    (args.out / 'results.json').write_text(json.dumps(results, indent=2))
+    # A missing GPU timestamp or thermal sensor must remain valid JSON.
+    portable = [{k: None if isinstance(v, float) and not math.isfinite(v) else v
+                 for k, v in row.items()} for row in results]
+    (args.out / 'results.json').write_text(json.dumps(portable, indent=2, allow_nan=False))
     rows = summarize(results)
     if rows:
         with (args.out / 'summary.csv').open('w', newline='') as f:

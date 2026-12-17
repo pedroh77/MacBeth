@@ -192,3 +192,64 @@ Interpretation:
 - These are single-run pilot numbers with scene/thermal caveats.  Use the full
   sweep (`--repeats 2 --cooldown 90`) and the draw-matched
   `analyze_windows.py` before making a buying decision.
+
+## Native frame timing
+
+Enable `FNV_FRAME_TRACE=1 FNV_STDERR=1` for a benchmark session and redirect
+stderr to a log. Trace output adds CPU and callback overhead. Apply it to
+both builds. The cart runner enables tracing and accepts `--visible` and
+`--target-fps 60`. To select an inclusive interval of guest frames by hand:
+
+```sh
+python3 tools/bench/frame_trace.py run.log --start 900 --end 1450 --target 60
+```
+
+- Guest FPS uses the mean time between guest Present returns. CPU time is
+  active time on that thread. Present duration covers the host call.
+- Scene and present GPU times cover whole Metal command buffers. They may
+  overlap. Scene timings require an active SceneFX hook. ReadFileEx timings
+  cover synchronous reads across threads, which can also overlap.
+- With the extended backend, wait time covers pacing or interpolation.
+  Acquisition includes drawable acquisition, locking and setup after that wait.
+- Visible timing uses Metal's presentedTime. Zero means unshown. Headless
+  runs cannot measure screen pacing. Display metrics include generated
+  frames. Real metrics exclude them. Late intervals exceed 1.5 target periods.
+  The hook-to-screen interval starts after the early wait for phase 0.
+- Input timing uses only the last DirectInput or XInput poll before Present.
+  The screen estimate assumes a single swap chain with one matching sequence
+  per guest frame. Use it only without frame generation, resets or failed
+  presents. It does not measure physical input latency. No input values are logged.
+
+## Pixel and GPU comparisons
+
+From the modified checkout, point the harness at the unmodified source tree.
+The first pair also exercises linear and sRGB targets, supported 1x/2x/4x
+sample counts, odd dimensions, single effects, and combined passes.
+All pairs use a new SceneFX archive per process and alternate build order.
+The system Metal cache is retained. Each timing scene has 60 frames, with
+12 warmup frames. A SHA-256 mismatch in any sampled output fails the run.
+
+```sh
+python3 tools/bench/scene_ab.py /path/to/base --runs 4 --out scene.csv
+python3 tests/performance_policy_test.py
+```
+
+## Optional tuning
+
+- `FNV_FRAME_LATENCY=1` or `2` selects the native queue limit. The default
+  is the backend policy. Benchmark throughput and latency together.
+- `FNV_FG_AUTO=1` permits Apple 4x to fall back to 2x when the requested
+  output cadence leaves less than 30 real FPS or the measured base rate
+  stays below 28 FPS. Recovery requires sustained headroom.
+- `FNV_ADAPTIVE_FPS=60` targets real frames (range 20–240). With GTAO
+  active, sustained GPU pressure can reduce high GTAO sampling to medium
+  and then disable contact shadows. Recovery is slower. This can change
+  image quality. Resolution and user preferences stay fixed.
+- New Vegas caches plugin editor indexes in `~/Library/Caches/MacBeth-FME`.
+  Use `FNV_FME_CACHE=0` to bypass both reads and writes. Plugins with
+  source-only scripts are scanned normally.
+- For a profiled guest build, `--hot-tus tu_00087,tu_00089` or
+  `FNV_HOT_TUS` promotes just those generated C units from O1 to O2.
+  The names depend on the executable. Other optimization levels take precedence.
+
+See [the backend patch](../../patches/mtld3d/README.md) for build instructions.

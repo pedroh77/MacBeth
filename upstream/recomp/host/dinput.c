@@ -7,6 +7,18 @@
 #include "com.h"
 #include "input.h"
 #include "FNVPad.h"
+#include "FNVFrameTrace.h"
+
+// One timestamp per guest frame, without recording the input itself.
+static uint64_t last_input_ns;
+static void trace_input_poll(void) {
+    if (fnv_frame_trace()) __atomic_store_n(&last_input_ns, trace_clock_ns(0), __ATOMIC_RELAXED);
+}
+
+uint64_t fnv_frame_take_input(void) {
+    return __atomic_exchange_n(&last_input_ns, 0, __ATOMIC_RELAXED);
+}
+
 extern void input_dinput_keyboard_state(uint8_t out[256]);
 extern void input_dinput_mouse_state(int32_t *dx, int32_t *dy, int32_t *dz, uint8_t b[8]);
 extern int input_is_scancode_disabled(int sc);
@@ -198,6 +210,7 @@ static void report(void) {
             (unsigned long long)n_state[2], (unsigned long long)n_data[2]); }
 }
 static void Dev_GetDeviceState(CPU *c) {
+    trace_input_poll();
     fnv_sample_game_context();
     uint32_t obj = COM_THIS(c);
     uint32_t n = ARG(c, 1), out = ARG(c, 2);
@@ -277,6 +290,7 @@ static void Dev_GetDeviceState(CPU *c) {
 }
 // GetDeviceData(cbObjectData, rgdod, pdwInOut, dwFlags): DIDEVICEOBJECTDATA = ofs, data, time, seq, appdata
 static void Dev_GetDeviceData(CPU *c) {
+    trace_input_poll();
     fnv_sample_game_context();
     uint32_t sz = ARG(c, 1), arr = ARG(c, 2), inout = ARG(c, 3), flags = ARG(c, 4), cap = G32(inout), n = 0;
     int dev = dev_kind(c), peek = (flags & 1) != 0;
@@ -528,6 +542,7 @@ static void XInputGetState_(CPU *c) {
     uint32_t out = ARG(c, 1);
     if (!out) { RET(c, 87, 2); return; }
     FNVPadState state;
+    trace_input_poll();
     fnv_pad_snapshot(&state);
     _Static_assert(sizeof(FNVPadState) == 16, "XINPUT_STATE ABI");
     memcpy(MEM + out, &state, 16);
