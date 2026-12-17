@@ -2652,11 +2652,11 @@ if [ "${NO_MTLD3D:-no}" != yes ]; then
 			printf '  %sDownloading native mtld3d renderer (%s)...%s\n' "$DIM" "$MTLD3D_RELEASE_TAG" "$RESET"
 			MTLD3D_TMP="$MTLD3D_CACHED.tmp.$$"
 			MTLD3D_SHA_TMP="$MTLD3D_CACHED.sha256.tmp.$$"
-			if curl -fsSL --retry 3 -o "$MTLD3D_TMP" "$MTLD3D_URL"; then
+			if curl -fsSL --retry 3 -o "$MTLD3D_TMP" "$MTLD3D_URL" && [ -s "$MTLD3D_TMP" ]; then
 				MTLD3D_OK=yes
-				if curl -fsSL --retry 2 -o "$MTLD3D_SHA_TMP" "$MTLD3D_SHA256_URL" 2>/dev/null; then
-					EXPECTED_MTLD3D_SHA="$(awk '{print $1}' "$MTLD3D_SHA_TMP")"
-					ACTUAL_MTLD3D_SHA="$(shasum -a 256 "$MTLD3D_TMP" | awk '{print $1}')"
+				if curl -fsSL --retry 2 -o "$MTLD3D_SHA_TMP" "$MTLD3D_SHA256_URL" 2>/dev/null && [ -s "$MTLD3D_SHA_TMP" ]; then
+					EXPECTED_MTLD3D_SHA="$(awk '{print $1}' "$MTLD3D_SHA_TMP" 2>/dev/null || true)"
+					ACTUAL_MTLD3D_SHA="$(shasum -a 256 "$MTLD3D_TMP" 2>/dev/null | awk '{print $1}' || true)"
 					if [ -n "$EXPECTED_MTLD3D_SHA" ] && [ "$ACTUAL_MTLD3D_SHA" != "$EXPECTED_MTLD3D_SHA" ]; then
 						warn "mtld3d SHA-256 mismatch (expected $EXPECTED_MTLD3D_SHA, got $ACTUAL_MTLD3D_SHA); skipping mtld3d"
 						MTLD3D_OK=no
@@ -2702,11 +2702,11 @@ if [ "${NO_RESHADE:-no}" != yes ]; then
 			printf '  %sDownloading native ReShade FX compiler (%s)...%s\n' "$DIM" "$RESHADE_RELEASE_TAG" "$RESET"
 			RESHADE_TMP="$RESHADE_CACHED.tmp.$$"
 			RESHADE_SHA_TMP="$RESHADE_CACHED.sha256.tmp.$$"
-			if curl -fsSL --retry 3 -o "$RESHADE_TMP" "$RESHADE_URL"; then
+			if curl -fsSL --retry 3 -o "$RESHADE_TMP" "$RESHADE_URL" && [ -s "$RESHADE_TMP" ]; then
 				RESHADE_OK=yes
-				if curl -fsSL --retry 2 -o "$RESHADE_SHA_TMP" "$RESHADE_SHA256_URL" 2>/dev/null; then
-					EXPECTED_RESHADE_SHA="$(awk '{print $1}' "$RESHADE_SHA_TMP")"
-					ACTUAL_RESHADE_SHA="$(shasum -a 256 "$RESHADE_TMP" | awk '{print $1}')"
+				if curl -fsSL --retry 2 -o "$RESHADE_SHA_TMP" "$RESHADE_SHA256_URL" 2>/dev/null && [ -s "$RESHADE_SHA_TMP" ]; then
+					EXPECTED_RESHADE_SHA="$(awk '{print $1}' "$RESHADE_SHA_TMP" 2>/dev/null || true)"
+					ACTUAL_RESHADE_SHA="$(shasum -a 256 "$RESHADE_TMP" 2>/dev/null | awk '{print $1}' || true)"
 					if [ -n "$EXPECTED_RESHADE_SHA" ] && [ "$ACTUAL_RESHADE_SHA" != "$EXPECTED_RESHADE_SHA" ]; then
 						warn "ReShade dylib SHA-256 mismatch (expected $EXPECTED_RESHADE_SHA, got $ACTUAL_RESHADE_SHA); skipping ReShade"
 						RESHADE_OK=no
