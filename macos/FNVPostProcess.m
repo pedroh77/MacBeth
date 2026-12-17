@@ -13,6 +13,8 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include "FNVFrameGPUTrace.h"
+#include "FNVFramePolicy.h"
 #include "FNVAppleFG.h"
 #include "FNVDisplay.h"
 #include "FNVLSFG.h"
@@ -104,6 +106,7 @@ static uint32_t pp_p1_gen;
 static id<MTLTexture> pp_lsfg_real_tex;
 static id<MTLTexture> pp_lsfg_real_copy;
 static int pp_lsfg_extra_count;
+static FNVFrameMultiplier pp_multiplier;
 static double pp_lsfg_second_min_dur;
 static uint64_t pp_lsfg_last_ns;
 static double pp_lsfg_ema_dt = 1.0 / 60.0;
@@ -119,6 +122,7 @@ static int pp_trace(void) { static int t = -1; if (t < 0) t = getenv("FNV_TRACE_
 
 static void pp_reset_device(id<MTLDevice> dev) {
     if (pp_dev == dev) return;
+    int replacing = pp_dev != nil;
     pp_dev = dev;
     pp_depth_capture_sent = -1;
     pp_scene_color_capture_sent = -1;
@@ -141,12 +145,13 @@ static void pp_reset_device(id<MTLDevice> dev) {
     os_unfair_lock_unlock(&pp_p1_lock);
     pp_lsfg_real_copy = nil;
     pp_lsfg_last_ns = 0;
+    pp_multiplier = (FNVFrameMultiplier){0};
     fnv_lsfg_reset();
     fnv_apple_fg_reset();
     if (fnv_reshade_reset) fnv_reshade_reset();
     // SceneFX caches its library, pipelines and intermediates per device: drop them with the device
     // so a new one cannot keep an old MTLDevice alive (macos/FNVSceneFX.m). Weak for probe builds.
-    if (fnv_scene_fx_reset) fnv_scene_fx_reset();
+    if (replacing && fnv_scene_fx_reset) fnv_scene_fx_reset();
 }
 
 static id<MTLTexture> pp_make_rt(id<MTLDevice> dev, MTLPixelFormat pf, NSUInteger w, NSUInteger h) {
@@ -234,9 +239,9 @@ static void pp_blit(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> 
 // the CPU instead.
 static void pp_pace_cpu(int target_fps) {
     if (target_fps <= 0) return;
-    static mach_timebase_info_data_t tb;
-    static uint64_t prev_ns;
-    static int prev_fps;
+    static _Thread_local mach_timebase_info_data_t tb;
+    static _Thread_local uint64_t prev_ns;
+    static _Thread_local int prev_fps;
     if (tb.denom == 0) mach_timebase_info(&tb);
     const uint64_t step_ns = 1000000000ull / (uint64_t)target_fps;
     const uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
@@ -264,6 +269,24 @@ static void pp_pace_cpu(int target_fps) {
     } else {
         prev_ns = now;                               // late: never accumulate a debt
     }
+}
+
+// Selected before the device is created. The bridge removes the native frame cap only
+// when both rendering paths are paced here. A standalone hook retains its local timer.
+static int pp_cpu_cap;
+
+int fnv_pp_claim_cpu_cap(void) {
+    pp_cpu_cap = (fnv_display_vsync && !fnv_display_vsync() && !fnv_lsfg_mode() &&
+                  fnv_display_max_fps) ? fnv_display_max_fps() : 0;
+    return pp_cpu_cap > 0;
+}
+
+static _Thread_local uint64_t pp_wait_begin, pp_wait_end;
+void fnv_pp_wait(void) {
+    if (fnv_frame_trace()) pp_wait_begin = trace_clock_ns(0);
+    if (pp_cpu_cap) pp_pace_cpu(pp_cpu_cap);
+    else if (fnv_lsfg_mode() >= 3) fnv_apple_fg_wait(pp_lsfg_ema_dt);
+    if (pp_wait_begin) pp_wait_end = trace_clock_ns(0);
 }
 
 // ---- Recorder (FNV_RECORD=<file.mov>, FNV_RECORD_SIZE=WxH) ------------------------------------
@@ -703,6 +726,24 @@ static id<MTLTexture> pp_run_cas_to(id<MTLDevice> dev, id<MTLCommandBuffer> cb, 
     return out_tex;
 }
 
+// Called once on the game startup thread, before the presenter exists.
+void fnv_post_process_prepare(void) {
+    int temporal = fnv_graphics_upscaler() == FNV_UPSCALER_TEMPORAL && fnv_display_scale_percent &&
+                   fnv_display_scale_percent() < 100;
+    int aa = temporal ? 0 : fnv_graphics_aa();
+    int cas = fnv_graphics_sharpness && fnv_graphics_sharpness() > 0;
+    if (!aa && !cas && !fnv_lsfg_mode() &&
+        !(fnv_graphics_upscaler() == FNV_UPSCALER_SPATIAL && fnv_display_scale_percent &&
+          fnv_display_scale_percent() < 100)) return;
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) return;
+    pp_reset_device(dev);
+    if (!pp_ensure_common(dev, MTLPixelFormatBGRA8Unorm)) return;
+    if (aa == 1) pp_smaa_ensure(dev);
+    if (aa == 2) pp_fxaa_ensure(dev);
+    if (cas) pp_cas_ensure(dev);
+}
+
 // ---- MetalFX Spatial ---------------------------------------------------------------------------
 // dst != nil lets MetalFX Spatial write straight into that texture (no intermediate, no blit);
 // the caller has to guarantee the texture is not framebufferOnly and carries
@@ -750,7 +791,18 @@ static id<MTLTexture> pp_run_metalfx_to(id<MTLDevice> dev, id<MTLCommandBuffer> 
 }
 
 // ---- Entry point called by mtld3d presenter thread ---------------------------------------------
-int fnv_mtld3d_present_hook(
+static void pp_trace_output(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
+                            uint64_t seq, int slot, int real, double started) {
+    if (!fnv_frame_trace()) return;
+    fnv_trace_gpu(cb, "present", seq, slot);
+    [drawable addPresentedHandler:^(id<MTLDrawable> shown) {
+        // A zero timestamp means the compositor did not display this drawable.
+        fprintf(stderr, "[mb-frame] display seq=%llu slot=%d real=%d start=%.9f shown=%.9f\n",
+                (unsigned long long)seq, slot, real, started, shown.presentedTime);
+    }];
+}
+
+static int pp_present(
     uint32_t phase,
     void *device_p,
     void *queue_p,
@@ -797,8 +849,16 @@ int fnv_mtld3d_present_hook(
                             break;
                         }
                     }
+                    double start = fnv_frame_trace() ? CACurrentMediaTime() : 0;
                     id<CAMetalDrawable> dExtra = [layer nextDrawable];
                     if (!dExtra) break;
+                    // Acquiring a drawable may itself have exhausted the slot. Keep the
+                    // next real frame ahead of any now-stale interpolated image.
+                    if (slot_ns && clock_gettime_nsec_np(CLOCK_UPTIME_RAW) - p1_start_ns +
+                            (slot_ns * 3ull) / 4ull > budget_ns) {
+                        shed = extraCount - i;
+                        break;
+                    }
                     id<MTLCommandBuffer> cbExtra = [queue commandBuffer];
                     if (!cbExtra) break;
                     if (fnv_apple_fg_encode_extra(cbExtra, i, dExtra.texture)) {
@@ -807,6 +867,7 @@ int fnv_mtld3d_present_hook(
                         } else {
                             [cbExtra presentDrawable:dExtra];
                         }
+                        pp_trace_output(cbExtra, dExtra, seq, i+1, 0, start);
                         [cbExtra commit];
                     }
                 }
@@ -821,6 +882,7 @@ int fnv_mtld3d_present_hook(
             uint32_t cur_gen = pp_p1_gen;
             os_unfair_lock_unlock(&pp_p1_lock);
             if (cur_gen != gen) return 0;
+            double start = fnv_frame_trace() ? CACurrentMediaTime() : 0;
             id<CAMetalDrawable> drawable2 = [layer nextDrawable];
             if (!drawable2) return 0;
             id<MTLCommandBuffer> cb2 = [queue commandBuffer];
@@ -831,6 +893,7 @@ int fnv_mtld3d_present_hook(
             } else {
                 [cb2 presentDrawable:drawable2];
             }
+            pp_trace_output(cb2, drawable2, seq, extraCount+1, 1, start);
             [cb2 commit];
             return 1;
         }
@@ -988,31 +1051,18 @@ int fnv_mtld3d_present_hook(
         // presentDrawable:afterMinimumDuration: + returning paced (2 or 4).
         int vsync_on = fnv_display_vsync ? fnv_display_vsync() : (getenv("FNV_NOVSYNC") ? 0 : 1);
         int max_fps = fnv_display_max_fps ? fnv_display_max_fps() : (getenv("FNV_NOVSYNC") ? 0 : 60);
-        int ref_hz = fnv_display_refresh(); if (ref_hz < 60) ref_hz = 60;
+        int ref_hz = fnv_display_refresh(); if (ref_hz <= 0) ref_hz = 60;
         double vsync_dur = (vsync_on && ref_hz > 0) ? (1.0 / (double)ref_hz) : 0.0;
         double cap_dur = (max_fps > 0) ? (1.0 / (double)max_fps) : 0.0;
         double min_dur = (cap_dur > vsync_dur) ? cap_dur : vsync_dur;
 
-        // When the cap lands exactly on a hardware cadence (60 / 80 / 120 Hz on a 60 / 120 / 240 Hz
-        // panel, i.e. ref_hz % fps == 0, or on a half-rate divisor such as 90 fps on 240 Hz), a
-        // duration of exactly 1/fps sits right on the VSync boundary and a little scheduling jitter
-        // makes the driver hold the drawable for a second scanout. Subtract a proportional margin
-        // (0.7 ms at 60 Hz, 0.58 ms at 120 Hz, 0.29 ms at 240 Hz) so those presents always land
-        // inside the intended frame.
-        //
-        // This is *not* gated on vsync_on: CoreAnimation's presentDrawable:afterMinimumDuration:
-        // still snaps to hardware vblanks on fixed-refresh and ProMotion panels even when
-        // displaySyncEnabled == NO, so a VSync Off + explicit FPS cap (e.g. 60 FPS on a 60 Hz panel)
-        // overshoots into a 2-VSync hold exactly the same way. A fixed 0.5 ms margin was also wrong
-        // for high refresh: it became a runaway small fraction of 8.33 ms at 120 Hz and 4.17 ms at
-        // 240 Hz, so the margin is now proportional to the slot.
+        // Match mtld3d's with_vsync_margin on a fixed-rate boundary. A generated
+        // series has its own shorter slots and needs the proportional safety margin.
         double present_dur = min_dur;
         if (ref_hz > 0 && min_dur > 0.002) {
-            int eff_fps = (max_fps > 0 && (!vsync_on || max_fps < ref_hz)) ? max_fps : ref_hz;
-            if (eff_fps > 0 && ((ref_hz % eff_fps) == 0 || ((2 * ref_hz) % eff_fps) == 0)) {
-                double margin = fmin(0.0007, min_dur * 0.07);
-                present_dur = (min_dur > margin) ? (min_dur - margin) : min_dur;
-            }
+            int rate = (max_fps > 0 && (!vsync_on || max_fps < ref_hz)) ? max_fps : ref_hz;
+            if (rate > 0 && (ref_hz % rate == 0 || (lsfg_on && (2 * ref_hz) % rate == 0)))
+                present_dur -= lsfg_on ? fmin(0.0007, min_dur * 0.07) : 0.0005;
         }
 
         // VSync Off + an explicit FPS cap: hold the cadence on the CPU with a precise deadline
@@ -1041,6 +1091,7 @@ int fnv_mtld3d_present_hook(
                                      (__bridge void *)drawable.texture, dispW, dispH, scale, ov_dt);
         };
 
+        if (lsfg_mode_now != 4 || overlay_visible) pp_multiplier = (FNVFrameMultiplier){0};
         if (lsfg_on && !overlay_visible) {
             uint64_t fnow = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
             if (pp_lsfg_last_ns && fnow > pp_lsfg_last_ns) {
@@ -1049,8 +1100,11 @@ int fnv_mtld3d_present_hook(
             }
             pp_lsfg_last_ns = fnow;
 
-            int lsfg_mode = fnv_lsfg_mode();
+            int lsfg_mode = lsfg_mode_now;
             int fg_mult = (lsfg_mode == 4) ? 4 : 2;
+            const char *auto_fg = getenv("FNV_FG_AUTO");
+            if (fg_mult == 4 && auto_fg && *auto_fg == '1')
+                fg_mult = fnv_auto_multiplier(&pp_multiplier, min_dur, pp_lsfg_ema_dt);
             double slot_dur = 0.0;
             if (min_dur > 0.0) {
                 // Paced path (VSync On, or VSync Off with an explicit FPS cap): each generated slot
@@ -1135,7 +1189,7 @@ int fnv_mtld3d_present_hook(
                     pp_blit(cb, fg.realTex, drawable.texture, 1);
                     drawOverlayIfNeeded();
                     double real_dur = (min_dur > 0.0 && slot_dur > 0.0)
-                        ? (slot_dur * (double)fg_mult) : present_dur;
+                        ? (slot_dur * (double)(fg.multiplier ? fg.multiplier : fg_mult)) : present_dur;
                     if (real_dur > 0.0) {
                         [cb presentDrawable:drawable afterMinimumDuration:real_dur];
                         return 2;
@@ -1205,7 +1259,7 @@ int fnv_mtld3d_present_hook(
         if (!rendered_to_drawable) pp_blit(cb, final_tex, drawable.texture, 1);
         drawOverlayIfNeeded();   // always onto drawable.texture, right before presenting
         if (cpu_paced) {
-            pp_pace_cpu(max_fps);
+            if (!pp_cpu_cap) pp_pace_cpu(max_fps);
             [cb presentDrawable:drawable];
             return 2;            // paced here, so mtld3d must not pace again
         }
@@ -1216,4 +1270,22 @@ int fnv_mtld3d_present_hook(
         [cb presentDrawable:drawable];
         return 1;
     }
+}
+
+int fnv_mtld3d_present_hook(uint32_t phase, void *device, void *queue, void *cb,
+                            void *layer, void *drawable, void *source, uint64_t seq, void *userdata) {
+    double start = !phase && fnv_frame_trace() ? CACurrentMediaTime() : 0;
+    if (start && pp_wait_begin) {
+        // Includes the queue lock and setup between nextDrawable and this hook.
+        fprintf(stderr, "[mb-frame] acquire seq=%llu end=%.9f wait_ms=%.5f acquire_ms=%.5f\n",
+                (unsigned long long)seq, start, (pp_wait_end-pp_wait_begin)/1e6,
+                (start - pp_wait_end/1e9)*1000);
+        pp_wait_begin = 0;
+    }
+    int rc = pp_present(phase, device, queue, cb, layer, drawable, source, seq, userdata);
+    // Even a declined hook uses this exact drawable and command buffer in mtld3d.
+    if (start && cb && drawable && source && device)
+        pp_trace_output((__bridge id<MTLCommandBuffer>)cb, (__bridge id<CAMetalDrawable>)drawable,
+                        seq, 0, rc != 3 && rc != 4, start);
+    return rc;
 }

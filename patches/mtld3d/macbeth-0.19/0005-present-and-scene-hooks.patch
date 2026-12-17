@@ -1,0 +1,129 @@
+diff --git a/Makefile b/Makefile
+index 73ea9c3d..29fba654 100644
+--- a/Makefile
++++ b/Makefile
+@@ -2705,6 +2705,7 @@ NATIVE_D3D_DYLIB = $(CURDIR)/$(NATIVE_D3D_DYLIB_REL)
+ # MacBeth host calls into: the present, scene and capture hooks, the temporal
+ # config and camera provider, and the getters a hook reads its frame through.
+ NATIVE_D3D_EXPORTS := _Direct3DCreate9 _Direct3DCreate9Ex _Direct3DCreate8 _mtld3d_set_lock_memory_source \
++	_mtld3d_set_present_wait_hook _mtld3d_set_scene_color_requirements \
+ 	_mtld3d_set_present_hook _mtld3d_set_scene_hook _mtld3d_set_depth_capture_enabled \
+ 	_mtld3d_set_scene_color_capture_enabled _mtld3d_set_temporal_config \
+ 	_mtld3d_set_camera_provider _mtld3d_get_scene_cas_active _mtld3d_get_present_depth \
+diff --git a/scripts/test-isolation.py b/scripts/test-isolation.py
+index 0e498108..152b86d4 100644
+--- a/scripts/test-isolation.py
++++ b/scripts/test-isolation.py
+@@ -24,6 +24,7 @@ NATIVE_EXPORTS = [
+     "_Direct3DCreate9", "_Direct3DCreate9Ex", "_Direct3DCreate8",
+     "_mtld3d_set_lock_memory_source",
+     # The MacBeth C hooks and the getters a hook reads its frame through.
++    "_mtld3d_set_present_wait_hook", "_mtld3d_set_scene_color_requirements",
+     "_mtld3d_set_present_hook", "_mtld3d_set_scene_hook",
+     "_mtld3d_set_depth_capture_enabled", "_mtld3d_set_scene_color_capture_enabled",
+     "_mtld3d_set_temporal_config", "_mtld3d_set_camera_provider",
+diff --git a/unix/unix/src/lib.rs b/unix/unix/src/lib.rs
+index 3b51ed21..0659d52d 100644
+--- a/unix/unix/src/lib.rs
++++ b/unix/unix/src/lib.rs
+@@ -21,7 +21,7 @@ pub use metal::{
+     PresentHookFn, PresentTemporalInfo, SceneHookFn, SceneHookInfo, current_present_depth,
+     current_present_scene_color, current_present_temporal_info, f64_to_u32_saturating,
+     load_scene_hook, retain_attached_view, run_on_main_thread, run_on_main_thread_async,
+-    scene_hook_registered, set_depth_capture_enabled, set_present_hook,
++    scene_hook_registered, set_depth_capture_enabled, set_present_hook, set_present_wait_hook,
+     set_scene_color_capture_enabled, set_scene_hook, view_pixels,
+ };
+
+diff --git a/unix/unix/src/metal.rs b/unix/unix/src/metal.rs
+index 2b762350..580c311d 100644
+--- a/unix/unix/src/metal.rs
++++ b/unix/unix/src/metal.rs
+@@ -54,7 +54,8 @@ pub use presenter::{
+     PresentHookFn, PresentTemporalInfo, SceneHookFn, SceneHookInfo, current_present_depth,
+     current_present_scene_color, current_present_temporal_info, depth_capture_enabled,
+     load_scene_hook, scene_hook_registered, set_depth_capture_enabled, set_present_hook,
+-    set_scene_color_capture_enabled, set_scene_hook, set_wait_policy, wait_for_present_idle,
++    set_present_wait_hook, set_scene_color_capture_enabled, set_scene_hook, set_wait_policy,
++    wait_for_present_idle,
+ };
+ pub use record::DeviceRecord;
+ pub use sampler::{create_sampler_state, destroy_sampler_state};
+diff --git a/unix/unix/src/metal/presenter.rs b/unix/unix/src/metal/presenter.rs
+index 9d6a9263..0e9eaf62 100644
+--- a/unix/unix/src/metal/presenter.rs
++++ b/unix/unix/src/metal/presenter.rs
+@@ -105,6 +105,27 @@ pub type PresentHookFn = unsafe extern "C" fn(
+ static PRESENT_HOOK_FN: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
+ static PRESENT_HOOK_USERDATA: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
+
++/// The native host installs one process-wide callback alongside its present hook.
++///
++/// It belongs to the host, independent of any device or view. Like the present
++/// hook, its code stays loaded for the lifetime of the process.
++static PRESENT_WAIT_FN: AtomicPtr<core::ffi::c_void> = AtomicPtr::new(core::ptr::null_mut());
++
++/// Register or clear the native host's wait before drawable acquisition.
++pub fn set_present_wait_hook(cb: Option<extern "C" fn()>) {
++    let ptr = cb.map_or(core::ptr::null_mut(), |f| f as *mut core::ffi::c_void);
++    PRESENT_WAIT_FN.store(ptr, Ordering::Release);
++}
++
++fn wait_for_host() {
++    let ptr = PRESENT_WAIT_FN.load(Ordering::Acquire);
++    if !ptr.is_null() {
++        // SAFETY: only set_present_wait_hook writes this slot, from a host function pointer.
++        let wait: extern "C" fn() = unsafe { core::mem::transmute(ptr) };
++        wait();
++    }
++}
++
+ /// Register or clear the optional host C present hook.
+ pub fn set_present_hook(cb: Option<PresentHookFn>, userdata: *mut core::ffi::c_void) {
+     PRESENT_HOOK_USERDATA.store(userdata, Ordering::Release);
+@@ -1562,6 +1583,8 @@ fn present_frame(record: &Arc<DeviceRecord>, queue: &ProtocolObject<dyn MTLComma
+         drop_front(state, seq);
+         return true;
+     };
++    // No queue lock or scarce drawable held during a host deadline or interpolation wait.
++    wait_for_host();
+     mtld3d_shared::crumb!("present:nextdraw", seq);
+     let mut drawable_wait_ns: u64 = 0;
+     let drawable = {
+diff --git a/windows/d3d9/src/platform/native.rs b/windows/d3d9/src/platform/native.rs
+index e517c65c..f90f3962 100644
+--- a/windows/d3d9/src/platform/native.rs
++++ b/windows/d3d9/src/platform/native.rs
+@@ -136,6 +136,12 @@ pub extern "system" fn set_present_hook(
+     mtld3d_unix::set_present_hook(cb, userdata);
+ }
+
++/// Register a host deadline wait before drawable acquisition, or clear it with null.
++#[unsafe(export_name = "mtld3d_set_present_wait_hook")]
++pub extern "system" fn set_present_wait_hook(cb: Option<extern "C" fn()>) {
++    mtld3d_unix::set_present_wait_hook(cb);
++}
++
+ /// `mtld3d_set_scene_hook`: register or clear an optional host C pre-HUD scene hook.
+ ///
+ /// Both halves follow the hook: the core side decides whether the device keeps
+@@ -164,8 +170,17 @@ pub extern "system" fn set_depth_capture_enabled(enabled: i32) {
+ /// default, where a frame's submit reads one atomic and does nothing else.
+ #[unsafe(export_name = "mtld3d_set_scene_color_capture_enabled")]
+ pub extern "system" fn set_scene_color_capture_enabled(enabled: i32) {
+-    mtld3d_core::temporal::set_scene_color_capture_enabled(enabled != 0);
+-    mtld3d_unix::set_scene_color_capture_enabled(enabled != 0);
++    set_scene_color_requirements(enabled, enabled);
++}
++
++/// Request a pre-HUD boundary independently of retaining the scene colour.
++///
++/// A colour copy also needs the boundary. A host that applies scene effects
++/// in place can request the boundary alone and skip the resolve and blit.
++#[unsafe(export_name = "mtld3d_set_scene_color_requirements")]
++pub extern "system" fn set_scene_color_requirements(boundary: i32, snapshot: i32) {
++    mtld3d_core::temporal::set_scene_color_capture_enabled(boundary != 0 || snapshot != 0);
++    mtld3d_unix::set_scene_color_capture_enabled(snapshot != 0);
+ }
+
+ /// Store the temporal upscaling config, or restore the defaults when `cfg` is null.

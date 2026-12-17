@@ -10,7 +10,7 @@
 static unsigned width = 1280, height = 720, client_width = 1280, client_height = 720;
 static unsigned output_width = 0, output_height = 0;
 static unsigned scale_percent = 100u; // requested render scale, 50..100
-static int display_refresh_hz = 60;
+static _Atomic int display_refresh_hz = 60;
 static int display_max_fps = 60;  // 0 = Unlocked, >0 = cap (60/80/90/120)
 static int display_vsync = 1;     // 0 = Off, 1 = On
 static float oblivion_world_fov = 0.0f; // 0 = off/keep INI, else 75..105 deg (runtime 3D world FOV)

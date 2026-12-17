@@ -2370,25 +2370,13 @@ static int fg_setup_locked(id<MTLDevice> dev, NSUInteger w, NSUInteger h, MTLPix
     return 1;
 }
 
-static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> cmd, id<MTLTexture> currTex,
-                                        id<MTLTexture> drawableTex, double interval,
-                                        const FNVAppleFGSceneData *scene) FG_API;
+// A dropped drawable or reset can separate a wait from its present. Never apply a
+// completed wait to another capture, epoch or presenter thread.
+static _Thread_local int fg_waited_epoch;
+static _Thread_local uint64_t fg_waited_seq;
 
-static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> cmd, id<MTLTexture> currTex,
-                                        id<MTLTexture> drawableTex, double interval,
-                                        const FNVAppleFGSceneData *scene) {
-    FNVAppleFGOutput out = { FNVAppleFGInactive, nil, 0 };
-    os_unfair_lock_lock(&g_lock);
-    fg_release_ext_locked();
-    if (!g_ready || g_dev != dev || g_w != currTex.width || g_h != currTex.height ||
-        g_drawable_fmt != drawableTex.pixelFormat) {
-        if (!fg_setup_locked(dev, currTex.width, currTex.height, drawableTex.pixelFormat)) {
-            os_unfair_lock_unlock(&g_lock);
-            return out;
-        }
-    }
-    int epoch = g_epoch;
-    uint64_t prev_seq = g_cap_seq;
+static void fg_wait_locked(double interval, uint64_t prev_seq, int epoch) FG_API;
+static void fg_wait_locked(double interval, uint64_t prev_seq, int epoch) {
     if (atomic_load(&g_engine_ok) && fg_now() >= atomic_load(&g_resume_at) && prev_seq > 0 &&
         !(g_res_valid && g_res_epoch == epoch && g_res_curr_seq == prev_seq && g_res_count > 0)) {
         // Wait long enough for a healthy async ANE/MetalFX pass (~5-8 ms at 4K) to land even when
@@ -2401,11 +2389,47 @@ static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> 
             os_unfair_lock_unlock(&g_lock);
             fg_wait_for_seq(prev_seq, epoch, wait_sec);
             os_unfair_lock_lock(&g_lock);
-            if (!g_ready || g_epoch != epoch) {
-                os_unfair_lock_unlock(&g_lock);
-                return out;
-            }
         }
+    }
+}
+
+void fnv_apple_fg_wait(double interval) {
+    if (@available(macOS 26.0, *)) {
+        os_unfair_lock_lock(&g_lock);
+        if (g_ready) {
+            fg_waited_epoch = g_epoch;
+            fg_waited_seq = g_cap_seq;
+            fg_wait_locked(interval, fg_waited_seq, fg_waited_epoch);
+        }
+        os_unfair_lock_unlock(&g_lock);
+    }
+}
+
+static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> cmd, id<MTLTexture> currTex,
+                                        id<MTLTexture> drawableTex, double interval,
+                                        const FNVAppleFGSceneData *scene) FG_API;
+
+static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> cmd, id<MTLTexture> currTex,
+                                        id<MTLTexture> drawableTex, double interval,
+                                        const FNVAppleFGSceneData *scene) {
+    FNVAppleFGOutput out = { FNVAppleFGInactive, nil, 0, 0 };
+    os_unfair_lock_lock(&g_lock);
+    fg_release_ext_locked();
+    if (!g_ready || g_dev != dev || g_w != currTex.width || g_h != currTex.height ||
+        g_drawable_fmt != drawableTex.pixelFormat) {
+        if (!fg_setup_locked(dev, currTex.width, currTex.height, drawableTex.pixelFormat)) {
+            os_unfair_lock_unlock(&g_lock);
+            return out;
+        }
+    }
+    int epoch = g_epoch;
+    uint64_t prev_seq = g_cap_seq;
+    if (fg_waited_epoch != epoch || fg_waited_seq != prev_seq)
+        fg_wait_locked(interval, prev_seq, epoch);
+    fg_waited_seq = 0;
+    if (!g_ready || g_epoch != epoch) {
+        os_unfair_lock_unlock(&g_lock);
+        return out;
     }
     g_frame_no++;
     uint64_t frame = g_frame_no;
@@ -2727,6 +2751,9 @@ static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> 
     for (int i = 0; i < 3; i++) {
         if (gen_yuv[i]) CVPixelBufferRelease(gen_yuv[i]);
     }
+    int active = atomic_load(&g_status_engine);
+    out.multiplier = have ? (res_count == 3 ? 4 : 2) :
+        (active == FG_ENGINE_METALFX ? 2 : atomic_load(&g_multiplier));
     os_unfair_lock_unlock(&g_lock);
     return out;
 }
@@ -2830,7 +2857,7 @@ FNVAppleFGOutput fnv_apple_fg_present(id<MTLDevice> dev, id<MTLCommandBuffer> cm
 FNVAppleFGOutput fnv_apple_fg_present_with_scene(id<MTLDevice> dev, id<MTLCommandBuffer> cmd, id<MTLTexture> currTex,
                                                  id<MTLTexture> drawableTex, double interval,
                                                  const FNVAppleFGSceneData *scene) {
-    FNVAppleFGOutput none = { FNVAppleFGInactive, nil, 0 };
+    FNVAppleFGOutput none = { FNVAppleFGInactive, nil, 0, 0 };
     if (!dev || !cmd || !currTex || !drawableTex) return none;
     if (!g_init_done) fg_init(dev);
     if (!g_supported) return none;
@@ -2914,6 +2941,8 @@ BOOL fnv_apple_fg_is_available(id<MTLDevice> dev) {
     return NO;
 }
 
+void fnv_apple_fg_wait(double interval) { (void)interval; }
+
 void fnv_apple_fg_set_multiplier(int multiplier) {
     (void)multiplier;
 }
@@ -2925,7 +2954,7 @@ void fnv_apple_fg_set_prefer_metalfx(int prefer) {
 FNVAppleFGOutput fnv_apple_fg_present(id<MTLDevice> dev, id<MTLCommandBuffer> cmd, id<MTLTexture> currTex,
                                       id<MTLTexture> drawableTex, double interval) {
     (void)dev; (void)cmd; (void)currTex; (void)drawableTex; (void)interval;
-    FNVAppleFGOutput none = { FNVAppleFGInactive, nil, 0 };
+    FNVAppleFGOutput none = { FNVAppleFGInactive, nil, 0, 0 };
     return none;
 }
 
@@ -2933,7 +2962,7 @@ FNVAppleFGOutput fnv_apple_fg_present_with_scene(id<MTLDevice> dev, id<MTLComman
                                                  id<MTLTexture> drawableTex, double interval,
                                                  const FNVAppleFGSceneData *scene) {
     (void)dev; (void)cmd; (void)currTex; (void)drawableTex; (void)interval; (void)scene;
-    FNVAppleFGOutput none = { FNVAppleFGInactive, nil, 0 };
+    FNVAppleFGOutput none = { FNVAppleFGInactive, nil, 0, 0 };
     return none;
 }
 

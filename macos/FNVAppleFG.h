@@ -38,6 +38,7 @@ typedef struct {
     __unsafe_unretained id<MTLTexture> realTex;
     // Number of additional generated frames waiting for phase 1 (0 for 2x, up to 2 for 4x).
     int extraGenCount;
+    int multiplier; // active engine, including 2x fallback, or zero while inactive
 } FNVAppleFGOutput;
 
 // YES when the native engines can be used on this device and macOS. Result is cached.
@@ -46,6 +47,8 @@ BOOL fnv_apple_fg_is_available(id<MTLDevice> dev);
 // Sets the target frame multiplier (2 or 4, default 2). Only the Neural Engine produces 4x;
 // MetalFX always falls back to 2x if the Neural Engine is unavailable.
 void fnv_apple_fg_set_multiplier(int multiplier);
+// Optional pre-drawable wait on the presenter thread. Older hosts wait inline.
+void fnv_apple_fg_wait(double interval);
 
 // When non-zero (mode 5: MetalFX Camera), prefer MetalFX Frame Interpolator over the Neural Engine
 // unless overridden by FNV_APPLE_FG_ENGINE.

@@ -67,6 +67,7 @@ int main(int argc, char **argv) {
                 destinationOrigin:MTLOriginMake(0, 0, 0)];
             [up endEncoding];
 
+            fnv_pp_wait();
             id<CAMetalDrawable> drawable = [layer nextDrawable];
             if (!drawable) { problems++; break; }
             int rc = fnv_mtld3d_present_hook(0, (__bridge void *)dev, (__bridge void *)queue,

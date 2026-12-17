@@ -10,6 +10,7 @@
 #import "FNVPad.h"
 #import "FNVLSFG.h"
 #include "FNVDisplay.h"
+#include "FNVPostProcess.h"
 #include <IOKit/graphics/IOGraphicsTypes.h>
 #ifndef FNV_PROBE
 #include "FNVNativeMedia.h"
@@ -1875,6 +1876,8 @@ static BOOL FNVNxmTargetsOtherGame(FNVNxmLink *link) {
     NSThread *thread = [[NSThread alloc] initWithBlock:^{
         @autoreleasepool {
             fnv_wait_active();
+            const char *renderer = getenv("FNV_RENDERER");
+            if (!renderer || strcasecmp(renderer, "legacy")) fnv_post_process_prepare();
             extern int fnv_run_game(int, char **);
             char *argv[] = {GAME_ARGV0, GAME_EXE_C, NULL};
             int rc = fnv_run_game(2, argv);
@@ -1937,6 +1940,11 @@ static BOOL FNVNxmTargetsOtherGame(FNVNxmLink *link) {
         [NSApp terminate:nil];
     }
 #endif
+}
+
+- (void)windowDidChangeScreen:(NSNotification *)notification {
+    if (notification.object == self.window)
+        fnv_display_set_refresh((int)self.window.screen.maximumFramesPerSecond);
 }
 
 - (void)windowDidBecomeKey:(NSNotification *)notification {

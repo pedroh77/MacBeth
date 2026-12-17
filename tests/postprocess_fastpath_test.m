@@ -151,13 +151,13 @@ static void test_chain(id<MTLDevice> dev, const char *name, Case c) {
 
 // VSync Off + an explicit cap must be paced on the CPU and return 2 (paced) so mtld3d does not pace
 // a second time. The measured inter-present interval has to track 1/fps closely.
-static void test_cpu_pacer(id<MTLDevice> dev, int fps, int frames) {
+static void test_cpu_pacer(id<MTLDevice> dev, int fps, int frames, int early, int aa) {
     char label[256];
     // A small surface: the pass chain must always finish well inside a 120 Hz slot, so what the
     // measurements see is the pacer and nothing else.
     const NSUInteger w = 320, h = 240;
     fnv_display_configure((unsigned)w, (unsigned)h);
-    fnv_graphics_configure(1, 1);            // SMAA: a real pass, so the hook never short-circuits
+    fnv_graphics_configure(0, aa);
     fnv_graphics_set_sharpness(0);
     fnv_display_set_vsync(0);                // VSync Off
     fnv_display_set_max_fps(fps);            // ...with an explicit cap
@@ -177,6 +177,7 @@ static void test_cpu_pacer(id<MTLDevice> dev, int fps, int frames) {
     id<MTLBuffer> staging = [dev newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
     id<MTLCommandQueue> q = [dev newCommandQueue];
 
+    if (early) check("early pacer owns cap", fnv_pp_claim_cpu_cap());
     const double step_ms = 1000.0 / (double)fps;
     double sum = 0.0, worst = 0.0;
     int all_paced = 1, samples = 0;
@@ -184,6 +185,7 @@ static void test_cpu_pacer(id<MTLDevice> dev, int fps, int frames) {
     for (int frame = 0; frame < frames; frame++) {
         update_texture(q, source, staging, frame);
         id<MTLCommandBuffer> cb = [q commandBuffer];
+        if (early) fnv_pp_wait();
         id<CAMetalDrawable> drawable = [layer nextDrawable];
         if (!drawable) break;
         int rc = fnv_mtld3d_present_hook(0, (__bridge void *)dev, (__bridge void *)q,
@@ -191,9 +193,10 @@ static void test_cpu_pacer(id<MTLDevice> dev, int fps, int frames) {
                                          (__bridge void *)drawable, (__bridge void *)source,
                                          (uint64_t)frame, NULL);
         uint64_t t = now_ns();
+        if (rc == 0) [cb presentDrawable:drawable]; // stand in for the native presenter
         [cb commit];
         [cb waitUntilCompleted];
-        if (rc != 2) all_paced = 0;
+        if (rc != (aa ? 2 : 0)) all_paced = 0;
         if (frame > 1 && prev) {                  // skip the pacer's two anchoring frames
             double ms = (double)(t - prev) / 1e6;
             sum += ms;
@@ -204,7 +207,8 @@ static void test_cpu_pacer(id<MTLDevice> dev, int fps, int frames) {
         if (frame + 1 < frames) [NSThread sleepForTimeInterval:1.0 / 500.0];
     }
     double avg = samples ? sum / (double)samples : 0.0;
-    snprintf(label, sizeof label, "VSync Off + %d FPS cap returns paced (2)", fps);
+    snprintf(label, sizeof label, "VSync Off + %d FPS cap returns %s", fps,
+             aa ? "paced (2)" : "native (0)");
     check(label, all_paced);
     snprintf(label, sizeof label, "VSync Off + %d FPS cap averages %.2f ms (want %.2f)", fps, avg, step_ms);
     check(label, samples >= frames - 4 && avg > step_ms * 0.90 && avg < step_ms * 1.10);
@@ -283,8 +287,11 @@ int main(void) {
         };
         for (size_t i = 0; i < sizeof cases / sizeof *cases; i++) test_chain(dev, names[i], cases[i]);
 
-        test_cpu_pacer(dev, 60, 24);
-        test_cpu_pacer(dev, 120, 32);
+        test_cpu_pacer(dev, 60, 24, 0, 1);
+        test_cpu_pacer(dev, 120, 32, 0, 1);
+        test_cpu_pacer(dev, 60, 24, 1, 1);
+        test_cpu_pacer(dev, 120, 32, 1, 1);
+        test_cpu_pacer(dev, 60, 24, 1, 0);
 
         fnv_lsfg_set_mode(0);
         fnv_lsfg_reset();
@@ -321,6 +328,7 @@ void fnv_scene_fx_reset(void) {}
 int macbeth_scene_camera_supported(void) { return 0; }
 int macbeth_scene_camera_consume_present(void *out) { (void)out; return 0; }
 BOOL fnv_apple_fg_is_available(id<MTLDevice> dev) { (void)dev; return NO; }
+void fnv_apple_fg_wait(double interval) { (void)interval; }
 void fnv_apple_fg_set_multiplier(int m) { (void)m; }
 void fnv_apple_fg_set_prefer_metalfx(int p) { (void)p; }
 void fnv_apple_fg_reset(void) {}

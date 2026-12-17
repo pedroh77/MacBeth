@@ -28,3 +28,20 @@ MACOSX_DEPLOYMENT_TARGET=14.0 make native-d3d
 MACOSX_DEPLOYMENT_TARGET=14.0 make test-native-d3d
 vtool -show-build windows/target/native/aarch64-apple-darwin/release/libd3d9.dylib | grep minos
 ```
+
+## Optional presenter hooks for MacBeth 0.19
+
+The newer MacBeth fork already contains the first four patches and additional
+scene hooks. In a clean checkout of that fork at
+`b89585dd15caf95b326605ca0cc3c1f37b9f63d0`, apply the separate patch with
+`git apply /path/to/MacBeth/patches/mtld3d/macbeth-0.19/0005-present-and-scene-hooks.patch`.
+Build with `MACOSX_DEPLOYMENT_TARGET=14.0 make native-d3d` and pass the resulting
+`windows/target/native/aarch64-apple-darwin/release/libd3d9.dylib` to
+`tools/build.py game --mtld3d-dylib` with the usual game arguments.
+
+The host discovers both new exports at runtime. The wait hook runs before
+drawable acquisition and outside the queue lock. The scene requirements
+hook separates the pre-HUD boundary from the colour snapshot used for frame
+generation. With older libraries the host paces unsynchronised capped frames
+at guest Present, waits for interpolation inline and retains the coupled
+scene capture. The published installer dependency is unchanged.

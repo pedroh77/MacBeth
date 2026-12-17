@@ -17,6 +17,7 @@
 #include "d3d9_mtld3d.h"
 #include "d3d9_backend.h"
 #include "FNVDisplay.h"
+#include "FNVFrameTrace.h"
 
 #define D3D_OK 0u
 #define D3DERR_NOTAVAILABLE 0x8876086Au
@@ -45,6 +46,9 @@ extern void fnv_mtld3d_scene_hook(void *, void *, void *, void *, void *, const 
 __attribute__((weak)) void fnv_mtld3d_scene_hook(void *d, void *cb, void *c, void *dz, void *fz,
                                                  const Mtld3dSceneHookInfo *i, void *ud) {
     (void)d; (void)cb; (void)c; (void)dz; (void)fz; (void)i; (void)ud;
+}
+__attribute__((weak)) void fnv_scene_fx_prepare(void *dev, unsigned samples) {
+    (void)dev; (void)samples;
 }
 extern int fnv_graphics_scene_fx_active(void) __attribute__((weak));
 __attribute__((weak)) int fnv_graphics_scene_fx_active(void) { return 0; }
@@ -117,6 +121,10 @@ static MtlD3DGetPresentTemporalInfoFn g_host_get_present_temporal_info;
 static MtlD3DSetSceneHookFn g_host_set_scene_hook;
 static int g_scene_hook_synced;    // 0 = cleared, 1 = registered
 static int g_scene_color_for_fg;   // 1 when Apple Frame Gen wants pre-HUD scene color
+static void (*g_host_color_requirements)(int boundary, int snapshot);
+static int g_wait_at_guest_present;
+__attribute__((weak)) int fnv_pp_claim_cpu_cap(void) { return 0; }
+__attribute__((weak)) void fnv_pp_wait(void) {}
 static int g_scene_color_sent = -1;// last value pushed to g_host_set_scene_color_capture (-1 = unsent)
 static int g_scene_camera_capture_needed;
 // God rays / screen-space contact shadows are the only consumers of the engine sun direction. Set from
@@ -197,7 +205,13 @@ static void configure_mtld3d_env(void) {
         "adapter.spoof=%s;shaderCache.dir=%s;log.dir=%s;color.hdr.enable=false;color.space=accurate;"
         "memory.pageboxPoolCapMB=64;memory.vbibRetentionCapMB=192",
         spoof, cache_dir, log_dir);
-    if (max_fps > 0 && n > 0 && (size_t)n < sizeof cfg)
+    // An explicit unsynced cap is paced once outside the present lock, including the
+    // native no-effects path. Sync and frame generation retain the backend cap.
+    g_wait_at_guest_present = max_fps > 0 && fnv_pp_claim_cpu_cap();
+    const char *latency = getenv("FNV_FRAME_LATENCY");
+    if (latency && (!strcmp(latency, "1") || !strcmp(latency, "2")) && n > 0 && (size_t)n < sizeof cfg)
+        n += snprintf(cfg + n, sizeof cfg - (size_t)n, ";present.maxFrameLatency=%s", latency);
+    if (max_fps > 0 && !g_wait_at_guest_present && n > 0 && (size_t)n < sizeof cfg)
         n += snprintf(cfg + n, sizeof cfg - (size_t)n, ";present.maxFps=%d", max_fps);
     if (headless && headless[0] && n > 0 && (size_t)n < sizeof cfg)
         n += snprintf(cfg + n, sizeof cfg - (size_t)n, ";debug.presentOccluded=true");
@@ -269,6 +283,12 @@ static int ensure_loaded(void) {
     MtlD3DSetPresentHookFn set_hook = (MtlD3DSetPresentHookFn)dlsym(g_dylib, "mtld3d_set_present_hook");
     if (set_hook && fnv_mtld3d_present_hook) {
         set_hook(fnv_mtld3d_present_hook, NULL);
+        typedef void (*SetWaitHook)(void (*wait)(void));
+        SetWaitHook set_wait = (SetWaitHook)dlsym(g_dylib, "mtld3d_set_present_wait_hook");
+        if (set_wait) {
+            set_wait(fnv_pp_wait);
+            g_wait_at_guest_present = 0;
+        }
         fprintf(stderr, "[mtld3d-bridge] registered post-process present hook\n");
     }
     const char *zc_env = getenv("FNV_MTLD3D_ZERO_COPY");
@@ -284,6 +304,7 @@ static int ensure_loaded(void) {
     }
     g_host_set_depth_capture = (MtlD3DSetDepthCaptureFn)dlsym(g_dylib, "mtld3d_set_depth_capture_enabled");
     g_host_get_present_depth = (MtlD3DGetPresentDepthFn)dlsym(g_dylib, "mtld3d_get_present_depth");
+    g_host_color_requirements = (void (*)(int, int))dlsym(g_dylib, "mtld3d_set_scene_color_requirements");
     g_host_set_scene_color_capture = (MtlD3DSetDepthCaptureFn)dlsym(g_dylib, "mtld3d_set_scene_color_capture_enabled");
     g_host_get_present_scene_color = (MtlD3DGetPresentDepthFn)dlsym(g_dylib, "mtld3d_get_present_scene_color");
     g_host_set_temporal_config = (MtlD3DSetTemporalConfigFn)dlsym(g_dylib, "mtld3d_set_temporal_config");
@@ -317,12 +338,12 @@ void *d3d9_mtld3d_get_present_depth(void) {
 // while leaving g_scene_camera_capture_needed off unless Apple FG actually needs the camera FIFO.
 static void sync_host_scene_color_capture(void) {
     if (!g_dylib || !g_host_set_scene_color_capture) return;
-    int want = (__atomic_load_n(&g_scene_color_for_fg, __ATOMIC_ACQUIRE) ||
-                __atomic_load_n(&g_scene_hook_synced, __ATOMIC_ACQUIRE)) ? 1 : 0;
-    int prev = __atomic_exchange_n(&g_scene_color_sent, want, __ATOMIC_ACQ_REL);
-    if (prev != want) {
-        g_host_set_scene_color_capture(want);
-    }
+    int copy = __atomic_load_n(&g_scene_color_for_fg, __ATOMIC_ACQUIRE);
+    int boundary = copy || __atomic_load_n(&g_scene_hook_synced, __ATOMIC_ACQUIRE);
+    int state = boundary | (copy << 1);
+    if (__atomic_exchange_n(&g_scene_color_sent, state, __ATOMIC_ACQ_REL) == state) return;
+    if (g_host_color_requirements) g_host_color_requirements(boundary, copy);
+    else g_host_set_scene_color_capture(boundary); // p4 and earlier couple both switches
 }
 
 void d3d9_mtld3d_set_scene_color_capture(int enabled) {
@@ -1055,6 +1076,8 @@ static void M_D3D_CreateDevice_common(CPU *c, int is_ex) {
         hr = ((Fn)host_vtbl(host)[16])(host, adapter, devtype, view, flags, &hpp, &out_dev);
     }
     if (hr >= 0 && out_dev) {
+        if (__atomic_load_n(&g_scene_hook_synced, __ATOMIC_ACQUIRE))
+            fnv_scene_fx_prepare(NULL, hpp.MultiSampleType);
         pp_host_to_guest(&hpp, pp_g, saved_hwnd);
         fnv_display_client(hpp.BackBufferWidth, hpp.BackBufferHeight);
         uint32_t gdev = wrap_host(out_dev, is_ex ? CLS_DEVEX : CLS_DEV);
@@ -1145,6 +1168,8 @@ static void M_Dev_Reset_common(CPU *c, int is_ex) {
         hr = ((Fn)host_vtbl(host)[16])(host, &hpp);
     }
     if (hr >= 0) {
+        if (__atomic_load_n(&g_scene_hook_synced, __ATOMIC_ACQUIRE))
+            fnv_scene_fx_prepare(NULL, hpp.MultiSampleType);
         pp_host_to_guest(&hpp, pp_g, saved_hwnd);
         fnv_display_client(hpp.BackBufferWidth, hpp.BackBufferHeight);
     }
@@ -1154,7 +1179,33 @@ static void M_Dev_Reset_common(CPU *c, int is_ex) {
 static void M_Dev_Reset(CPU *c)   { M_Dev_Reset_common(c, 0); }
 static void M_Dev_ResetEx(CPU *c) { M_Dev_Reset_common(c, 1); }
 
-static void after_present_hooks(void) {
+// Standalone bridge builds do not link DirectInput.
+__attribute__((weak)) uint64_t fnv_frame_take_input(void) { return 0; }
+
+static uint64_t before_present(uint32_t flags) {
+    // D3DPRESENT_DONOTWAIT must never sleep. Old libraries lack the early wait hook.
+    if (g_wait_at_guest_present && !(flags & 1u)) fnv_pp_wait();
+    if (!fnv_frame_trace()) return 0;
+    uint64_t poll = fnv_frame_take_input();
+    uint64_t begin = trace_clock_ns(0);
+    if (poll && poll <= begin)
+        fprintf(stderr, "[mb-frame] input frame=%llu time=%.9f begin=%.9f\n",
+                (unsigned long long)g_present_frames+1, poll/1e9, begin/1e9);
+    return trace_clock_ns(0);
+}
+
+static void after_present_hooks(uint64_t start) {
+    if (start) {
+        static _Thread_local uint64_t prev_end, prev_cpu;
+        uint64_t end = trace_clock_ns(0);
+        uint64_t cpu = trace_clock_ns(1);
+        if (prev_end)
+            fprintf(stderr, "[mb-frame] guest frame=%llu time=%.9f interval_ms=%.5f cpu_ms=%.5f present_ms=%.5f\n",
+                    (unsigned long long)g_present_frames+1, end/1e9, (end-prev_end)/1e6,
+                    (cpu-prev_cpu)/1e6, (end-start)/1e6);
+        prev_end = end;
+        prev_cpu = cpu;
+    }
     g_present_frames++;
     if (g_present_frames == 1 || g_present_frames == 60 || (g_present_frames % 300) == 0) {
         fprintf(stderr, "[mtld3d-bridge] frame=%llu\n", (unsigned long long)g_present_frames);
@@ -1181,8 +1232,9 @@ static void M_Dev_Present(CPU *c) {
     if (__atomic_load_n(&g_scene_sun_capture_needed, __ATOMIC_ACQUIRE))
         macbeth_scene_sun_capture_present();
     typedef int32_t (*Fn)(void *, const void *, const void *, void *, const void *);
+    uint64_t start = before_present(0);
     int32_t hr = ((Fn)host_vtbl(host)[17])(host, sr ? MEM + sr : NULL, dr ? MEM + dr : NULL, NULL, NULL);
-    after_present_hooks();
+    after_present_hooks(start);
     RET(c, (uint32_t)hr, 5);
 }
 
@@ -1195,8 +1247,9 @@ static void M_Dev_PresentEx(CPU *c) {
     if (__atomic_load_n(&g_scene_sun_capture_needed, __ATOMIC_ACQUIRE))
         macbeth_scene_sun_capture_present();
     typedef int32_t (*Fn)(void *, const void *, const void *, void *, const void *, uint32_t);
+    uint64_t start = before_present(flags);
     int32_t hr = ((Fn)host_vtbl(host)[121])(host, sr ? MEM + sr : NULL, dr ? MEM + dr : NULL, NULL, NULL, flags);
-    after_present_hooks();
+    after_present_hooks(start);
     RET(c, (uint32_t)hr, 6);
 }
 
@@ -1209,8 +1262,9 @@ static void M_Swap_Present(CPU *c) {
     if (__atomic_load_n(&g_scene_sun_capture_needed, __ATOMIC_ACQUIRE))
         macbeth_scene_sun_capture_present();
     typedef int32_t (*Fn)(void *, const void *, const void *, void *, const void *, uint32_t);
+    uint64_t start = before_present(flags);
     int32_t hr = ((Fn)host_vtbl(host)[3])(host, sr ? MEM + sr : NULL, dr ? MEM + dr : NULL, NULL, NULL, flags);
-    after_present_hooks();
+    after_present_hooks(start);
     RET(c, (uint32_t)hr, 6);
 }
 

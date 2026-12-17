@@ -1,6 +1,10 @@
 #pragma once
 #include <stdint.h>
 
+void fnv_post_process_prepare(void);
+int fnv_pp_claim_cpu_cap(void);
+void fnv_pp_wait(void);
+
 // Optional C present hook registered with mtld3d_set_present_hook.
 // Phase 0 (pre-commit):
 //   0 -> declined (no post-processing active; fall back to mtld3d native present)
