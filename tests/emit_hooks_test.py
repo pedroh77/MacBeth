@@ -4,6 +4,7 @@ Covers the hooks.txt dialect translation (R_EAX / c->ecx / rd32 / goto L_<hex> /
 promotion so SAVE_REGS spills every register for the hook, TU-scoped #include "fme_hook_rt.h",
 and fail-closed behaviour for unknown hook addresses and cross-function gotos.
 """
+import atexit
 import json
 import re
 import subprocess
@@ -16,6 +17,11 @@ ROOT = Path(__file__).resolve().parents[1]
 EMIT = ROOT / "tools/translate/emit.py"
 
 GATE = "host_fme_hooks_enabled"
+
+# Every mkdtemp() below goes inside SCRATCH, which is removed when the script exits, also when a
+# failed assert stops it part-way.
+SCRATCH = tempfile.TemporaryDirectory(prefix="fnv-emit-hooks-")
+atexit.register(SCRATCH.cleanup)
 
 
 def insn(a, length, mnemonic, ops):
@@ -41,7 +47,7 @@ def run_emit(fns, hooks=None, hooks_paths=(), gate=None, expect_fail=False):
     """Emit a JSONL of functions; return (outdir text by name, completed process).
 
     `hooks` is inline hooks.txt text, `hooks_paths` real hook files (each gets its own --hooks)."""
-    tmp = Path(tempfile.mkdtemp(prefix="fnv-emit-hooks-"))
+    tmp = Path(tempfile.mkdtemp(prefix="fnv-emit-hooks-", dir=SCRATCH.name))
     jsonl = tmp / "test.jsonl"
     jsonl.write_text("\n".join(json.dumps(f) for f in fns) + "\n")
     cmd = [sys.executable, str(EMIT), str(jsonl), str(tmp / "out")]
@@ -69,7 +75,7 @@ def run_emit(fns, hooks=None, hooks_paths=(), gate=None, expect_fail=False):
 
 def check_compiles(tus, extra_dirs=()):
     """clang -fsyntax-only the emitted TUs against the real runtime headers."""
-    tmp = Path(tempfile.mkdtemp(prefix="fnv-emit-hooks-cc-"))
+    tmp = Path(tempfile.mkdtemp(prefix="fnv-emit-hooks-cc-", dir=SCRATCH.name))
     cmd_base = [*COMPILER, *PLATFORM_FLAGS, "-O1", "-I", str(ROOT / "upstream/recomp")]
     for d in extra_dirs:
         cmd_base += ["-I", str(d)]
@@ -217,7 +223,7 @@ multi_fn = {
         insn(0x00406011, 1, "RET", ret(0x00406011)),
     ],
 }
-tmp = Path(tempfile.mkdtemp(prefix="fnv-emit-hooks-multi-"))
+tmp = Path(tempfile.mkdtemp(prefix="fnv-emit-hooks-multi-", dir=SCRATCH.name))
 jsonl = tmp / "test.jsonl"
 jsonl.write_text(json.dumps(multi_fn) + "\n")
 extra = tmp / "extra.json"
@@ -283,7 +289,7 @@ check_compiles(tus)
 
 # --- 10) malformed hooks.txt lines fail closed ------------------------------------------------
 for bad in ("0x401000\n", "zzz R_EAX = 1;\n"):
-    tmp = Path(tempfile.mkdtemp(prefix="fnv-emit-hooks-bad-"))
+    tmp = Path(tempfile.mkdtemp(prefix="fnv-emit-hooks-bad-", dir=SCRATCH.name))
     jsonl = tmp / "test.jsonl"
     jsonl.write_text(json.dumps(entry_fn) + "\n")
     hook_file = tmp / "hooks.txt"
