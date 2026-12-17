@@ -6,7 +6,7 @@ on:
       release_tag:
         description: 'GitHub Release tag for libmtld3d-macos-arm64.dylib'
         required: false
-        default: 'mtld3d-v0.19.0-p2'
+        default: 'mtld3d-v0.19.0-p5'
   push:
     branches: [main]
     paths:
@@ -19,8 +19,8 @@ permissions:
 env:
   MTLD3D_REPO: https://github.com/pedroh77/mtld3d.git
   MTLD3D_BRANCH: feat/macbeth-v0.19.0
-  MTLD3D_COMMIT: d3e2c81d281c261df44abc564621cf27a16ad2f3
-  DEFAULT_RELEASE_TAG: mtld3d-v0.19.0-p2
+  MTLD3D_COMMIT: 1696513800558645ac743afe8a650f839154b074
+  DEFAULT_RELEASE_TAG: mtld3d-v0.19.0-p5
   # mtld3d's Cargo config pins 26.0 for the Wine .so; the native dylib does not
   # need Wine, and the port supports macOS 14, so build with a 14.0 floor.
   MACOSX_DEPLOYMENT_TARGET: '14.0'
@@ -64,8 +64,10 @@ jobs:
           nm -gU "${DYLIB}" | grep -q "_Direct3DCreate9$"
           nm -gU "${DYLIB}" | grep -q "_Direct3DCreate9Ex$"
           nm -gU "${DYLIB}" | grep -q "_mtld3d_set_present_hook$"
+          nm -gU "${DYLIB}" | grep -q "_mtld3d_set_present_wait_hook$"
           nm -gU "${DYLIB}" | grep -q "_mtld3d_set_scene_hook$"
           nm -gU "${DYLIB}" | grep -q "_mtld3d_set_scene_color_capture_enabled$"
+          nm -gU "${DYLIB}" | grep -q "_mtld3d_set_scene_color_requirements$"
           nm -gU "${DYLIB}" | grep -q "_mtld3d_get_present_scene_color$"
           nm -gU "${DYLIB}" | grep -q "_mtld3d_get_present_temporal_info$"
           vtool -show-build "${DYLIB}" | grep -q "minos 14.0"
@@ -104,6 +106,6 @@ jobs:
             gh release create "${TAG}" \
               dist/libmtld3d-macos-arm64.dylib \
               dist/libmtld3d-macos-arm64.dylib.sha256 \
-              --title "mtld3d v0.19.0-p2 (MacBeth patch series rebased onto upstream v0.19.0)" \
+              --title "mtld3d v0.19.0-p5 (MacBeth patch series: present wait hook, split scene color, scaled depth fix)" \
               --notes "${NOTES}"
           fi
