@@ -5,6 +5,7 @@
 #include <sched.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <stdatomic.h>
 #include <time.h>
 #include <unistd.h>
 #include "shims.h"
@@ -91,7 +92,15 @@ static unsigned diagnostic_count;
 static pthread_mutex_t diagnostic_lock = PTHREAD_MUTEX_INITIALIZER;
 static _Thread_local SyncDiag *my_diagnostic;
 static _Thread_local unsigned diagnostic_calls;
-static int diagnostic_enabled(void) { return getenv("FNV_TRACE_SYNC") != NULL; }
+static _Atomic int diagnostic_state_cache;
+static int diagnostic_enabled(void) {
+    int state = atomic_load_explicit(&diagnostic_state_cache, memory_order_relaxed);
+    if (__builtin_expect(state == 0, 0)) {
+        state = getenv("FNV_TRACE_SYNC") != NULL ? 2 : 1;
+        atomic_store_explicit(&diagnostic_state_cache, state, memory_order_relaxed);
+    }
+    return state == 2;
+}
 static void diagnostic_state(CPU *c, const char *state, uint32_t object) {
     if (!diagnostic_enabled()) return;
     pthread_mutex_lock(&diagnostic_lock);
@@ -111,6 +120,7 @@ static void diagnostic_state(CPU *c, const char *state, uint32_t object) {
     pthread_mutex_unlock(&diagnostic_lock);
 }
 void host_sync_boundary(CPU *c) {
+    if (__builtin_expect(!diagnostic_enabled(), 1)) return;
     if (!(++diagnostic_calls & 8191)) diagnostic_state(c,"api-progress",0);
 }
 void host_sync_diagnostics(CPU *c) {

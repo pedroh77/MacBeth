@@ -1183,29 +1183,32 @@ static void rt_skyrim_default_heap_patch(CPU *c) {
 #endif
 
 void rt_call(CPU *c, uint32_t a) {
-    if (__builtin_expect(fme_macbeth_is_hostfn(a), 0)) { fme_macbeth_hostfn_call(c, a); return; }
+    if (__builtin_expect(a >= 0xFEE00000u, 0)) {
+        if (__builtin_expect(fme_macbeth_is_hostfn(a), 0)) { fme_macbeth_hostfn_call(c, a); return; }
+        if (a < 0xFEE10000u) {
+#ifdef FNV_GAME_OBLIVION
+            {
+                uint32_t esp = (uint32_t)LD(c->r + 16, 4);
+                if ((uint32_t)LDM(esp, 4) == 0x0040D8A5u) {
+                    if (rt_tickfix_enabled()) rt_oblivion_tickfix_update();
+                    rt_oblivion_fov_update(c);
+                }
+            }
+#endif
+            // Fallout 3 / FNV gate their Tick Fix from Present() (rt_fallout_tickfix_present), so the hot
+            // import path stays completely free of discovery / timer work.
+            rt_import_call(c, a);
+            return;
+        }
+        if (a >= 0xFEE20000u && a < 0xFEE30000u) { rt_script_call(c, a); return; }
+    }
 #ifdef FNV_GAME_SKYRIM
     if (__builtin_expect(a == 0x00a4de80u, 0)) rt_skyrim_default_heap_patch(c);
 #endif
-    if (a >= 0xFEE00000u && a < 0xFEE10000u) {
-#ifdef FNV_GAME_OBLIVION
-        {
-            uint32_t esp = (uint32_t)LD(c->r + 16, 4);
-            if ((uint32_t)LDM(esp, 4) == 0x0040D8A5u) {
-                if (rt_tickfix_enabled()) rt_oblivion_tickfix_update();
-                rt_oblivion_fov_update(c);
-            }
-        }
-#endif
-        // Fallout 3 / FNV gate their Tick Fix from Present() (rt_fallout_tickfix_present), so the hot
-        // import path stays completely free of discovery / timer work.
-        rt_import_call(c, a);
-        return;
-    }
-    if (a >= 0xFEE20000u && a < 0xFEE30000u) { rt_script_call(c, a); return; }
 
 #if !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_OBLIVION)
-    if (__builtin_expect(a == 0x7664d0u || a == 0x766430u || a == 0x7664a0u || a == 0x766510u || a == 0x767660u, 0) && rt_trace_voice()) {
+    if (__builtin_expect(rt_trace_voice(), 0) &&
+        __builtin_expect(a == 0x7664d0u || a == 0x766430u || a == 0x7664a0u || a == 0x766510u || a == 0x767660u, 0)) {
         uint32_t esp = (uint32_t)LD(c->r + 16, 4);
         if (a == 0x767660u) {
             uint32_t actor = (uint32_t)LD(c->r + 4, 4);
