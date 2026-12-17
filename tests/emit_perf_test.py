@@ -174,18 +174,19 @@ assert not re.search(r"\bf[A-Z]{2}\b", em.macro("LOAD_ENTRY")), em.macro("LOAD_E
 # ... and it never declares a flag local
 assert "uint8_t f" not in em.text.split("/* flag_zf */")[0], em.text
 
-# exactly one entry load of ZF, and one store in each of SAVE_REGS / SAVE_ALL: no doubling
+# ZF is overwritten before it is read, so it is absent from LOAD_ENTRY but retained in LOAD_REGS.
+# There is one store in each of SAVE_REGS / SAVE_ALL: no doubled boundary traffic.
 zf_fn = em.text.split("/* flag_zf */")[1].split("/* flag_cf */")[0]
 assert zf_fn.count("#define LOAD_ENTRY {") == 1 and zf_fn.count("#define LOAD_REGS {") == 1
 load_entry = re.search(r"#define LOAD_ENTRY \{(.*)\}", zf_fn).group(1)
 load_regs = re.search(r"#define LOAD_REGS \{(.*)\}", zf_fn).group(1)
-assert load_entry == load_regs, "LOAD_ENTRY must be exactly LOAD_REGS (the old emitter loaded twice)"
-assert load_entry.count("fZF=R[518];") == 1, load_entry
+assert "fZF=R[518];" not in load_entry, load_entry
+assert load_regs.count("fZF=R[518];") == 1, load_regs
 for mname in ("SAVE_REGS", "SAVE_ALL"):
     body = re.search(r"#define " + mname + r" \{(.*)\}", zf_fn).group(1)
     assert body.count("R[518]=fZF;") == 1, f"{mname} stores ZF {body.count('R[518]=fZF;')} times: {body}"
     assert body.count("R[5") == 1, f"{mname} spills more than one flag: {body}"
-# no inline flag store anywhere: the RETURN epilogue is just X87_RET;SAVE_REGS;return;
+# no inline flag store anywhere: the RETURN epilogue uses its specialized save-site macro
 assert zf_fn.count("R[518]=fZF;") == 2, "ZF must only be stored by SAVE_REGS/SAVE_ALL macros"
 assert zf_fn.count("X87_RET;SAVE_REGS;return;") == 1
 
@@ -201,8 +202,10 @@ for body in (re.search(r"#define SAVE_REGS \{(.*)\}", two_fn).group(1),
              re.search(r"#define SAVE_ALL \{(.*)\}", two_fn).group(1)):
     assert body.count("R[512]=fCF;") == 1 and body.count("R[523]=fOF;") == 1, body
     assert body.count("R[5") == 2, f"expected exactly CF+OF, got {body}"
-# the CALL site no longer spills/reloads flags inline (SAVE_REGS/LOAD_REGS do it)
-assert "SAVE_REGS;g_401000(c);LOAD_REGS;" in two_fn, two_fn
+# this callee neither reads nor writes the caller's flags, so no flag traffic crosses this site
+call_site = two_fn.split("L_404002:")[1].split("L_404007:")[0]
+assert "R[512]=fCF;" not in call_site and "R[523]=fOF;" not in call_site, call_site
+assert "fCF=R[512];" not in call_site and "fOF=R[523];" not in call_site, call_site
 
 # ---- run time: flags really survive the boundaries -------------------------------------------
 harness = r"""

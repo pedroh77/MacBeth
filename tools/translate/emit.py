@@ -108,10 +108,7 @@ import flaglive  # noqa: E402
 
 
 class FnEmitter:
-    # flaglive results. The emitter no longer needs them to decide what to spill (a function
-    # spills exactly the flags it reads or writes, at every boundary, see emit()), but they stay
-    # computed and available for diagnostics and for tools that inspect the analysis.
-    consumers, producers, reload = {}, {}, {}   # flag liveness (flaglive.py)
+    reg_liveness = {}   # whole-program cache masks and per-call-site plans (flaglive.py)
     primary_entries = set()  # primary guest function entries from input JSONL
     entries = set()     # every guest function entry being emitted (filled by main)
     extras = {}         # function entry -> [secondary entry addresses] (FixEntries.java)
@@ -120,6 +117,7 @@ class FnEmitter:
     hooks = {}          # guest address -> [C body] from --hooks hooks.txt files
     hook_gate = None    # --hook-gate: C expression guarding every emitted hook
     hooked = set()      # hook addresses emitted inside a translation unit
+    liveness_stats = [0, 0, 0, 0, 0]  # sites, saved, loaded, baseline saves, baseline loads
 
     def __init__(self, fn):
         self.fn = fn
@@ -143,6 +141,7 @@ class FnEmitter:
         # MMX (8-byte views of the x87 registers) would alias the double representation
         self.no_st = any(v and v[0] == "register" and 4352 <= v[1] < 4480 and v[2] != 10
                          for i in fn["insns"] for o in i["ops"] for v in ([o[1]] if o[1] else []) + o[2])
+        self.analysis = self.reg_liveness.get(fn["entry"], {})
 
     @staticmethod
     def layout_uniques(fn):
@@ -279,17 +278,16 @@ class FnEmitter:
         raise Unsupported(f"write space {sp}")
 
     # register spill / reload around anything that can observe c->r
-    def save(self):
-        # always: a register written later in a loop can reach an earlier call site via a back edge;
-        # the macro is defined after the body and is empty when nothing is written
-        return "SAVE_REGS;"
+    def save(self, site=None):
+        # A site marker is replaced after emission, once the cached local mask is known.
+        return f"SAVE_SITE_{hx(site)};" if site is not None else "SAVE_REGS;"
 
-    def load_stmt(self):
-        return "LOAD_REGS;"
+    def load_stmt(self, site=None):
+        return f"LOAD_SITE_{hx(site)};" if site is not None else "LOAD_REGS;"
 
-    def save_all(self):
+    def save_all(self, site=None):
         # a jump (not a call) into other code: the x87 stack may be deep there, so carry all of it
-        return "SAVE_ALL;"
+        return f"SAVE_ALL_SITE_{hx(site)};" if site is not None else "SAVE_ALL;"
 
     # ---- declarative hooks (hooks.txt) ---------------------------------------------------------
     def translate_hook(self, body):
@@ -648,7 +646,7 @@ class FnEmitter:
                 lab = self.plabel(a, idx + rel, len(insn["ops"]))
             else:
                 if tgt[1] not in self.addrs:
-                    tail = f"{{{self.save_all()}{self.tail_call_raw(tgt[1])}}}"
+                    tail = f"{{{self.save_all(a)}{self.tail_call_raw(tgt[1])}}}"
                     return tail if opc == "BRANCH" else f"if({cond}&1){tail}"
                 lab = f"L_{hx(tgt[1])}"
             g = f"{{RT_BRANCH(0x{hx(a)}u);goto {lab};}}"
@@ -657,16 +655,16 @@ class FnEmitter:
             v = self.rd(ins[0])
             cases = "".join(f"case 0x{hx(t)}u:goto L_{hx(t)};" for t in insn.get("targets", []) if t in self.addrs)
             return (f"RT_BRANCH(0x{hx(a)}u);"
-                    f"switch((uint32_t){v}){{{cases}default:{self.save_all()}rt_call(c,(uint32_t){v});return;}}")
+                    f"switch((uint32_t){v}){{{cases}default:{self.save_all(a)}rt_call(c,(uint32_t){v});return;}}")
         if opc == "RETURN":
-            return f"X87CHK(0x{hx(a)}u,1);X87_RET;{self.save()}return;"
+            return f"X87CHK(0x{hx(a)}u,1);X87_RET;{self.save(a)}return;"
         if opc == "CALL":
             t = ins[0][1]
-            # SAVE_REGS already stores every flag this function writes, LOAD_REGS reloads every
-            # flag it reads: no per-call-site flag traffic is needed any more.
-            return (f"X87CHK(0x{hx(a)}u,2);{{X87_PRE;{self.save()}{self.call_raw(t)}{self.load_stmt()}X87_POST;}}")
+            return (f"X87CHK(0x{hx(a)}u,2);{{X87_PRE;{self.save(a)}{self.call_raw(t)}"
+                    f"{self.load_stmt(a)}X87_POST;}}")
         if opc == "CALLIND":
-            return (f"{{uint32_t _t=(uint32_t){self.rd(ins[0])};X87_PRE;{self.save()}rt_call(c,_t);{self.load_stmt()}X87_POST;"
+            return (f"{{uint32_t _t=(uint32_t){self.rd(ins[0])};X87_PRE;{self.save(a)}rt_call(c,_t);"
+                    f"{self.load_stmt(a)}X87_POST;"
                     f"}}")
         if opc == "CALLOTHER":
             return self.callother(insn, out, ins)
@@ -780,7 +778,7 @@ class FnEmitter:
             # rt_cpuid advertises no AVX/AVX2/AVX-512, so ISA-dispatched AVX2/AVX-512 branches in
             # MSVC 2019+ CRT helpers (e.g. _ftoui3, strlen/memchr) are unreachable at runtime. Emit a
             # runtime trap rather than rejecting the whole function to Unicorn fallback.
-            return f"SAVE_REGS;rt_trap(c,TRAP_UNSUPPORTED,0x{hx(insn['a'])}u);"
+            return f"{self.save(insn['a'])}rt_trap(c,TRAP_UNSUPPORTED,0x{hx(insn['a'])}u);"
         e = simple.get(name)
         if e is None or out is None:
             raise Unsupported(f"callother {name}")
@@ -814,7 +812,7 @@ class FnEmitter:
             mn = insn["m"].split()[0].upper()
             if mn == "CPUID":
                 self.gw.update(["eax", "ebx", "ecx", "edx"]); self.gr.add("eax")
-                opl, insn = [f"SAVE_REGS;rt_cpuid(c);LOAD_REGS;"], dict(insn, ops=[["COPY", None, []]])
+                opl, insn = [f"{self.save(a)}rt_cpuid(c);{self.load_stmt(a)}"], dict(insn, ops=[["COPY", None, []]])
             elif mn == "FXAM":
                 # Ghidra's approximate model treats infinity as finite and loses -0's
                 # sign. Intel SDM FXAM classifies values, rather than comparing to zero.
@@ -835,7 +833,7 @@ class FnEmitter:
             elif mn == "INT3" or insn["m"].upper() == "INT 0X29":
                 # INT3 (breakpoint) and INT 0x29 (Windows __fastfail in MSVC 2012+ CRT, e.g.
                 # __report_gsfailure inlined into __security_check_cookie) are non-returning traps.
-                opl, insn = [f"SAVE_REGS;rt_trap(c,TRAP_INT3,0x{hx(a)}u);"], dict(insn, ops=[["RETURN", None, []]])
+                opl, insn = [f"{self.save(a)}rt_trap(c,TRAP_INT3,0x{hx(a)}u);"], dict(insn, ops=[["RETURN", None, []]])
             else:
                 plan = self.lock_plan(insn)
                 opl = (self.lock_ops(insn, plan) if plan is not None
@@ -865,39 +863,121 @@ class FnEmitter:
                 if nxt in self.addrs:
                     body.append(f"  goto L_{hx(nxt)};")
                 else:
-                    body.append(f"  {self.save_all()}{self.tail_call_raw(nxt)}")
-        # cached-register declarations, loads and the SAVE/LOAD macros for this function
-        # Dynamic targets and secondary entries invalidate a direct-call-only ABI liveness
-        # assumption, so every flag this function *touches* (reads or writes) is carried across
-        # every native execution boundary by SAVE_REGS/SAVE_ALL and reloaded by LOAD_REGS.
-        # Flags the function never touches stay in c->r untouched: nothing to spill. Loading the
-        # live-in set once is enough — the old code loaded all seven twice (once in LOAD_ENTRY and
-        # again as entry_flags) and spilled all seven at every call/return.
+                    body.append(f"  {self.save_all(a)}{self.tail_call_raw(nxt)}")
+        # Cached locals are initialized, then entry liveness and local writes select their initial
+        # values. Calls use the whole-program per-site masks; return macros commit local writes.
         used = [g for g in GPR_NAMES if g in self.gr or g in self.gw]
         flags = [(o, nm) for o, nm in FLAG_OFFS.items() if nm in self.gr or nm in self.gw]
-        load = "".join(f"{g}=(uint32_t)LDV(R+{4 * GPR_NAMES.index(g)},4);" for g in used)
-        save = "".join(f"STV(R+{4 * GPR_NAMES.index(g)},{g},4);" for g in GPR_NAMES if g in self.gw)
-        load += "".join(f"{nm}=R[{o}];" for o, nm in flags)
-        save += "".join(f"R[{o}]={nm};" for o, nm in flags if nm in self.gw)
         sts = [(o, nm) for o, nm in ST_OFFS.items() if nm in self.gr or nm in self.gw]
-        # x87 ABI: the FPU stack is empty at every call and return except ST0 (float return value) and
-        # ST0/ST1 (arguments of the CRT _CIpow-style helpers), so only those two cross a call boundary;
-        # ST2..ST7 stay locals. Ghidra models FLD/FSTP as shifting all eight registers, so without this
-        # every x87 function spilled and reloaded all eight doubles around every call.
-        live = ("st0", "st1") if X87_ABI else tuple(ST_NAMES)
-        gpr_load, gpr_save = load, save
-        load = gpr_load + "".join(f"{nm}=LDF(R+{o});" for o, nm in sts if nm in live)
-        save = gpr_save + "".join(f"STF(R+{o},{nm});" for o, nm in ST_OFFS.items() if nm in self.gw and nm in live)
-        save_all = gpr_save + "".join(f"STF(R+{o},{nm});" for o, nm in ST_OFFS.items() if nm in self.gw)
+        name_bits = {g: 1 << i for i, g in enumerate(GPR_NAMES)}
+        name_bits.update({nm: flaglive.FLAG_BITS[o] for o, nm in FLAG_OFFS.items()})
+        name_bits.update({nm: flaglive.ST_BITS[o] for o, nm in ST_OFFS.items()})
+        local_mask = 0
+        for nm in self.gr | self.gw:
+            local_mask |= name_bits.get(nm, 0)
+        write_mask = 0
+        for nm in self.gw:
+            write_mask |= name_bits.get(nm, 0)
+        if not self.analysis.get("opaque"):
+            summarized = 0
+            for row in self.analysis.get("rows", ()):
+                summarized |= row["use"] | row["may_def"]
+            missing = local_mask & ~summarized
+            if missing:
+                raise AssertionError(
+                    f"cache-liveness summary missed mask 0x{missing:x} in function 0x{hx(e0)}")
+        cached_mask = local_mask
+        entry_mask = self.analysis.get("entry_load_mask", 0) & cached_mask
+        conservative = bool(self.hook_addrs) or X87_ABI or self.analysis.get("opaque")
+        if conservative:
+            entry_mask = cached_mask
+
+        def load_code(mask, all_x87=False):
+            mask &= local_mask
+            if X87_ABI and not all_x87:
+                mask &= ~sum(flaglive.ST_BITS.values())
+                mask |= sum(flaglive.ST_BITS[o] for o, _ in sts if ST_OFFS[o] in x87_live)
+            code = "".join(f"{g}=(uint32_t)LDV(R+{4 * GPR_NAMES.index(g)},4);"
+                           for i, g in enumerate(GPR_NAMES) if mask & (1 << i))
+            code += "".join(f"{nm}=R[{o}];" for o, nm in FLAG_OFFS.items()
+                            if mask & flaglive.FLAG_BITS[o])
+            code += "".join(f"{nm}=LDF(R+{o});" for o, nm in ST_OFFS.items()
+                            if mask & flaglive.ST_BITS[o])
+            return code
+
+        def save_code(mask, all_x87=False):
+            mask &= local_mask
+            code = "".join(f"STV(R+{4 * GPR_NAMES.index(g)},{g},4);"
+                           for i, g in enumerate(GPR_NAMES) if mask & (1 << i) and g in self.gw)
+            code += "".join(f"R[{o}]={nm};" for o, nm in FLAG_OFFS.items()
+                            if mask & flaglive.FLAG_BITS[o] and nm in self.gw)
+            x87_mask = mask
+            if all_x87:
+                x87_mask = sum(flaglive.ST_BITS.values())
+            elif X87_ABI:
+                x87_mask &= sum(flaglive.ST_BITS[o] for o, _ in sts
+                                if ST_OFFS[o] in x87_live)
+            code += "".join(f"STF(R+{o},{nm});" for o, nm in ST_OFFS.items()
+                            if x87_mask & flaglive.ST_BITS[o] and nm in self.gw)
+            return code
+
+        # X87_ABI intentionally keeps its previous conservative ST0/ST1 boundary contract.
+        x87_live = ("st0", "st1") if X87_ABI else tuple(ST_NAMES)
+        all_local = local_mask
+        load = load_code(all_local)
+        save = save_code(write_mask)
+        save_all = save_code(write_mask, all_x87=True)
+        load_entry = load_code(entry_mask)
+        site_statements = {}
+        for a, plan in self.analysis.get("sites", {}).items():
+            site_save, site_load = plan["save"], plan["load"]
+            site_tail_save = plan.get("tail_save", site_save)
+            if conservative:
+                site_save, site_load = write_mask, cached_mask
+                site_tail_save = write_mask
+            else:
+                site_save &= write_mask
+                site_load &= cached_mask
+                site_tail_save &= write_mask
+            if X87_ABI:
+                stmask = sum(flaglive.ST_BITS[o] for o, _ in sts
+                             if ST_OFFS[o] in x87_live)
+                site_save = (site_save & ~sum(flaglive.ST_BITS.values())) | stmask
+                site_load = (site_load & ~sum(flaglive.ST_BITS.values())) | stmask
+                site_tail_save = (site_tail_save & ~sum(flaglive.ST_BITS.values())) | stmask
+            if plan.get("call"):
+                stats = FnEmitter.liveness_stats
+                stats[0] += 1
+                stats[1] += bin(site_save & write_mask).count("1")
+                stats[2] += bin(site_load & cached_mask).count("1")
+                stats[3] += bin(write_mask).count("1")
+                stats[4] += bin(cached_mask).count("1")
+            save_stmt = ("SAVE_REGS;" if site_save == write_mask else
+                         "" if site_save == 0 else save_code(site_save))
+            load_stmt = ("LOAD_REGS;" if site_load == cached_mask else
+                         "" if site_load == 0 else load_code(site_load))
+            site_statements[f"SAVE_SITE_{hx(a)};"] = save_stmt
+            site_statements[f"LOAD_SITE_{hx(a)};"] = load_stmt
+            all_save_stmt = ("SAVE_ALL;" if site_tail_save == write_mask else
+                             "" if site_tail_save == 0 else save_code(site_tail_save))
+            site_statements[f"SAVE_ALL_SITE_{hx(a)};"] = all_save_stmt
         # code entered by a jump from another function (not a call) gets the whole x87 stack
         jumped_into = fn["entry"] in self.jump_targets or any(x in self.jump_targets for x in self.extras.get(fn["entry"], []))
-        load_entry = gpr_load + "".join(f"{nm}=LDF(R+{o});" for o, nm in sts if nm in live or jumped_into)
-        decl = "".join(f"uint32_t {g};" for g in used) + "".join(f"uint8_t {nm}=0;" for _, nm in flags)
-        decl += "".join(f"F {nm};" if nm in live else f"F {nm}=0;" for _, nm in sts)
+        if jumped_into:
+            load_entry = load_code(entry_mask | sum(flaglive.ST_BITS[o] for o, _ in sts), all_x87=True)
+        decl = "".join(
+            f"uint32_t {g}{'' if entry_mask & (1 << GPR_NAMES.index(g)) else '=0'};"
+            for g in used
+        ) + "".join(f"uint8_t {nm}=0;" for _, nm in flags)
+        decl += "".join(f"F {nm}=0;" for _, nm in sts)
         # A LOCK lowering elides ops whose only result fed the folded STORE, which can leave a
         # uniqued temporary entirely unused. Drop those declarations instead of emitting a
         # "set but not used" warning in every generated translation unit.
         code = "\n".join(body)
+        for marker, statement in site_statements.items():
+            code = code.replace(marker, statement)
+        if "SAVE_SITE_" in code or "LOAD_SITE_" in code or "SAVE_ALL_SITE_" in code:
+            raise AssertionError(f"unresolved site marker in function 0x{hx(e0)}")
         decl += "".join(f"{'F' if sz == 10 else 'U' if sz > 8 else 'V'} {nm}=0;"
                         for nm, sz in self.ulocal.values()
                         if re.search(r"\b" + re.escape(nm) + r"\b", code))
@@ -923,22 +1003,23 @@ class FnEmitter:
             ret = ("if(((8-R[REG_TOP])&7)>2){" + "".join(f"STF(R+{o},{nm});" for o, nm in sts) + "}")
         else:
             pre = post = ret = ""
-        load_x87 = "".join(f"{nm}=LDF(R+{o});" for o, nm in sts if nm in live)
+        load_x87 = "".join(f"{nm}=LDF(R+{o});" for o, nm in sts if nm in x87_live)
         macros = (f"#define SAVE_REGS {{{save}}}\n#define LOAD_REGS {{{load}}}\n"
                   f"#define LOAD_X87 {{{load_x87}}}\n"
                   f"#define SAVE_ALL {{{save_all}}}\n#define LOAD_ENTRY {{{load_entry}}}\n"
                   f"#define X87_PRE {pre}\n#define X87_POST {post}\n#define X87_RET {ret}\n")
-        undef = "#undef SAVE_REGS\n#undef LOAD_REGS\n#undef LOAD_X87\n#undef SAVE_ALL\n#undef LOAD_ENTRY\n#undef X87_PRE\n#undef X87_POST\n#undef X87_RET\n"
+        undef = "#undef SAVE_REGS\n#undef LOAD_REGS\n#undef LOAD_X87\n#undef SAVE_ALL\n#undef LOAD_ENTRY\n"
+        undef += "#undef X87_PRE\n#undef X87_POST\n#undef X87_RET\n"
         name = f"g_{hx(e0)}"
         extra = self.extra
         self.extra_emitted = extra
         FnEmitter.hooked.update(self.hooked_here)
         if not extra:
             return name, (f"/* {fn['name']} */\n{macros}void {name}(CPU *c){{uint8_t *R=c->r;{decl}RT_ENTER(0x{hx(e0)}u);LOAD_ENTRY;\n"
-                          + "\n".join(body) + f"\n}}\n{undef}")
+                          + code + f"\n}}\n{undef}")
         sw = "".join(f"case {k + 1}:goto L_{hx(x)};" for k, x in enumerate(extra))
         out = (f"/* {fn['name']} (+{len(extra)} entries) */\n{macros}static void b_{hx(e0)}(CPU *c,int ent){{"
-               f"uint8_t *R=c->r;{decl}LOAD_ENTRY;switch(ent){{{sw}default:break;}}\n" + "\n".join(body) + f"\n}}\n{undef}")
+               f"uint8_t *R=c->r;{decl}LOAD_ENTRY;switch(ent){{{sw}default:break;}}\n" + code + f"\n}}\n{undef}")
         out += f"void {name}(CPU *c){{RT_ENTER(0x{hx(e0)}u);b_{hx(e0)}(c,0);}}\n"
         out += "".join(f"void g_{hx(x)}(CPU *c){{RT_ENTER(0x{hx(x)}u);b_{hx(e0)}(c,{k + 1});}}\n" for k, x in enumerate(extra))
         return name, out
@@ -1009,6 +1090,7 @@ def main():
     args = ap.parse_args()
     global X87_ABI
     X87_ABI = args.x87_abi
+    FnEmitter.liveness_stats = [0, 0, 0, 0, 0]
     try:
         FnEmitter.hooks = load_hooks(args.hooks)
     except HookError as e:
@@ -1031,7 +1113,11 @@ def main():
     summaries = {}
     for line in open(args.inp):
         fn = sanitize_fn(json.loads(line))
-        summaries[fn["entry"]] = flaglive.summarize(fn)
+        no_st = any(v and v[0] == "register" and 4352 <= v[1] < 4480 and v[2] != 10
+                    for i in fn["insns"] for o in i["ops"] for v in ([o[1]] if o[1] else []) + o[2])
+        hook_addrs = {i["a"] for i in fn["insns"] if i["a"] in FnEmitter.hooks}
+        summaries[fn["entry"]] = flaglive.summarize_regs(
+            fn, FnEmitter.userops, hook_addrs, no_st)
         mine = {i["a"] for i in fn["insns"]}
         for i in fn["insns"]:
             owner[i["a"]] = fn["entry"]
@@ -1052,10 +1138,6 @@ def main():
     del owner
     jump_targets.update(out_jumps)
     FnEmitter.jump_targets = jump_targets
-    FnEmitter.consumers, FnEmitter.producers, FnEmitter.reload = flaglive.analyze(summaries)
-    del summaries
-    print(f"flag liveness: {sum(1 for v in FnEmitter.consumers.values() if v)} consumers, "
-          f"{sum(1 for v in FnEmitter.producers.values() if v)} producers, {len(FnEmitter.reload)} reload sites", file=sys.stderr)
     print(f"pass 1: {len(out_jumps)} cross-function jumps, {added} new extra entries", file=sys.stderr)
     claimed = set(FnEmitter.primary_entries)
     for k in sorted(FnEmitter.extras):
@@ -1066,6 +1148,12 @@ def main():
                 dedup.append(x)
         FnEmitter.extras[k] = dedup
         FnEmitter.entries.update(dedup)
+    entry_owner = {e: e for e in FnEmitter.primary_entries}
+    for primary, secondary in FnEmitter.extras.items():
+        for ent in secondary:
+            entry_owner[ent] = primary
+    FnEmitter.reg_liveness = flaglive.analyze_program(summaries, entry_owner)
+    del summaries
 
     ok, skipped, why = [], [], Counter()
     tu, tu_idx, chunk = [], 0, []
@@ -1092,6 +1180,11 @@ def main():
             em = FnEmitter(fn)
             name, code = em.emit()
         except Unsupported as e:
+            summary = FnEmitter.reg_liveness.get(fn["entry"])
+            if summary is not None and not summary["opaque"]:
+                raise AssertionError(
+                    f"register-liveness supportability missed Unsupported in "
+                    f"function 0x{hx(fn['entry'])}: {e}") from e
             reason = str(e)
             why[reason] += 1
             skipped.append({"entry": fn["entry"], "reason": reason})
@@ -1111,6 +1204,12 @@ def main():
         chunk.append(code)
         chunk_hooked = chunk_hooked or bool(em.hooked_here)
     flush()
+    stats = FnEmitter.liveness_stats
+    avg = lambda values: f"{values / stats[0]:.1f}" if stats[0] else "0.0"
+    print(f"register liveness: "
+          f"{sum(1 for x in FnEmitter.reg_liveness.values() if x['opaque'])} opaque, "
+          f"{stats[0]} call/tail sites, avg saved {avg(stats[1])}/{avg(stats[3])}, "
+          f"loaded {avg(stats[2])}/{avg(stats[4])} regs (specialized/unspecialized)", file=sys.stderr)
 
     # Fail closed: a hook that silently never runs would look like a working build.
     missing = sorted(set(FnEmitter.hooks) - FnEmitter.hooked)
