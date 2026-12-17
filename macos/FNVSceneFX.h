@@ -34,5 +34,8 @@ void fnv_mtld3d_scene_hook(void *device, void *cmd_buf,
                            void *scene_color_tex, void *scene_depth_tex, void *fp_depth_tex,
                            const Mtld3dSceneHookInfo *info, void *userdata);
 
+// Called before the first render. A null device selects the system default GPU.
+void fnv_scene_fx_prepare(void *device, unsigned samples);
+
 // Drops every cached Metal object. Called on device teardown; safe to call at any time.
 void fnv_scene_fx_reset(void);
