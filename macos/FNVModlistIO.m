@@ -656,6 +656,7 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
 
     NSMutableArray<FNVExternalModItem *> *items = [NSMutableArray array];
     NSMutableArray<NSString *> *patchedArchives = [NSMutableArray array];
+    NSMutableSet<NSString *> *patchedHashes = [NSMutableSet set];
     NSInteger patchDirectives = 0;
 
     for (id rawDirective in FNVMLArray(FNVMLValueIgnoringCase(json, @"Directives")) ?: @[]) {
@@ -664,6 +665,9 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
         NSString *type = FNVMLString(FNVMLValueIgnoringCase(directive, @"$type"), @"");
         if (![type containsString:@"PatchedFromArchive"]) continue;
         patchDirectives++;
+        NSArray *path = FNVMLArray(FNVMLValueIgnoringCase(directive, @"ArchiveHashPath"));
+        NSString *hash = FNVMLString(path.firstObject, @"");
+        if (hash.length) [patchedHashes addObject:hash];
         for (NSString *key in @[@"ArchiveName", @"PatchFileName", @"Target", @"To", @"From"]) {
             NSString *value = FNVMLString(FNVMLValueIgnoringCase(directive, key), @"");
             if (value.length && ![patchedArchives containsObject:value]) [patchedArchives addObject:value];
@@ -686,6 +690,20 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
         item.nexusModId = FNVMLInteger(FNVMLValueIgnoringCase(state, @"ModID"));
         item.nexusFileId = FNVMLInteger(FNVMLValueIgnoringCase(state, @"FileID"));
         item.directURL = FNVMLString(FNVMLValueIgnoringCase(state, @"Url"), @"");
+        item.downloadType = FNVMLString(FNVMLValueIgnoringCase(state, @"$type"), @"");
+        item.wabbajackHash = FNVMLString(FNVMLValueIgnoringCase(archive, @"Hash"), @"");
+        id size = FNVMLValueIgnoringCase(archive, @"Size");
+        item.archiveSize = [size isKindOfClass:NSNumber.class] ? [size longLongValue] : -1;
+        if (!item.directURL.length &&
+            [item.downloadType.lowercaseString hasPrefix:@"googledrive"]) {
+            NSString *driveID = FNVMLString(FNVMLValueIgnoringCase(state, @"Id"), @"");
+            if (driveID.length) {
+                NSURLComponents *drive = [NSURLComponents componentsWithString:@"https://drive.google.com/uc"];
+                drive.queryItems = @[[NSURLQueryItem queryItemWithName:@"id" value:driveID],
+                                     [NSURLQueryItem queryItemWithName:@"export" value:@"download"]];
+                item.directURL = drive.string;
+            }
+        }
         [items addObject:item];
     }
 
@@ -694,10 +712,11 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
     report.patchWarningCount = patchDirectives;
 
     // Archives rewritten by a binary patch directive cannot be reproduced byte-for-byte on macOS.
-    if (patchedArchives.count) {
+    if (patchedArchives.count || patchedHashes.count) {
         for (FNVExternalModItem *item in report.items) {
             if (![patchedArchives containsObject:item.archiveName] &&
-                ![patchedArchives containsObject:item.name]) {
+                ![patchedArchives containsObject:item.name] &&
+                ![patchedHashes containsObject:item.wabbajackHash]) {
                 continue;
             }
             if (item.compatibility != FNVModCompatCompatible) continue;

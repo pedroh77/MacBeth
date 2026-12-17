@@ -16,6 +16,7 @@
 #include "FNVNativeMedia.h"
 #import "FNVModManager.h"
 #import "FNVNexusClient.h"
+#import "FNVWabbajackWindow.h"
 #import "FNVReShade.h"
 #endif
 #include "input.h"
@@ -1454,6 +1455,13 @@ static BOOL FNVNxmTargetsOtherGame(FNVNxmLink *link) {
         fprintf(stderr, "[nxm] ignoring link (nxm handling disabled in Nexus Settings)\n");
         return;
     }
+
+    // A list's archive may use a Nexus domain different from the game the queue targets.
+    NSIndexSet *queued = [nxmURLs indexesOfObjectsPassingTest:^BOOL(NSURL *url, NSUInteger index, BOOL *stop) {
+        return [FNVWabbajackWindow acceptNxmURL:url];
+    }];
+    [nxmURLs removeObjectsAtIndexes:queued];
+    if (!nxmURLs.count) return;
 
     // Pretarget a cold start before anything is queued: if the first link belongs to another
     // game, this launch is not a launcher launch (see the forwardedForeignNxmOnly checks in

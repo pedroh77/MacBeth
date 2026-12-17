@@ -219,8 +219,26 @@ Sorting is Foundation-only and offline-first:
   a Nexus `collection.json`, and `.7z`/`.zip` archives containing either (via `/usr/bin/bsdtar`,
   no network). Every entry gets an ARM64 verdict: compatible, *ships a Windows x86 DLL / script
   extender / injector*, or *needs a binary patch or external tool* — plus a count of items already
-  present in `Downloads/<Game>/`. The inspector reports; it does not install a foreign modlist
-  blindly.
+  present in `Downloads/<Game>/`. Wabbajack packages can send archives to the download queue.
+
+### Wabbajack Lists
+
+* **Mods… → Wabbajack Lists…** opens the gallery for the launcher game. Filter by title, author,
+  tag, download size or a mod name. Mod searches use available archive reports for that game.
+  **Open .wabbajack…** reads a local package. Compatibility estimates use archive metadata,
+  including partial FME support. **Download** starts with compatible archives by default.
+* **Install in New Profile…** gets the matching package and uses the selected Mod Organizer
+  profile's enabled mods, priority and available plugins. MacBeth verifies and stages ordinary
+  archive files and embedded assets. Review the omissions before creating the profile. Mods
+  requiring binary patches, nested archives, BSA reconstruction or Windows binaries can be
+  skipped. Game-root changes and external setup steps such as TTW require separate attention.
+  A partial import may lack dependencies. Check the readme and the Plugins tab.
+* **Wabbajack download queue.** Progress is saved in `MacBeth/wabbajack-queue.json`. Downloads
+  reuse verified archives in `Downloads/<Game>/` and verify size and xxHash64 before moving new
+  files into the cache. Pause keeps the completed archives and restarts the interrupted file on
+  the next run. Nexus Premium resolves links automatically. Free accounts use **Mod Manager
+  Download** in the browser, with MacBeth set as the `nxm://` handler. Use **Choose File…** for
+  files acquired manually and for original game files. The queue saves archives for later use.
 
 ### Phase 3C — MO2 productivity features
 

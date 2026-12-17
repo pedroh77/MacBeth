@@ -617,6 +617,7 @@ def main():
         sources += [M / profile['options_src'], M / 'FNVModManager.m', M / 'FNVFomodInstaller.m',
                     M / 'FNVMpiInstaller.m',
                     M / 'FNVPluginSorter.m', M / 'FNVNexusClient.m', M / 'FNVModlistIO.m', M / 'FNVReShade.m',
+                    M / 'FNVWabbajack.m', M / 'FNVWabbajackWindow.m', M / 'FNVWabbajackInstall.m',
                     M / 'FNVAudioMixer.c', M / 'FNVNativeMedia.m', M / 'FNVNativeVideo.m']
         if args.game == 'skyrim':
             sources.append(M / 'FNVXAudioMixer.c')
@@ -827,8 +828,8 @@ def main():
         libraries = [str(codec / 'lib' / ('lib' + n + '.a')) for n in ['vorbisfile', 'vorbis', 'ogg']] if codec else []
         if unicorn:
             libraries.append(str(unicorn / 'lib/libunicorn.a'))
-        if fme_build:
-            libraries.append('-lz')     # fme_compat.c unpacks plugin BSAs
+        if not probe:
+            libraries.append('-lz')     # Wabbajack CDN definitions and FME plugin BSAs
 
         link_flags = ['-Wl,-stack_size,0x4000000', '-Wl,-headerpad_max_install_names']
         if probe:

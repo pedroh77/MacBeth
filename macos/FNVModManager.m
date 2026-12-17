@@ -5,6 +5,8 @@
 #import "FNVOptions.h"
 #import "FNVPluginSorter.h"
 #import "FNVNexusClient.h"
+#import "FNVWabbajackInstall.h"
+#import "FNVWabbajackWindow.h"
 #import "FNVReShade.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
@@ -1185,7 +1187,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
                                                      backing:NSBackingStoreBuffered
                                                        defer:NO];
     window.title = [NSString stringWithFormat:@"%@ — Mods", self.gameDir];
-    window.minSize = NSMakeSize(760, 460);
+    window.minSize = NSMakeSize(880, 460);
     window.releasedWhenClosed = NO;
     window.delegate = self;
     self.window = window;
@@ -1293,7 +1295,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
         [profilesMenu addItemWithTitle:@"Import Modlist (.macbethlist)..." action:NULL keyEquivalent:@""];
     importModlistItem.tag = 11;
     NSMenuItem *inspectModlistItem =
-        [profilesMenu addItemWithTitle:@"Inspect Wabbajack / Collection..." action:NULL keyEquivalent:@""];
+        [profilesMenu addItemWithTitle:@"Inspect Nexus Collection…" action:NULL keyEquivalent:@""];
     inspectModlistItem.tag = 12;
     // Phase 3C: per-profile save-game and INI isolation.
     [profilesMenu addItem:[NSMenuItem separatorItem]];
@@ -1304,8 +1306,13 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     self.profilesActionPopup.action = @selector(profilesPopupAction:);
     [topBar addSubview:self.profilesActionPopup];
 
+    NSButton *lists = [NSButton buttonWithTitle:@"Wabbajack Lists…" target:self action:@selector(browseWabbajack:)];
+    lists.frame = NSMakeRect(604, 7, 144, 30);
+    [topBar addSubview:lists];
+
     NSTextField *summary = [NSTextField labelWithString:@""];
-    summary.frame = NSMakeRect(606, 13, frame.size.width - 606 - 14, 18);
+    summary.frame = NSMakeRect(750, 13, frame.size.width - 750 - 14, 18);
+    summary.lineBreakMode = NSLineBreakByTruncatingTail;
     summary.alignment = NSTextAlignmentRight;
     summary.textColor = NSColor.secondaryLabelColor;
     summary.font = [NSFont systemFontOfSize:12];
@@ -1456,6 +1463,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 
     [self reloadMods];
     [self reloadPlugins];
+    [window setContentSize:NSMakeSize(MIN(1060, NSScreen.mainScreen.visibleFrame.size.width - 45), 580)];
     [window center];
     return window;
 }
@@ -4292,18 +4300,92 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
             profileName.UTF8String, (unsigned long)extracted);
 }
 
+- (void)browseWabbajack:(id)sender {
+    [FNVWabbajackWindow showGalleryForGame:self.gameDir commit:^BOOL(FNVWabbajackInstall *plan, NSString *suggested) {
+        NSString *name = [self promptForNewProfileNameWithTitle:@"Create Wabbajack Profile"
+                                                     suggested:FNVSanitizeProfileName(suggested)];
+        if (!name) return NO;
+        NSError *error = nil;
+        if (![self commitWabbajack:plan profile:name error:&error]) {
+            NSAlert *alert = [NSAlert new];
+            alert.messageText = @"Could not install the profile";
+            alert.informativeText = error.localizedDescription ?: @"Could not save the profile files.";
+            [alert runModal];
+            return NO;
+        }
+        [self switchToProfile:name];
+        return YES;
+    }];
+}
+
+- (BOOL)commitWabbajack:(FNVWabbajackInstall *)plan profile:(NSString *)profile error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSMutableArray *mods = [NSMutableArray array];
+    NSMutableSet *available = [NSMutableSet set];
+    NSString *vanilla = [self.gameRoot.path stringByAppendingPathComponent:@"Data"];
+    for (NSString *leaf in [fm contentsOfDirectoryAtPath:vanilla error:NULL]) [available addObject:leaf.lowercaseString];
+    NSString *stamp = [[NSISO8601DateFormatter new] stringFromDate:NSDate.date];
+    for (NSDictionary *record in plan.mods) {
+        FNVModEntry *entry = [FNVModEntry new];
+        entry.identifier = record[@"id"];
+        entry.name = record[@"name"];
+        entry.installedAt = stamp;
+        [mods addObject:FNVModEntryJSON(entry, YES)];
+        NSString *folder = [plan.root.path stringByAppendingPathComponent:entry.identifier];
+        NSArray *leaves = [fm contentsOfDirectoryAtPath:folder error:error];
+        if (!leaves) return NO;
+        for (NSString *leaf in leaves) [available addObject:leaf.lowercaseString];
+    }
+    NSString *master = FNVMasterPluginForGameDir(self.gameDir);
+    NSMutableArray *plugins = [NSMutableArray arrayWithObject:master];
+    BOOL starred = NO;
+    for (NSString *line in plan.plugins) if ([line hasPrefix:@"*"]) starred = YES;
+    for (NSString *line in plan.plugins) {
+        if (starred && ![line hasPrefix:@"*"]) continue;
+        NSString *plugin = starred ? [line substringFromIndex:1] : line;
+        if (![@[@"esm", @"esp"] containsObject:plugin.pathExtension.lowercaseString]) continue;
+        if ([available containsObject:plugin.lowercaseString] && !FNVArrayContainsCaseInsensitive(plugins, plugin))
+            [plugins addObject:plugin];
+    }
+    NSDictionary *json = @{@"version":@1, @"archiveInvalidation":@(FNVDefaultArchiveInvalidation(self.gameDir)), @"mods":mods,
+                           @"profileSpecificSaves":@YES, @"profileSpecificIni":@YES,
+                           @"manualPlugins":@[], @"reshadePreset":@""};
+    NSData *data = [NSJSONSerialization dataWithJSONObject:json options:NSJSONWritingPrettyPrinted error:error];
+    NSString *staged = [plan.root.path stringByAppendingPathComponent:@"profile"];
+    if (!data || ![fm createDirectoryAtPath:staged withIntermediateDirectories:NO attributes:nil error:error] ||
+        ![data writeToFile:[staged stringByAppendingPathComponent:@"modlist.json"] options:NSDataWritingAtomic error:error])
+        return NO;
+    NSString *pluginPath = [staged stringByAppendingPathComponent:@"plugins.txt"];
+    FNVWritePluginNamesToFile(pluginPath, plugins);
+    if (!FNVFileExists(pluginPath)) return NO;
+
+    // All identifiers belong to this installation. Publish its profile last, and undo only
+    // the directories we moved if a disk error or concurrent profile creation intervenes.
+    NSMutableArray *moved = [NSMutableArray array];
+    for (NSDictionary *record in plan.mods) {
+        NSString *destination = [self.modsDir stringByAppendingPathComponent:record[@"id"]];
+        NSString *source = [plan.root.path stringByAppendingPathComponent:record[@"id"]];
+        if (![fm moveItemAtPath:source toPath:destination error:error]) break;
+        [moved addObject:destination];
+    }
+    if (moved.count == mods.count &&
+        [fm moveItemAtPath:staged toPath:FNVProfileDir(self.storageRoot,profile) error:error]) return YES;
+    for (NSString *path in moved) [fm removeItemAtPath:path error:NULL];
+    return NO;
+}
+
 - (void)inspectExternalModlistClicked:(id)sender {
     (void)sender;
     NSOpenPanel *panel = [NSOpenPanel openPanel];
     panel.canChooseFiles = YES;
     panel.canChooseDirectories = NO;
     panel.allowsMultipleSelection = NO;
-    panel.title = @"Inspect Wabbajack / Collection";
-    panel.message = @"Choose a .wabbajack package, a collection.json, or an archive containing "
-                    @"either one. Nothing is downloaded; mods already in Downloads/ are offered for "
+    panel.title = @"Inspect Nexus Collection";
+    panel.message = @"Choose a Nexus collection.json or an archive containing "
+                    @"it. Mods already in Downloads/ are offered for "
                     @"import.";
     NSMutableArray<UTType *> *types = [NSMutableArray array];
-    for (NSString *ext in @[@"wabbajack", @"json", @"7z", @"zip"]) {
+    for (NSString *ext in @[@"json", @"7z", @"zip"]) {
         UTType *type = [UTType typeWithFilenameExtension:ext];
         if (type && ![types containsObject:type]) [types addObject:type];
     }
@@ -5839,6 +5921,7 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
 // Full nxm:// workflow: resolve the download link, download into Downloads/<Game>/ and install the
 // archive into the mod manager, attaching the Nexus metadata afterwards.
 - (void)downloadFromNxmString:(NSString *)raw {
+    if ([FNVWabbajackWindow acceptNxmURL:[NSURL URLWithString:raw]]) return;
     FNVNxmLink *link = [FNVNexusClient parseNxmURLString:raw];
     if (!link) {
         NSAlert *alert = [[NSAlert alloc] init];
@@ -6327,6 +6410,7 @@ NSString *const FNVModManagerNxmURLNotification = @"FNVModManagerNxmURLNotificat
     if (![url isKindOfClass:NSURL.class]) return;
     NSString *raw = url.absoluteString;
     if (raw.length == 0) return;
+    if ([FNVWabbajackWindow acceptNxmURL:url]) return;
 
     FNVNxmLink *link = [FNVNexusClient parseNxmURLString:raw];
     if (!link) {

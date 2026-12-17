@@ -1,6 +1,6 @@
 """Phase 3B: portable .macbethlist.json IO, FOMOD choice replay and external modlist inspection.
 
-Compiles macos/FNVModlistIO.m + macos/FNVFomodInstaller.m + macos/FNVNexusClient.m together with
+Compiles the modlist I/O, FOMOD, Nexus and Wabbajack sources together with
 tests/modlist_io_test.m and runs the synthetic suite. 100% offline: fixtures live in a scratch
 directory, .wabbajack packages are packed with /usr/bin/bsdtar, and no HTTP request is made.
 
@@ -61,7 +61,8 @@ def build_and_run(work, name, includes, sources):
             *[arg for inc in includes for arg in ('-I', str(inc))],
             '-I', str(macos),
             '-framework', 'AppKit',
-            '-framework', 'Foundation',
+            '-framework', 'Foundation', '-framework', 'ImageIO', '-framework', 'CoreGraphics',
+            '-lz',
             *[str(s) for s in sources],
             '-o', str(binary),
         ],
@@ -79,7 +80,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix='fnv-modlist-io-') as temp:
         work = Path(temp)
         sources = [macos / 'FNVModlistIO.m', macos / 'FNVFomodInstaller.m', macos / 'FNVNexusClient.m',
-                   root / 'tests/modlist_io_test.m']
+                   macos / 'FNVWabbajack.m', macos / 'FNVWabbajackInstall.m', root / 'tests/modlist_io_test.m']
 
         print('--- without the native extension (Fallout 3 / Oblivion / Skyrim / --legacy-script-ext) ---')
         build_and_run(work, 'modlist-io-test', [], sources)

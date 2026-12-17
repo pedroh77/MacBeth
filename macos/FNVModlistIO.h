@@ -65,6 +65,9 @@ typedef NS_ENUM(NSInteger, FNVModCompatStatus) {
 @property (nonatomic) NSInteger nexusModId;
 @property (nonatomic) NSInteger nexusFileId;
 @property (nonatomic, copy) NSString *directURL;
+@property (nonatomic, copy) NSString *downloadType;
+@property (nonatomic, copy) NSString *wabbajackHash;
+@property (nonatomic) long long archiveSize;
 @property (nonatomic, copy) NSString *localArchivePath;       // non-empty when already cached locally
 @property (nonatomic) FNVModCompatStatus compatibility;
 @property (nonatomic, copy) NSString *compatReason;
@@ -115,6 +118,11 @@ typedef NS_ENUM(NSInteger, FNVModCompatStatus) {
                                                   gameDir:(NSString *)gameDir
                                              downloadsDir:(NSURL *)downloadsDir
                                                  outError:(NSError **)outError;
+
+// Also used with an archive manifest from the public Wabbajack catalog.
++ (FNVExternalModlistReport *)inspectWabbajackJSON:(NSDictionary *)json
+                                          gameDir:(NSString *)gameDir
+                                     downloadsDir:(NSURL *)downloadsDir;
 
 // Monospaced, fixed-width friendly summary text for the UI alert.
 + (NSString *)formatExternalReport:(FNVExternalModlistReport *)report;

@@ -10,6 +10,8 @@
 
 #import "FNVFomodInstaller.h"
 #import "FNVModlistIO.h"
+#import "FNVNexusClient.h"
+#import "FNVWabbajackInstall.h"
 
 // Phase 3: only present when the native extension is compiled in (see FNVModlistIO.m).
 #if __has_include("fme_macbeth_shim.h")
@@ -897,6 +899,80 @@ static void FNVTestFmeAwareCompatibility(void) {
                  FNVModCompatCompatible, @"pure asset mods are still compatible with FME present");
 }
 
+static void FNVTestWabbajackDownloadEntries(void) {
+    NSString *path = FNVWorkPath(@"xxhash-fixture");
+    NSMutableData *bytes = [NSMutableData dataWithLength:200003];
+    uint8_t *buffer = bytes.mutableBytes;
+    for (NSUInteger i = 0; i < bytes.length; i++) buffer[i] = i % 251;
+    [bytes writeToFile:path atomically:YES];
+    NSString *hash = [FNVWabbajack hashForFile:[NSURL fileURLWithPath:path] error:NULL];
+    FNVCheck([hash isEqualToString:@"FQTiwJAD21Q="], @"xxHash64 matches xxhsum across read boundaries");
+
+    FNVExternalModlistReport *report = [FNVModlistIO inspectWabbajackJSON:@{
+        @"Name": @"Download fixture",
+        @"GameType": @"FalloutNewVegas",
+        @"Archives": @[
+            @{@"Name": @"Textures.7z", @"Hash": hash ?: @"", @"Size": @(bytes.length),
+              @"State": @{@"$type": @"NexusDownloader, Wabbajack.Lib",
+                          @"GameName": @"Fallout3", @"ModID": @123, @"FileID": @456}},
+            @{@"Name": @"Patched.7z", @"Hash": @"mQl3rfUsvEQ=", @"Size": @3,
+              @"State": @{@"$type": @"Http", @"Url": @"https://example.invalid/Patched.7z"}},
+            @{@"Name": @"FalloutNV.exe", @"Hash": @"menYUTfbRu8=", @"Size": @0,
+              @"State": @{@"$type": @"GameFileSource"}},
+        ],
+        @"Directives": @[
+            @{@"$type": @"PatchedFromArchive", @"ArchiveHashPath": @[@"mQl3rfUsvEQ=", @"Data/patch.esp"]},
+        ],
+    } gameDir:@"FalloutNV" downloadsDir:nil];
+    NSArray *all = [FNVWabbajack queueEntriesForReport:report gameDir:@"FalloutNV" compatibleOnly:NO];
+    NSArray *filtered = [FNVWabbajack queueEntriesForReport:report gameDir:@"FalloutNV" compatibleOnly:YES];
+    NSDictionary *nexus = filtered.firstObject;
+    FNVCheck(all.count == 3 && filtered.count == 1, @"compatible mode skips patched archives and original game files");
+    FNVCheck([nexus[@"game"] isEqual:@"FalloutNV"] && [nexus[@"domain"] isEqual:@"fallout3"],
+             @"the cache uses the list's game and the API uses the archive's Nexus domain");
+    FNVCheck([nexus[@"hash"] isEqual:hash] && [nexus[@"size"] unsignedIntegerValue] == bytes.length,
+             @"the queue records the archive size and hash");
+    FNVNxmLink *link = [FNVNexusClient parseNxmURLString:@"nxm://fallout3/mods/123/files/456?key=x&expires=42"];
+    FNVCheck([FNVWabbajack entry:nexus matchesNxmLink:link], @"the exact free-account link matches the queue");
+    link.fileId++;
+    FNVCheck(![FNVWabbajack entry:nexus matchesNxmLink:link], @"a different file version cannot fulfill the queue entry");
+}
+
+static void FNVTestWabbajackProfile(void) {
+    NSString *dir = FNVWorkPath(@"ProfilePackage");
+    FNVEnsureDirectory(dir);
+    NSString *order = @"00000000-0000-0000-0000-000000000001";
+    NSString *payload = @"00000000-0000-0000-0000-000000000002";
+    FNVWriteText([dir stringByAppendingPathComponent:order], @"+High\r\n-Disabled\r\n+Low\r\n+Incomplete\r\n");
+    FNVWriteText([dir stringByAppendingPathComponent:payload], @"abc");
+    NSMutableArray *directives = [NSMutableArray arrayWithObject:
+        @{@"$type":@"InlineFile", @"To":@"profiles\\Test\\modlist.txt", @"SourceDataID":order}];
+    for (NSString *name in @[@"Low", @"High", @"Disabled", @"Incomplete"]) {
+        [directives addObject:@{@"$type":@"InlineFile", @"SourceDataID":payload, @"Hash":@"mQl3rfUsvEQ=",
+            @"To":[NSString stringWithFormat:@"mods\\%@\\textures\\test.dds",name]}];
+    }
+    [directives addObject:@{@"$type":@"PatchedFromArchive", @"To":@"mods\\Incomplete\\patch.esp"}];
+    [directives addObject:@{@"$type":@"InlineFile", @"SourceDataID":payload, @"Hash":@"mQl3rfUsvEQ=",
+                            @"To":@"mods\\Low\\..\\outside.dds"}];
+    FNVWriteJSON([dir stringByAppendingPathComponent:@"modlist"],
+                 @{@"GameType":@"FalloutNewVegas", @"Archives":@[], @"Directives":directives});
+    NSString *path = FNVZipItem(dir, @".", @"../TestProfile.wabbajack");
+    FNVWabbajackList *list = [FNVWabbajackList new];
+    list.localPackage = [NSURL fileURLWithPath:path];
+    list.gameDir = @"Skyrim";
+    FNVCheck(![FNVWabbajack inspectPackage:list progress:nil error:NULL], @"local package must match the launcher");
+    list.gameDir = @"FalloutNV";
+    FNVCheck([FNVWabbajack inspectPackage:list progress:nil error:NULL] != nil, @"matching local package loads");
+    FNVWabbajackInstall *plan = [FNVWabbajackInstall openList:list error:NULL];
+    FNVCheck([plan.profiles isEqual:@[@"Test"]], @"embedded MO2 profile found");
+    FNVCheck([plan prepareProfile:@"Test" entries:@[] progress:[NSProgress progressWithTotalUnitCount:1] error:NULL],
+             @"stages verified inline assets");
+    FNVCheck([[plan.mods valueForKey:@"name"] isEqual:@[@"Low", @"High"]] && plan.skipped.count == 1,
+             @"MO2 priority, disabled mods and incomplete mod exclusion");
+    FNVCheck(plan && ![NSFileManager.defaultManager fileExistsAtPath:
+        [plan.root.path stringByAppendingPathComponent:@"outside.dds"]], @"rejects traversal in a directive");
+}
+
 #pragma mark - main
 
 int main(int argc, const char *argv[]) {
@@ -915,6 +991,8 @@ int main(int argc, const char *argv[]) {
         FNVTestFomodReplay();
         FNVTestNexusCollection();
         FNVTestWabbajack();
+        FNVTestWabbajackDownloadEntries();
+        FNVTestWabbajackProfile();
         FNVTestCompatibilityKeywords();
         FNVTestFmeAwareCompatibility();
 
