@@ -1,4 +1,5 @@
 """Native unit tests for script_bridge.c and script_ext.c."""
+import os
 import subprocess
 import tempfile
 from pathlib import Path
@@ -35,5 +36,7 @@ with tempfile.TemporaryDirectory(prefix='fnv-script-ext-') as temp:
         ],
         check=True,
     )
-    res = subprocess.run([str(binary)], check=True, text=True, capture_output=True)
+    # TMPDIR points into this temp dir, so section 17's FNV_ROOT goes with it even if a check aborts.
+    res = subprocess.run([str(binary)], check=True, text=True, capture_output=True,
+                         env=dict(os.environ, TMPDIR=temp))
     print(res.stdout.strip())
