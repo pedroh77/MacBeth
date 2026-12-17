@@ -12,6 +12,7 @@
    array - emits RT_MUSTTAIL and compiles to a plain `b _g_...`, while a multi-entry function
    (emitted as b_<e0>) still compiles without a musttail diagnostic.
 """
+import atexit
 import json
 import re
 import subprocess
@@ -24,6 +25,11 @@ from native_test_toolchain import COMPILER, PLATFORM_FLAGS, LIBRARIES
 ROOT = Path(__file__).resolve().parents[1]
 EMIT = ROOT / "tools/translate/emit.py"
 RECOMP = ROOT / "upstream/recomp"
+
+# Every mkdtemp() below goes inside SCRATCH, which is removed when the script exits, also when a
+# failed assert stops it part-way.
+SCRATCH = tempfile.TemporaryDirectory(prefix="fnv-emit-perf-")
+atexit.register(SCRATCH.cleanup)
 
 LOCK = ["CALLOTHER", None, [["const", 0, 4]]]
 UNLOCK = ["CALLOTHER", None, [["const", 1, 4]]]
@@ -65,7 +71,7 @@ class Emitted:
     """A directory of emitted C for one synthetic program, plus helpers to build and run it."""
 
     def __init__(self, fns, userops=(), extras=None, tmp=None):
-        self.tmp = Path(tmp or tempfile.mkdtemp(prefix="fnv-emit-perf-"))
+        self.tmp = Path(tmp or tempfile.mkdtemp(prefix="fnv-emit-perf-", dir=SCRATCH.name))
         jsonl = self.tmp / "test.jsonl"
         jsonl.write_text("\n".join(json.dumps(f) for f in fns) + "\n")
         jsonl.with_name("test.jsonl.userops.json").write_text(json.dumps(list(userops)))
@@ -778,7 +784,7 @@ assert "--tu-opt {O1,O2,O3}" in help_text, help_text
 assert "FNV_TU_OPT" in help_text, help_text
 # a bad FNV_TU_OPT is rejected instead of silently falling back to -O1 (the check runs before any
 # build work, so `probe` bails out on the flag rather than on the toolchain)
-bad = build_run(["probe", "--out", str(Path(tempfile.mkdtemp()) / "p")], {"FNV_TU_OPT": "O9"})
+bad = build_run(["probe", "--out", str(Path(tempfile.mkdtemp(dir=SCRATCH.name)) / "p")], {"FNV_TU_OPT": "O9"})
 assert bad.returncode != 0 and "tu-opt" in bad.stderr, (bad.returncode, bad.stderr)
 
 print("PASS: emit.py flag traffic (0 flags for flag-free, exactly 1 for partial, caller flags "
