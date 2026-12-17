@@ -12,6 +12,7 @@
 #include <os/lock.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 #include <time.h>
 #include "FNVFrameGPUTrace.h"
 #include "FNVFramePolicy.h"
@@ -274,8 +275,11 @@ static void pp_pace_cpu(int target_fps) {
 // Selected before the device is created. The bridge removes the native frame cap only
 // when both rendering paths are paced here. A standalone hook retains its local timer.
 static int pp_cpu_cap;
+static int pp_refresh_cadence;
 
 int fnv_pp_claim_cpu_cap(void) {
+    const char *cadence = getenv("FNV_REFRESH_CADENCE");
+    pp_refresh_cadence = cadence && !strcmp(cadence, "1");
     pp_cpu_cap = (fnv_display_vsync && !fnv_display_vsync() && !fnv_lsfg_mode() &&
                   fnv_display_max_fps) ? fnv_display_max_fps() : 0;
     return pp_cpu_cap > 0;
@@ -1260,7 +1264,12 @@ static int pp_present(
         drawOverlayIfNeeded();   // always onto drawable.texture, right before presenting
         if (cpu_paced) {
             if (!pp_cpu_cap) pp_pace_cpu(max_fps);
-            [cb presentDrawable:drawable];
+            // Optional fixed-refresh experiment. Keep the early CPU deadline and
+            // prevent short display intervals after a delayed GPU completion.
+            if (pp_refresh_cadence && max_fps == ref_hz && present_dur > 0.0)
+                [cb presentDrawable:drawable afterMinimumDuration:present_dur];
+            else
+                [cb presentDrawable:drawable];
             return 2;            // paced here, so mtld3d must not pace again
         }
         if (present_dur > 0.0) {

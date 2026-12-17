@@ -49,31 +49,32 @@ def fn(entry, name, insns):
     return {"entry": entry, "name": name, "insns": insns}
 
 
-def emit(fns, extra=None, hooks=None):
-    jsonl = WORK / "program.jsonl"
+def emit(fns, extra=None, hooks=None, name="program", output_dir=None):
+    jsonl = WORK / f"{name}.jsonl"
     jsonl.write_text("\n".join(json.dumps(f) for f in fns) + "\n")
     jsonl.with_name(jsonl.name + ".userops.json").write_text("[]")
-    cmd = [sys.executable, str(EMIT), str(jsonl), str(WORK / "out")]
+    output_dir = output_dir or WORK / "out"
+    cmd = [sys.executable, str(EMIT), str(jsonl), str(output_dir)]
     if extra:
-        path = WORK / "extra.json"
+        path = WORK / f"{name}.extra.json"
         path.write_text(json.dumps({str(k): v for k, v in extra.items()}))
         cmd += ["--extra", str(path)]
     if hooks:
-        path = WORK / "hooks.txt"
+        path = WORK / f"{name}.hooks.txt"
         path.write_text(hooks)
         cmd += ["--hooks", str(path)]
     result = subprocess.run(cmd, capture_output=True, text=True)
     assert result.returncode == 0, f"emit.py failed:\n{result.stdout}\n{result.stderr}"
-    report = json.loads((WORK / "out/emit_report.json").read_text())
+    report = json.loads((output_dir / "emit_report.json").read_text())
     assert report["skipped"] == 0, report
-    files = sorted((WORK / "out").glob("tu_*.c"))
+    files = sorted(output_dir.glob("tu_*.c"))
     return "\n".join(p.read_text() for p in files), files
 
 
-def build_and_run(files, harness):
-    main_c = WORK / "harness.c"
+def build_and_run(files, harness, name="liveness-test"):
+    main_c = WORK / f"{name}.c"
     main_c.write_text(harness)
-    binary = WORK / "liveness-test"
+    binary = WORK / name
     cmd = [*COMPILER, *PLATFORM_FLAGS, "-std=gnu11", "-O1", "-Wall", "-Wextra", "-Werror",
            "-I", str(ROOT / "upstream/recomp"), *(str(p) for p in files), str(main_c),
            *LIBRARIES, "-o", str(binary)]
@@ -82,6 +83,7 @@ def build_and_run(files, harness):
     run = subprocess.run([str(binary)], capture_output=True, text=True, timeout=15)
     assert run.returncode == 0, f"runtime failed:\n{run.stdout}\n{run.stderr}"
     assert "LIVENESS-OK" in run.stdout, run.stdout
+    return run.stdout
 
 
 def site_body(text, addr):
@@ -246,6 +248,18 @@ def main():
                 insn(0x600C00, 1, "MOV EBX,EAX", [copy(reg(12), reg(0))]),
                 ret(0x600C01),
             ]),
+            fn(0x600D00, "memory_update", [
+                insn(0x600D00, 1, "MOV EDX,[EAX]", [
+                    ["LOAD", reg(8), [const(417, 8), reg(0)]],
+                ]),
+                insn(0x600D01, 1, "ADD EDX,ECX", [
+                    ["INT_ADD", reg(8), [reg(8), reg(4)]],
+                ]),
+                insn(0x600D02, 1, "MOV [EAX],EDX", [
+                    ["STORE", None, [const(417, 8), reg(0), reg(8)]],
+                ]),
+                ret(0x600D03),
+            ]),
         ]
         text, files = emit(fns, extra={0x600900: [0x600910]}, hooks="600c00 R_EAX=0x77;\n")
 
@@ -343,6 +357,72 @@ int main(void) {
 }
 """
         build_and_run(files, harness)
+
+        reference_hooks = "".join(
+            f"{f['entry']:x} (void)0;\n" for f in fns if f["entry"] != 0x600C00
+        ) + "600c00 R_EAX=0x77;\n"
+        _, reference_files = emit(
+            fns, extra={0x600900: [0x600910]}, hooks=reference_hooks,
+            name="reference", output_dir=WORK / "reference-out")
+        differential_harness = r"""
+#include "rt.h"
+#include <stdio.h>
+#include <string.h>
+uint8_t arena[65536] __attribute__((aligned(16)));
+uint8_t *MEM = arena;
+void rt_lock(void) {}
+void rt_unlock(void) {}
+void rt_fallback(CPU *c, uint32_t a) { (void)c; (void)a; }
+void rt_trap(CPU *c, int code, uint32_t a) { (void)c; (void)code; (void)a; __builtin_trap(); }
+uint64_t rt_rdtsc(void) { return 0; }
+void rt_cpuid(CPU *c) { (void)c; }
+void g_600400(CPU *c); void g_600500(CPU *c); void g_600600(CPU *c);
+void g_600a10(CPU *c); void g_600b00(CPU *c); void g_600d00(CPU *c);
+void rt_call(CPU *c, uint32_t a) { rt_trap(c, TRAP_NOFN, a); }
+static uint32_t next_value(uint32_t *state) {
+    *state = *state * 1664525u + 1013904223u;
+    return *state >> 8;
+}
+static void snapshot(CPU *c) {
+    const uint8_t *bytes = c->r;
+    for (size_t i = 0; i < sizeof c->r; ++i) printf("%02x", bytes[i]);
+    for (size_t i = 128; i < 128 + 512 * 4; ++i) printf("%02x", arena[i]);
+    putchar('\n');
+}
+int main(void) {
+    CPU c;
+    uint32_t state = 0x6d2b79f5u;
+    for (unsigned n = 0; n < 64; ++n) {
+        memset(&c, 0, sizeof c);
+        for (size_t i = 0; i < sizeof arena; ++i) arena[i] = (uint8_t)next_value(&state);
+        STV(c.r + 16, 60000, 4);
+        STV(c.r + 4, next_value(&state) & 1, 4);
+        STV(c.r + 0, next_value(&state) & 1, 4);
+        c.r[518] = (uint8_t)(next_value(&state) & 1);
+        for (int i = 0; i < 8; ++i)
+            STF(c.r + 4352 + 16 * i, (double)(next_value(&state) % 1000) / 16.0);
+        g_600400(&c); snapshot(&c);
+        STV(c.r + 0, next_value(&state) & 1, 4);
+        g_600500(&c); snapshot(&c);
+        g_600600(&c);
+        g_600a10(&c);
+        STV(c.r + 0, 0x12345600u | (next_value(&state) & 0xff), 4);
+        g_600b00(&c);
+        uint32_t address = 128 + (next_value(&state) % 512) * 4;
+        STV(c.r + 0, address, 4);
+        STV(c.r + 4, next_value(&state), 4);
+        g_600d00(&c);
+        snapshot(&c);
+    }
+    puts("LIVENESS-OK");
+    return 0;
+}
+"""
+        optimized_output = build_and_run(
+            files, differential_harness, name="optimized-differential")
+        reference_output = build_and_run(
+            reference_files, differential_harness, name="reference-differential")
+        assert optimized_output == reference_output, "optimized and conservative states differ"
     finally:
         shutil.rmtree(WORK, ignore_errors=True)
 

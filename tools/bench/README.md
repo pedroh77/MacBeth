@@ -238,6 +238,11 @@ python3 tests/performance_policy_test.py
 
 - `FNV_FRAME_LATENCY=1` or `2` selects the native queue limit. The default
   is the backend policy. Benchmark throughput and latency together.
+- `FNV_REFRESH_CADENCE=1` asks Metal to space presentations at the display
+  period with a small margin. It applies to the post-process path with
+  VSync and FG off and an explicit cap equal to the refresh rate. The CPU
+  deadline stays active. This can add one or more frames of display latency.
+  Leave unset for immediate presentation.
 - `FNV_FG_AUTO=1` permits Apple 4x to fall back to 2x when the requested
   output cadence leaves less than 30 real FPS or the measured base rate
   stays below 28 FPS. Recovery requires sustained headroom.
@@ -250,6 +255,32 @@ python3 tests/performance_policy_test.py
   source-only scripts are scanned normally.
 - For a profiled guest build, `--hot-tus tu_00087,tu_00089` or
   `FNV_HOT_TUS` promotes just those generated C units from O1 to O2.
-  The names depend on the executable. Other optimization levels take precedence.
+  Select O3 or Os with `--hot-tu-opt` or `FNV_HOT_TU_OPT`. A global
+  `--tu-opt O2` or `--tu-opt O3` takes precedence. Check
+  `FNVHotOptimizationLevel` and `FNVHotTranslationUnits` in Info.plist.
+  The names depend on the executable.
+
+### Selecting guest translation units
+
+Capture macOS `sample` profiles during representative gameplay with symbols
+available. Profile separately from timed runs because sampling affects pacing.
+Use the generated directory matching the profiled executable.
+
+```sh
+sample "$PID" 10 1 -file strip.sample
+python3 tools/bench/hot_tus.py "$GENERATED" strip.sample interior.sample --limit 20
+```
+
+Pass the comma-separated stdout to `--hot-tus`. Each capture contributes
+equal weight based on exclusive guest samples under the gameplay thread.
+Check the coverage on stderr. Re-profile after changing the emitter.
+
+The visible pacing report matches GPU completions with presentations by
+sequence and slot. `stages.hook_to_gpu_end_ms` includes queueing and GPU
+work. `gpu_end_to_shown_ms` measures the remaining delay to Metal's reported
+presentation time. Invalid pairs count toward `missing_or_invalid`.
+`hook_to_shown_ms` measures the whole interval from the hook and excludes
+gameplay and input processing. Compare it alongside `display_ms` and
+`unshown`, especially when evaluating refresh cadence.
 
 See [the backend patch](../../patches/mtld3d/README.md) for build instructions.

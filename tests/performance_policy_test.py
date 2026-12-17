@@ -8,6 +8,32 @@ import tempfile
 root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root / 'tools/bench'))
 import frame_trace
+import visible_pacing
+import hot_tus
+
+samples = hot_tus.self_samples("""
+    10 Thread_1
+    + 10 fnv_run_game  (in Game)
+    +   10 g_401000  (in Game)
+    +     4 g_402000  (in Game)
+    +     3 rt_call  (in Game)
+    10 Thread_2
+    + 10 g_401000  (in Game)
+""".splitlines())
+assert samples == {'g_401000': 3, 'g_402000': 4}
+
+stages = frame_trace.parse("""
+[mb-frame] display seq=7 slot=0 real=0 start=1.00 shown=1.01
+[mb-frame] display seq=7 slot=1 real=1 start=1.02 shown=1.03
+[mb-frame] display seq=8 slot=0 real=0 start=1.04 shown=1.05
+[mb-frame] present seq=7 slot=1 gpu_ms=2 end=1.024
+[mb-frame] present seq=7 slot=0 gpu_ms=1 end=1.001
+[mb-frame] present seq=8 slot=0 gpu_ms=-1 end=0
+""".splitlines())
+timing = visible_pacing.presentation_stages(stages, stages['display'])
+assert timing['missing_or_invalid'] == 1
+assert round(timing['gpu_end_interval_ms']['mean']) == 23
+assert round(timing['gpu_end_to_shown_ms']['p95']) == 9
 
 rows = frame_trace.parse("""
 [mb-frame] input frame=12 time=0.992 begin=1

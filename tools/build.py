@@ -497,7 +497,10 @@ def main():
     p.add_argument('--app-name', default=None, help='bundle display name without .app')
     p.add_argument('--jobs', type=int, default=min(os.cpu_count() or 2, 8))
     p.add_argument('--hot-tus', default=os.environ.get('FNV_HOT_TUS', ''),
-                   help='comma-separated generated TU stems to promote from O1 to O2 (FNV_HOT_TUS)')
+                   help='comma-separated generated TU stems to optimize separately (FNV_HOT_TUS)')
+    p.add_argument('--hot-tu-opt', choices=['O2', 'O3', 'Os'],
+                   default=os.environ.get('FNV_HOT_TU_OPT', 'O2'),
+                   help='level for selected --hot-tus with an O1 baseline (default O2)')
     p.add_argument('--tu-opt', choices=['O1', 'O2', 'O3'],
                    default=os.environ.get('FNV_TU_OPT', 'O1'),
                    help='optimisation level for generated guest TUs (default O1, env FNV_TU_OPT)')
@@ -519,6 +522,8 @@ def main():
                         'FNV-Mac-Extension sources in upstream/fme/ (Fallout: New Vegas only)')
     args = p.parse_args()
 
+    if args.hot_tu_opt not in ('O2', 'O3', 'Os'):
+        p.error('--hot-tu-opt/FNV_HOT_TU_OPT must be O2, O3 or Os')
     if args.tu_opt not in ('O1', 'O2', 'O3'):
         p.error('--tu-opt/FNV_TU_OPT must be one of O1, O2, O3')
     profile = GAME_PROFILES[args.game]
@@ -695,7 +700,7 @@ def main():
                 # Generated guest TUs default to -O1 (they are huge; -O2 buys little for a lot of
                 # build time) but --tu-opt/FNV_TU_OPT allows O2/O3, and use the fixed guest window
                 # so the base is a constant, not a live global.
-                level = 'O2' if source.stem in hot_tus and args.tu_opt == 'O1' else args.tu_opt
+                level = args.hot_tu_opt if source.stem in hot_tus and args.tu_opt == 'O1' else args.tu_opt
                 flags = ['-' + level, '-DRT_FIXED_MEM', '-I', str(R)]
                 if not probe and not host_check and not args.no_call_trace:
                     flags.append('-DRT_CALLTRACE')
@@ -925,6 +930,7 @@ def main():
         info['FNVOptimizationLevel'] = args.tu_opt
         if hot_tus and args.tu_opt == 'O1':
             info['FNVHotTranslationUnits'] = sorted(hot_tus)
+            info['FNVHotOptimizationLevel'] = args.hot_tu_opt
         icon_source = M / 'Assets' / profile['icon']
         info.update(compile_icon(tmp, resources_dir, icon_source))
         try:

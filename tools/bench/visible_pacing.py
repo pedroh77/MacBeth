@@ -15,6 +15,20 @@ def intervals(times):
     return frame_trace.stats((b-a)*1000 for a, b in zip(timestamps, timestamps[1:]))
 
 
+def presentation_stages(rows, shown):
+    # Multiple drawables may share a sequence under FG. Match the slot as well.
+    # GPU completion and presentation callbacks need not arrive in order.
+    ends = {(r['seq'], r['slot']): r['end'] for r in rows.get('present', [])
+            if r['gpu_ms'] > 0 and 'seq' in r and 'slot' in r}
+    pairs = [(r, ends.get((r.get('seq'), r['slot']))) for r in shown]
+    valid = [(r, end) for r, end in pairs if end and r['start'] <= end <= r['shown']]
+    return dict(missing_or_invalid=len(shown)-len(valid),
+                hook_to_gpu_end_ms=frame_trace.stats(1000*(end-r['start']) for r, end in valid),
+                gpu_end_to_shown_ms=frame_trace.stats(1000*(r['shown']-end) for r, end in valid),
+                hook_to_shown_ms=frame_trace.stats(1000*(r['shown']-r['start']) for r in shown),
+                gpu_end_interval_ms=intervals(end for _, end in valid))
+
+
 def measure(rows, target, refresh, generated, warmup=3, seconds=8):
     scenes = sorted(r['end'] for r in rows['scene'] if r['gpu_ms'] > 0)
     if not scenes or scenes[-1] - scenes[0] < warmup + seconds:
@@ -44,6 +58,8 @@ def measure(rows, target, refresh, generated, warmup=3, seconds=8):
                 guest_fps=1000/fmean(r['interval_ms'] for r in guest),
                 display_fps=1000/display['mean'], real_fps=1000/actual['mean'],
                 guest_ms=frame_trace.stats(r['interval_ms'] for r in guest),
+                guest_cpu_ms=frame_trace.stats(r['cpu_ms'] for r in guest),
+                stages=presentation_stages(rows, shown),
                 display_ms=display, real_ms=actual, hook_interval_ms=hooks,
                 acquire_ms=frame_trace.stats(r['acquire_ms'] for r in acquire),
                 wait_ms=frame_trace.stats(r['wait_ms'] for r in acquire),

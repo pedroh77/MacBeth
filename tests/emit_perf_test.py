@@ -775,6 +775,7 @@ def build_run(argv, env=None):
     import os
     e = dict(os.environ)
     e.pop("FNV_TU_OPT", None)
+    e.pop("FNV_HOT_TU_OPT", None)
     e.update(env or {})
     return subprocess.run([sys.executable, str(BUILD), *argv], capture_output=True, text=True, env=e)
 
@@ -782,6 +783,9 @@ def build_run(argv, env=None):
 help_text = build_run(["--help"]).stdout
 assert "--tu-opt {O1,O2,O3}" in help_text, help_text
 assert "FNV_TU_OPT" in help_text, help_text
+assert "--hot-tu-opt {O2,O3,Os}" in help_text, help_text
+bad = build_run(["probe", "--out", SCRATCH.name], {"FNV_HOT_TU_OPT": "Ofast"})
+assert bad.returncode != 0 and "hot-tu-opt" in bad.stderr, bad.stderr
 # a bad FNV_TU_OPT is rejected instead of silently falling back to -O1 (the check runs before any
 # build work, so `probe` bails out on the flag rather than on the toolchain)
 bad = build_run(["probe", "--out", str(Path(tempfile.mkdtemp(dir=SCRATCH.name)) / "p")], {"FNV_TU_OPT": "O9"})

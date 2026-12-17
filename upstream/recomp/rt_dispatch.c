@@ -27,18 +27,24 @@ __attribute__((weak)) void fme_macbeth_hostfn_call(CPU *c, uint32_t a) { rt_trap
 #define DISP_LO 0x00400000u
 #define DISP_HI 0x01080000u
 static uint32_t *disp;
-static void disp_build(void) {
+static uint32_t *disp_build(void) {
     uint32_t *t = calloc(DISP_HI - DISP_LO, sizeof *t);
+    if (!t) return NULL; // fn_index can still search the sorted function table.
     for (int i = 0; i < rt_fn_count; i++) {
         uint32_t a = rt_fn_addr[i];
         if (a >= DISP_LO && a < DISP_HI) t[a - DISP_LO] = (uint32_t)i + 1;
     }
-    if (!__sync_bool_compare_and_swap(&disp, NULL, t)) free(t);
+    uint32_t *expected = NULL;
+    if (__atomic_compare_exchange_n(&disp, &expected, t, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+        return t;
+    free(t);
+    return expected;
 }
 static inline int fn_index(uint32_t a) {
     if (a >= DISP_LO && a < DISP_HI) {
-        if (__builtin_expect(!disp, 0)) disp_build();
-        return (int)disp[a - DISP_LO] - 1;
+        uint32_t *table = __atomic_load_n(&disp, __ATOMIC_ACQUIRE);
+        if (__builtin_expect(!table, 0)) table = disp_build();
+        if (table) return (int)table[a - DISP_LO] - 1;
     }
     int lo = 0, hi = rt_fn_count - 1;
     while (lo <= hi) {
@@ -83,7 +89,15 @@ static inline void rt_mem_write_f32(uint32_t addr, float v) {
 }
 
 #ifndef FNV_GAME_OBLIVION
-static int rt_trace_voice(void) { static int on = -1; if (on < 0) on = getenv("FNV_TRACE_VOICE") != NULL; return on; }
+static int voice_trace_enabled = -1;
+static int rt_trace_voice(void) {
+    int on = __atomic_load_n(&voice_trace_enabled, __ATOMIC_RELAXED);
+    if (on < 0) {
+        on = getenv("FNV_TRACE_VOICE") != NULL;
+        __atomic_store_n(&voice_trace_enabled, on, __ATOMIC_RELAXED);
+    }
+    return on;
+}
 static uint64_t rt_trace_ms(void) { static uint64_t t0; uint64_t t = clock_gettime_nsec_np(CLOCK_UPTIME_RAW); if (!t0) t0 = t; return (t - t0) / 1000000ull; }
 static int rt_trace_tickfix(void) { static int on = -1; if (on < 0) on = getenv("FNV_TRACE_TICKFIX") != NULL; return on; }
 
@@ -1182,7 +1196,7 @@ static void rt_skyrim_default_heap_patch(CPU *c) {
 }
 #endif
 
-void rt_call(CPU *c, uint32_t a) {
+static __attribute__((noinline)) void rt_call_slow(CPU *c, uint32_t a) {
     if (__builtin_expect(a >= 0xFEE00000u, 0)) {
         if (__builtin_expect(fme_macbeth_is_hostfn(a), 0)) { fme_macbeth_hostfn_call(c, a); return; }
         if (a < 0xFEE10000u) {
@@ -1249,6 +1263,22 @@ void rt_call(CPU *c, uint32_t a) {
     int i = fn_index(a);
     if (i >= 0) { rt_fn_ptr[i](c); return; }
     rt_fallback(c, a);
+}
+
+void rt_call(CPU *c, uint32_t a) {
+#if !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_OBLIVION)
+    // Keep initialization, tracing, thunks and fallback out of the leaf dispatch.
+    // Skyrim and Oblivion have hooks at ordinary guest addresses.
+    if (a >= DISP_LO && a < DISP_HI &&
+        __atomic_load_n(&voice_trace_enabled, __ATOMIC_RELAXED) == 0) {
+        const uint32_t *table = __atomic_load_n(&disp, __ATOMIC_ACQUIRE);
+        if (table) {
+            uint32_t slot = table[a - DISP_LO];
+            if (slot) return rt_fn_ptr[slot - 1](c);
+        }
+    }
+#endif
+    rt_call_slow(c, a);
 }
 
 int rt_has_fn(uint32_t a) { return fn_index(a) >= 0; }

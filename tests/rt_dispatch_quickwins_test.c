@@ -9,9 +9,9 @@ uint8_t *MEM;
 static int hostfn_checks, hostfn_calls, import_calls, script_calls, fallback_calls, native_calls;
 static void native_target(CPU *c) { (void)c; native_calls++; }
 
-const uint32_t rt_fn_addr[] = { 0x02000000u };
-const GuestFn rt_fn_ptr[] = { native_target };
-const int rt_fn_count = 1;
+const uint32_t rt_fn_addr[] = { 0x00400000u, 0x0107ffffu, 0x02000000u };
+const GuestFn rt_fn_ptr[] = { native_target, native_target, native_target };
+const int rt_fn_count = 3;
 
 int fme_macbeth_is_hostfn(uint32_t a) {
     hostfn_checks++;
@@ -59,5 +59,10 @@ int main(void) {
 
     rt_call(&cpu, FME_HOSTFN_END);
     check("FME host-function range excludes its end", hostfn_calls == 1 && fallback_calls == 3);
+    rt_call(&cpu, 0x00400000u);
+    rt_call(&cpu, 0x0107ffffu);
+    rt_call(&cpu, 0x00400001u);
+    rt_call(&cpu, 0x01080000u);
+    check("direct table edges dispatch and holes fall back", native_calls == 3 && fallback_calls == 5);
     return 0;
 }
