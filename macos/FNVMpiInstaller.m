@@ -5,9 +5,7 @@
 #include <sys/stat.h>
 
 static NSString *const kFNVMpiErrorDomain = @"dev.macbeth.mpi-installer";
-static NSString *const kFNVMpiReleaseTag = @"v0.2.2-mac2";
-static NSString *const kFNVMpiDefaultDownloadURL =
-    @"https://github.com/pedroh77/MPI_Installer_Mac/releases/download/v0.2.2-mac2/mpi_installer-macos-arm64";
+static NSString *const kFNVMpiReleaseTag = @"v0.2.2-mac3";
 
 @implementation FNVMpiPackageInfo
 @end
@@ -20,6 +18,23 @@ static NSString *const kFNVMpiDefaultDownloadURL =
 static BOOL FNVMpiIsDirectory(NSString *path) {
     BOOL isDir = NO;
     return path.length > 0 && [NSFileManager.defaultManager fileExistsAtPath:path isDirectory:&isDir] && isDir;
+}
+
+static NSString *FNVMpiRequiredGameExecutable(NSString *game) {
+    if ([game isEqualToString:@"fo3"]) return @"Fallout3.exe";
+    if ([game isEqualToString:@"fnv"]) return @"FalloutNV.exe";
+    return nil;
+}
+
+static BOOL FNVMpiIsGameRoot(NSString *path, NSString *game) {
+    if (!FNVMpiIsDirectory(path)) return NO;
+    NSString *executable = FNVMpiRequiredGameExecutable(game);
+    if (!executable) return YES;
+    NSString *exePath = [path stringByAppendingPathComponent:executable];
+    struct stat info;
+    return stat(exePath.fileSystemRepresentation, &info) == 0 && S_ISREG(info.st_mode) &&
+           [NSFileManager.defaultManager isReadableFileAtPath:exePath] &&
+           FNVMpiIsDirectory([path stringByAppendingPathComponent:@"Data"]);
 }
 
 static BOOL FNVMpiIsExecutable(NSString *path) {
@@ -275,15 +290,20 @@ static NSString * _Nullable FNVMpiRunCaptureStdout(NSString *executable,
 }
 
 - (void)validateInputs {
-    BOOL allValid = YES;
+    if (self.runningTask) return;
     for (NSString *key in self.gameFields) {
         NSString *p = [FNVMpiInstaller normalizeGameBundlePath:self.gameFields[key].stringValue];
-        if (!FNVMpiIsDirectory(p)) {
-            allValid = NO;
-            break;
+        if (!FNVMpiIsGameRoot(p, key)) {
+            NSString *executable = FNVMpiRequiredGameExecutable(key);
+            self.statusLabel.stringValue = executable
+                ? [NSString stringWithFormat:@"Choose a game folder containing %@ and Data.", executable]
+                : @"Choose the game installation folder.";
+            self.installButton.enabled = NO;
+            return;
         }
     }
-    self.installButton.enabled = allValid && (self.runningTask == nil);
+    self.statusLabel.stringValue = @"Ready to install.";
+    self.installButton.enabled = YES;
 }
 
 - (void)browseGameClicked:(NSButton *)sender {
@@ -294,7 +314,7 @@ static NSString * _Nullable FNVMpiRunCaptureStdout(NSString *executable,
     panel.canChooseDirectories = YES;
     panel.allowsMultipleSelection = NO;
     panel.treatsFilePackagesAsDirectories = NO;
-    panel.message = @"Select the game .app bundle (e.g. Fallout 3.app) or its GameData folder.";
+    panel.message = @"Select the game .app bundle or the game installation folder.";
     if ([panel runModal] == NSModalResponseOK && panel.URL.path.length) {
         NSString *norm = [FNVMpiInstaller normalizeGameBundlePath:panel.URL.path];
         self.gameFields[key].stringValue = norm;
@@ -572,7 +592,9 @@ static NSString * _Nullable FNVMpiRunCaptureStdout(NSString *executable,
 + (NSString *)installerDownloadURL {
     const char *env = getenv("MACBETH_MPI_INSTALLER_URL");
     if (env && env[0]) return [NSString stringWithUTF8String:env];
-    return kFNVMpiDefaultDownloadURL;
+    return [NSString stringWithFormat:
+            @"https://github.com/pedroh77/MPI_Installer_Mac/releases/download/%@/mpi_installer-macos-arm64",
+            kFNVMpiReleaseTag];
 }
 
 + (NSString *)installerSha256URL {
@@ -736,34 +758,14 @@ static NSString * _Nullable FNVMpiRunCaptureStdout(NSString *executable,
                                                        currentGameRoot:(nullable NSString *)gameRoot {
     NSMutableDictionary<NSString *, NSString *> *out = [NSMutableDictionary dictionary];
 
-    if (gameRoot.length && FNVMpiIsDirectory(gameRoot)) {
-        if ([gameDir caseInsensitiveCompare:@"FalloutNV"] == NSOrderedSame) out[@"fnv"] = gameRoot;
-        else if ([gameDir caseInsensitiveCompare:@"Fallout3"] == NSOrderedSame) out[@"fo3"] = gameRoot;
-        else if ([gameDir caseInsensitiveCompare:@"Oblivion"] == NSOrderedSame) out[@"oblivion"] = gameRoot;
-    }
+    NSString *currentRoot = [self normalizeGameBundlePath:gameRoot ?: @""];
+    NSDictionary<NSString *, NSString *> *gameKeys = @{
+        @"falloutnv": @"fnv", @"fallout3": @"fo3", @"oblivion": @"oblivion",
+    };
+    NSString *currentKey = gameDir.length ? gameKeys[gameDir.lowercaseString] : nil;
+    if (currentKey && FNVMpiIsGameRoot(currentRoot, currentKey)) out[currentKey] = currentRoot;
 
-    if (installerPath.length && FNVMpiIsExecutable(installerPath)) {
-        int status = -1;
-        NSString *stdoutText = FNVMpiRunCaptureStdout(installerPath, @[@"detect", @"--json"], &status, NULL);
-        if (status == 0 && stdoutText.length) {
-            id obj = [NSJSONSerialization JSONObjectWithData:[stdoutText dataUsingEncoding:NSUTF8StringEncoding] options:0 error:NULL];
-            if ([obj isKindOfClass:NSDictionary.class]) {
-                NSDictionary *d = (NSDictionary *)obj;
-                NSDictionary *map = @{@"fallout3": @"fo3", @"falloutnv": @"fnv", @"oblivion": @"oblivion"};
-                for (NSString *k in map) {
-                    NSString *shortKey = map[k];
-                    if (out[shortKey].length) continue;
-                    id entry = d[k];
-                    if ([entry isKindOfClass:NSDictionary.class]) {
-                        NSString *p = entry[@"path"];
-                        if ([p isKindOfClass:NSString.class] && FNVMpiIsDirectory(p)) out[shortKey] = p;
-                    }
-                }
-            }
-        }
-    }
-
-    // Native macOS .app fallback
+    // Prefer each user's MacBeth bundle to a system installation of the same game.
     NSArray<NSString *> *appDirs = @[
         [NSHomeDirectory() stringByAppendingPathComponent:@"Applications"],
         @"/Applications",
@@ -773,14 +775,32 @@ static NSString * _Nullable FNVMpiRunCaptureStdout(NSString *executable,
         @"fnv": @"Fallout New Vegas.app",
         @"oblivion": @"Oblivion.app",
     };
-    for (NSString *key in bundles) {
-        if (out[key].length) continue;
-        for (NSString *dir in appDirs) {
-            NSString *gd = [[dir stringByAppendingPathComponent:bundles[key]]
-                            stringByAppendingPathComponent:@"Contents/Resources/GameData"];
-            if (FNVMpiIsDirectory(gd)) {
-                out[key] = gd;
-                break;
+    for (NSString *dir in appDirs) {
+        for (NSString *key in bundles) {
+            if (out[key]) continue;
+            NSString *root = [[dir stringByAppendingPathComponent:bundles[key]]
+                              stringByAppendingPathComponent:@"Contents/Resources/GameData"];
+            if (FNVMpiIsGameRoot(root, key)) {
+                out[key] = root;
+            }
+        }
+    }
+
+    if (FNVMpiIsExecutable(installerPath)) {
+        int status = -1;
+        NSString *stdoutText = FNVMpiRunCaptureStdout(installerPath, @[@"detect", @"--json"], &status, NULL);
+        if (status == 0 && stdoutText.length) {
+            id obj = [NSJSONSerialization JSONObjectWithData:[stdoutText dataUsingEncoding:NSUTF8StringEncoding] options:0 error:NULL];
+            if ([obj isKindOfClass:NSDictionary.class]) {
+                for (NSString *game in gameKeys) {
+                    NSString *key = gameKeys[game];
+                    if (out[key]) continue;
+                    id entry = obj[game];
+                    id path = [entry isKindOfClass:NSDictionary.class] ? entry[@"path"] : nil;
+                    if (![path isKindOfClass:NSString.class]) continue;
+                    NSString *root = [self normalizeGameBundlePath:path];
+                    if (FNVMpiIsGameRoot(root, key)) out[key] = root;
+                }
             }
         }
     }
@@ -789,6 +809,7 @@ static NSString * _Nullable FNVMpiRunCaptureStdout(NSString *executable,
 
 + (NSString *)normalizeGameBundlePath:(NSString *)path {
     if (!path.length) return @"";
+    path = path.stringByExpandingTildeInPath;
     if ([path.pathExtension caseInsensitiveCompare:@"app"] == NSOrderedSame) {
         NSString *gd = [path stringByAppendingPathComponent:@"Contents/Resources/GameData"];
         if (FNVMpiIsDirectory(gd)) return gd;

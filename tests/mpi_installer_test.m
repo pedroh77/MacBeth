@@ -59,6 +59,24 @@ int main(int argc, const char **argv) {
         check([[FNVMpiInstaller normalizeGameBundlePath:dNone] isEqualToString:dNone],
               "normalizeGameBundlePath leaves plain directory unchanged");
 
+        // Prefer the current game only after both Data and the Windows executable exist.
+        for (NSString *game in @[@"FalloutNV", @"Fallout3"]) {
+            NSString *key = [game isEqualToString:@"FalloutNV"] ? @"fnv" : @"fo3";
+            NSString *gameRoot = [root stringByAppendingPathComponent:game];
+            NSString *data = [gameRoot stringByAppendingPathComponent:@"Data"];
+            [fm createDirectoryAtPath:data withIntermediateDirectories:YES attributes:nil error:NULL];
+            NSDictionary *detected = [FNVMpiInstaller detectGamesWithInstallerPath:nil
+                                                                    currentGameDir:game currentGameRoot:gameRoot];
+            check(![detected[key] isEqualToString:gameRoot], "reject current Fallout root without Windows EXE");
+            NSString *exe = [gameRoot stringByAppendingPathComponent:[game stringByAppendingPathExtension:@"exe"]];
+            [@"MZ" writeToFile:exe atomically:YES encoding:NSUTF8StringEncoding error:NULL];
+            detected = [FNVMpiInstaller detectGamesWithInstallerPath:nil currentGameDir:game currentGameRoot:gameRoot];
+            check([detected[key] isEqualToString:gameRoot], "prefer current Fallout root with Windows EXE and Data");
+            [fm removeItemAtPath:data error:NULL];
+            detected = [FNVMpiInstaller detectGamesWithInstallerPath:nil currentGameDir:game currentGameRoot:gameRoot];
+            check(![detected[key] isEqualToString:gameRoot], "reject current Fallout root without Data");
+        }
+
         // 3. parseProgressEventLine:
         NSDictionary *ev1 = [FNVMpiInstaller parseProgressEventLine:
                              @"{\"type\":\"progress\",\"current\":2500,\"total\":10000,\"message\":\"Assets\"}\n"];
