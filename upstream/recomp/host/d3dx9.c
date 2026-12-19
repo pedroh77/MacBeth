@@ -3,6 +3,11 @@
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#ifdef __APPLE__
+#include <CoreFoundation/CoreFoundation.h>
+#include <CoreGraphics/CoreGraphics.h>
+#include <ImageIO/ImageIO.h>
+#endif
 #include "com.h"
 
 uint32_t d3d9_create_texture(uint32_t dev, int cube, uint32_t w, uint32_t h, uint32_t levels, uint32_t usage, uint32_t fmt, uint32_t pool);
@@ -127,8 +132,8 @@ static void D3DXAssembleShader_(CPU *c) { fail_compile(c, 7, 6, 5, "D3DXAssemble
 static void D3DXAssembleShaderFromFileA_(CPU *c) { fail_compile(c, 6, 5, 4, "D3DXAssembleShaderFromFileA"); }
 static void D3DXGetShaderConstantTable_(CPU *c) { P32(ARG(c, 1), 0); RET(c, E_FAIL, 2); }
 
-// ---- DDS ---------------------------------------------------------------------------------------
-typedef struct { uint32_t w, h, depth, mips, fmt, cube, volume, data_off; } DDSInfo;
+// ---- DDS & ImageIO fallback (TGA/PNG/BMP/JPG) --------------------------------------------------
+typedef struct { uint32_t w, h, depth, mips, fmt, cube, volume, data_off, iff; } DDSInfo;
 #define FCC(a, b, c_, d) ((uint32_t)(a) | ((uint32_t)(b) << 8) | ((uint32_t)(c_) << 16) | ((uint32_t)(d) << 24))
 static uint32_t rd32b(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
 static int dds_parse_bytes(const uint8_t *b, uint32_t n, DDSInfo *o) {
@@ -140,6 +145,7 @@ static int dds_parse_bytes(const uint8_t *b, uint32_t n, DDSInfo *o) {
     uint32_t caps2 = rd32b(h + 108);
     o->cube = (caps2 & 0x200) != 0; o->volume = (caps2 & 0x200000) != 0;
     o->data_off = 128;
+    o->iff = 4; // D3DXIFF_DDS
     if (pff & 4) o->fmt = fourcc;                               // DDPF_FOURCC (DXTn, ATIn, or a D3DFMT value)
     else if (bits == 32) o->fmt = rm == 0xFF0000 ? (am ? 21 : 22) : (am ? 32 : 33);
     else if (bits == 24) o->fmt = 20;
@@ -148,13 +154,122 @@ static int dds_parse_bytes(const uint8_t *b, uint32_t n, DDSInfo *o) {
     else return 0;
     return 1;
 }
+#ifdef __APPLE__
+static int looks_like_tga(const uint8_t *b, uint32_t n) {
+    if (n < 18) return 0;
+    uint8_t cmap = b[1], img_type = b[2], bpp = b[16];
+    uint16_t w = (uint16_t)(b[12] | ((uint16_t)b[13] << 8));
+    uint16_t h = (uint16_t)(b[14] | ((uint16_t)b[15] << 8));
+    if (cmap > 1 || w == 0 || h == 0 || w > 16384 || h > 16384) return 0;
+    if (img_type != 1 && img_type != 2 && img_type != 3 && img_type != 9 && img_type != 10 && img_type != 11) return 0;
+    if (bpp != 8 && bpp != 15 && bpp != 16 && bpp != 24 && bpp != 32) return 0;
+    return 1;
+}
+static uint32_t guess_d3dx_iff(const uint8_t *b, uint32_t n) {
+    if (n >= 4 && b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') return 3; // D3DXIFF_PNG
+    if (n >= 3 && b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return 1;              // D3DXIFF_JPG
+    if (n >= 2 && b[0] == 'B' && b[1] == 'M') return 0;                                // D3DXIFF_BMP
+    if (looks_like_tga(b, n)) return 2;                                                // D3DXIFF_TGA
+    return 4;
+}
+static CGImageSourceRef imageio_create_source(const uint8_t *b, uint32_t n, uint32_t *out_iff) {
+    if (!b || n < 8) return NULL;
+    uint32_t iff = guess_d3dx_iff(b, n);
+    if (out_iff) *out_iff = iff;
+    CFDataRef data = CFDataCreateWithBytesNoCopy(kCFAllocatorDefault, b, (CFIndex)n, kCFAllocatorNull);
+    if (!data) return NULL;
+    CFDictionaryRef opts = NULL;
+    if (iff == 2) {
+        const void *keys[1] = { kCGImageSourceTypeIdentifierHint };
+        const void *vals[1] = { CFSTR("com.truevision.tga-image") };
+        opts = CFDictionaryCreate(kCFAllocatorDefault, keys, vals, 1,
+                                  &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
+    }
+    CGImageSourceRef src = CGImageSourceCreateWithData(data, opts);
+    if (opts) CFRelease(opts);
+    CFRelease(data);
+    return src;
+}
+static int imageio_probe_bytes(const uint8_t *b, uint32_t n, DDSInfo *o) {
+    uint32_t iff = 4;
+    CGImageSourceRef src = imageio_create_source(b, n, &iff);
+    if (!src) return 0;
+    int ok = 0;
+    CFDictionaryRef props = CGImageSourceCopyPropertiesAtIndex(src, 0, NULL);
+    if (props) {
+        CFNumberRef w_num = CFDictionaryGetValue(props, kCGImagePropertyPixelWidth);
+        CFNumberRef h_num = CFDictionaryGetValue(props, kCGImagePropertyPixelHeight);
+        int32_t w = 0, h = 0;
+        if (w_num && h_num &&
+            CFNumberGetValue(w_num, kCFNumberSInt32Type, &w) &&
+            CFNumberGetValue(h_num, kCFNumberSInt32Type, &h) &&
+            w > 0 && h > 0 && w <= 16384 && h <= 16384) {
+            o->w = (uint32_t)w; o->h = (uint32_t)h; o->depth = 1; o->mips = 1;
+            o->fmt = 21; // D3DFMT_A8R8G8B8
+            o->cube = 0; o->volume = 0; o->data_off = 0; o->iff = iff;
+            ok = 1;
+        }
+        CFRelease(props);
+    }
+    CFRelease(src);
+    return ok;
+}
+static uint8_t *imageio_decode_bgra(const uint8_t *b, uint32_t n, DDSInfo *o) {
+    uint32_t iff = 4;
+    CGImageSourceRef src = imageio_create_source(b, n, &iff);
+    if (!src) return NULL;
+    CGImageRef img = CGImageSourceCreateImageAtIndex(src, 0, NULL);
+    CFRelease(src);
+    if (!img) return NULL;
+    size_t w = CGImageGetWidth(img), h = CGImageGetHeight(img);
+    if (w == 0 || h == 0 || w > 16384 || h > 16384) { CGImageRelease(img); return NULL; }
+    uint8_t *bgra = calloc(w * h, 4);
+    if (!bgra) { CGImageRelease(img); return NULL; }
+    CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+    CGContextRef ctx = cs ? CGBitmapContextCreate(bgra, w, h, 8, w * 4, cs,
+                                                  (uint32_t)kCGBitmapByteOrder32Little |
+                                                  (uint32_t)kCGImageAlphaPremultipliedFirst)
+                          : NULL;
+    if (cs) CGColorSpaceRelease(cs);
+    if (!ctx) { free(bgra); CGImageRelease(img); return NULL; }
+    CGContextSetBlendMode(ctx, kCGBlendModeCopy);
+    CGContextDrawImage(ctx, CGRectMake(0, 0, (CGFloat)w, (CGFloat)h), img);
+    CGContextRelease(ctx);
+    CGImageRelease(img);
+    // D3D9 textures expect straight (non-premultiplied) alpha in A8R8G8B8 (BGRA byte order).
+    size_t px = w * h;
+    for (size_t i = 0; i < px; i++) {
+        uint8_t *p = bgra + i * 4;
+        uint8_t a = p[3];
+        if (a > 0 && a < 255) {
+            uint32_t b_ = ((uint32_t)p[0] * 255u + (uint32_t)(a >> 1)) / a;
+            uint32_t g_ = ((uint32_t)p[1] * 255u + (uint32_t)(a >> 1)) / a;
+            uint32_t r_ = ((uint32_t)p[2] * 255u + (uint32_t)(a >> 1)) / a;
+            p[0] = b_ > 255u ? 255u : (uint8_t)b_;
+            p[1] = g_ > 255u ? 255u : (uint8_t)g_;
+            p[2] = r_ > 255u ? 255u : (uint8_t)r_;
+        }
+    }
+    o->w = (uint32_t)w; o->h = (uint32_t)h; o->depth = 1; o->mips = 1;
+    o->fmt = 21; // D3DFMT_A8R8G8B8
+    o->cube = 0; o->volume = 0; o->data_off = 0; o->iff = iff;
+    return bgra;
+}
+#endif
+static int image_parse_bytes(const uint8_t *b, uint32_t n, DDSInfo *o) {
+    if (dds_parse_bytes(b, n, o)) return 1;
+#ifdef __APPLE__
+    if (imageio_probe_bytes(b, n, o)) return 1;
+#endif
+    return 0;
+}
 static void fill_image_info(uint32_t info, const DDSInfo *d) {
     P32(info, d->w); P32(info + 4, d->h); P32(info + 8, d->depth ? d->depth : 1); P32(info + 12, d->mips);
-    P32(info + 16, d->fmt); P32(info + 20, d->cube ? 5 : d->volume ? 4 : 3); P32(info + 24, 4 /* D3DXIFF_DDS */);
+    P32(info + 16, d->fmt); P32(info + 20, d->cube ? 5 : d->volume ? 4 : 3); P32(info + 24, d->iff);
 }
 static void D3DXGetImageInfoFromFileInMemory_(CPU *c) {
     DDSInfo d; uint32_t info = ARG(c, 2);
-    if (!dds_parse_bytes(MEM + ARG(c, 0), ARG(c, 1), &d)) { RET(c, D3DXERR_INVALIDDATA, 3); return; }
+    if (!image_parse_bytes(MEM + ARG(c, 0), ARG(c, 1), &d)) { RET(c, D3DXERR_INVALIDDATA, 3); return; }
     fill_image_info(info, &d);
     RET(c, 0, 3);
 }
@@ -173,7 +288,7 @@ static uint8_t *read_host_file(const char *win, uint32_t *out_sz) {
 static void D3DXGetImageInfoFromFileA_(CPU *c) {
     uint32_t sz = 0; uint8_t *buf = read_host_file(GSTR(ARG(c, 0)), &sz);
     if (!buf) { RET(c, D3DXERR_INVALIDDATA, 2); return; }
-    DDSInfo d; int ok = dds_parse_bytes(buf, sz, &d);
+    DDSInfo d; int ok = image_parse_bytes(buf, sz, &d);
     free(buf);
     if (!ok) { RET(c, D3DXERR_INVALIDDATA, 2); return; }
     if (ARG(c, 1)) fill_image_info(ARG(c, 1), &d);
@@ -181,7 +296,35 @@ static void D3DXGetImageInfoFromFileA_(CPU *c) {
 }
 static uint32_t dds_load_bytes(uint32_t dev, const uint8_t *b, uint32_t n, int want_cube, uint32_t caller, DDSInfo *out_info) {
     DDSInfo d;
-    if (!dds_parse_bytes(b, n, &d)) return 0;
+    if (!dds_parse_bytes(b, n, &d)) {
+#ifdef __APPLE__
+        if (!want_cube) {
+            uint8_t *bgra = imageio_decode_bgra(b, n, &d);
+            if (bgra) {
+                if (out_info) *out_info = d;
+                uint32_t tex = d3d9_create_texture(dev, 0, d.w, d.h, 1, 0, d.fmt, 1 /* MANAGED */);
+                if (!tex) { free(bgra); return 0; }
+                uint32_t pitch = 0, size = 0;
+                uint32_t dst = d3d9_texture_level_data(tex, 0, 0, &pitch, &size);
+                if (dst) {
+                    uint32_t src_row = d.w * 4u;
+                    for (uint32_t r = 0; r < d.h; r++) {
+                        if ((uint64_t)r * pitch >= size) break;
+                        uint32_t copy_n = src_row < pitch ? src_row : pitch;
+                        uint32_t cap = size - r * pitch;
+                        if (copy_n > cap) copy_n = cap;
+                        if (copy_n) memcpy(MEM + dst + r * pitch, bgra + (size_t)r * src_row, copy_n);
+                    }
+                    d3d9_texture_check(tex, caller, "imageio-after-copy");
+                }
+                free(bgra);
+                d3d9_texture_dirty(tex);
+                return tex;
+            }
+        }
+#endif
+        return 0;
+    }
     if (out_info) *out_info = d;
     uint32_t faces = want_cube && d.cube ? 6 : 1;
     int blk = d3d_fmt_block(d.fmt);

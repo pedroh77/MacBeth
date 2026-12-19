@@ -976,7 +976,10 @@ static void FNVTestWabbajackProfile(void) {
     FNVEnsureDirectory(dir);
     NSString *order = @"00000000-0000-0000-0000-000000000001";
     NSString *payload = @"00000000-0000-0000-0000-000000000002";
-    FNVWriteText([dir stringByAppendingPathComponent:order], @"+High\r\n-Disabled\r\n+Low\r\n+Incomplete\r\n+Crash Logger\r\n+itr nvse\r\n");
+    NSArray *native = @[@"weapon_lag_fix", @"VATSLagFix", @"MuzzleFlashFix", @"ExternalEmittanceFix", @"DoF-Fix", @"ActorCauseSaveBloatFix", @"ViewmodelShakeFix", @"zlibUpdate", @"Alpha Fixes"];
+    FNVWriteText([dir stringByAppendingPathComponent:order],
+                 [@"+High\r\n-Disabled\r\n+Low\r\n+Incomplete\r\n+Crash Logger\r\n+itr nvse\r\n+"
+                  stringByAppendingString:[native componentsJoinedByString:@"\r\n+"]]);
     FNVWriteText([dir stringByAppendingPathComponent:payload], @"abc");
     NSMutableArray *directives = [NSMutableArray arrayWithObject:
         @{@"$type":@"InlineFile", @"To":@"profiles\\Test\\modlist.txt", @"SourceDataID":order}];
@@ -985,6 +988,9 @@ static void FNVTestWabbajackProfile(void) {
             @"To":[NSString stringWithFormat:@"mods\\%@\\textures\\test.dds",name]}];
     }
     [directives addObject:@{@"$type":@"FromArchive", @"To":@"mods/Crash Logger/NVSE/Plugins/CrashLogger.dll"}];
+    for (NSString *name in native)
+        [directives addObject:@{@"$type":@"FromArchive",
+                                @"To":[NSString stringWithFormat:@"mods/%@/NVSE/Plugins/%@.dll", name, name]}];
     [directives addObject:@{@"$type":@"FromArchive", @"To":@"mods/itr nvse/NVSE/Plugins/itr-nvse.dll"}];
     [directives addObject:@{@"$type":@"FromArchive", @"To":@"mods/itr nvse/NVSE/Plugins/scripts/ln_itr-nvse-mcm.txt",
                             @"ArchiveHashPath":@[@"mQl3rfUsvEQ=", @"ln_itr-nvse-mcm.txt"]}];
@@ -1007,11 +1013,13 @@ static void FNVTestWabbajackProfile(void) {
     NSDictionary *itr = @{@"game":@"FalloutNV", @"compatible":@YES, @"itrScripts":@YES, @"hash":@"mQl3rfUsvEQ="};
     FNVCheck([plan prepareProfile:@"Test" entries:@[itr] progress:[NSProgress progressWithTotalUnitCount:1] error:NULL],
              @"stages verified inline assets");
-    FNVCheck([[plan.mods valueForKey:@"name"] isEqual:@[@"Low", @"High"]] && plan.skipped.count == 3,
+    FNVCheck([[plan.mods valueForKey:@"name"] isEqual:@[@"Low", @"High"]] && plan.skipped.count == 3 + native.count,
              @"MO2 priority, disabled mods and incomplete mod exclusion");
     NSString *skipped = [plan.skipped componentsJoinedByString:@" "];
     FNVCheck([skipped containsString:@"incomplete itr script files"], @"a missing companion excludes the itr runner");
     FNVCheck([skipped containsString:@"logs memory faults"], @"review describes native coverage for skipped DLLs");
+    for (NSString *feature in @[@"weapon HUD timer", @"VATS targets", @"muzzle flash light", @"sky colors", @"depth of field", @"ActorCause lists", @"viewmodel position", @"system zlib", @"alpha blending"])
+        FNVCheck([skipped containsString:feature], [@"review describes " stringByAppendingString:feature]);
     NSURL *low = [plan.root URLByAppendingPathComponent:plan.mods.firstObject[@"id"]];
     FNVCheck([NSFileManager.defaultManager fileExistsAtPath:
               [low URLByAppendingPathComponent:@"Sound/fx/amb/~casinos/sample.wav"].path],

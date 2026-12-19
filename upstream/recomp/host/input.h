@@ -4,6 +4,7 @@
 // Shared input state fed by the window (real input) and by an input script (automation), read by
 // the DirectInput shims. Thread-safe.
 void input_key(int dik, int down);                 // DirectInput scancode (DIK_*)
+int input_prefer_keyboard(uint32_t buttons, uint32_t left, uint32_t right);
 void input_mouse_move(int dx, int dy);
 void input_mouse_wheel(int dz);
 void input_mouse_button(int b, int down);

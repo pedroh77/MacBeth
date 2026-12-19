@@ -87,7 +87,257 @@ static void test_player_model_refresh(void) {
     assert(visits == 2 && visited[0] == replacement);
 }
 
+static unsigned render_calls;
+static uint32_t render_this(uint32_t addr, uint32_t obj, int count, const uint32_t *args) {
+    switch (render_calls++) {
+    case 0:
+        assert(addr == 0x875e40 && obj == 100 && count == 2);
+        assert(args[0] == 20 && args[1] == 21 && rds8(0x12023d4));
+        break;
+    case 1:
+        assert(addr == 0xb97550 && obj == 200 && count == 6);
+        assert(args[0] == 4 && args[1] == 300 && args[2] == 21 && args[3] == 21);
+        assert(!args[4] && args[5] == 1);
+        break;
+    case 2:
+        assert(addr == 0x875fd0 && obj == 100 && count == 4 && !rds8(0x12023d4));
+        for (int i = 0; i < 4; i++) assert(args[i] == 20u + i);
+        break;
+    default: assert(0);
+    }
+    return 0;
+}
+
+static void test_render_fixes(void) {
+    uint32_t node = fixture_alloc(0x98);
+    for (int i = 0; i < 3; i++) {
+        wrsf(node + 0x58 + 4*i, -i - 1);
+        wrsf(node + 0x8c + 4*i, i + 100);
+    }
+    fme_viewmodel_shake = 1;
+    assert(!fme_center_viewmodel(node));
+    wrs8(0x11de9d1, 1);
+    assert(fme_center_viewmodel(node));
+    assert(!fme_center_viewmodel(node));
+    assert(fme_align_viewmodel(node));
+    fme_restore_viewmodel(node + 4);
+    for (int i = 0; i < 3; i++) {
+        assert(!rdsf(node + 0x58 + 4*i));
+        assert(!rdsf(node + 0x8c + 4*i));
+    }
+    fme_restore_viewmodel(node);
+    assert(!fme_align_viewmodel(node));
+    for (int i = 0; i < 3; i++) {
+        assert(rdsf(node + 0x58 + 4*i) == -i - 1);
+        assert(rdsf(node + 0x8c + 4*i) == i + 100);
+    }
+    fme_viewmodel_shake = 0;
+    wrs8(0x11de9d1, 0);
+
+    uint32_t args = fixture_alloc(24), sky = fixture_alloc(0xc0);
+    uint32_t from = fixture_alloc(4), to = fixture_alloc(4), colors = fixture_alloc(16);
+    uint32_t current = fixture_alloc(0x180), outgoing = fixture_alloc(0x180);
+    wrs32(0x11dea20, sky);
+    wrs32(sky + 0x10, current);
+    wrs32(sky + 0x14, outgoing);
+    wrs32(current + 0x168, 11);
+    wrs32(current + 0x17c, 12);
+    wrs32(outgoing + 0x168, 21);
+    wrs32(outgoing + 0x17c, 22);
+    wrs32(to, 5);
+    wrs32(args, colors);
+    wrs32(args + 4, current);
+    wrs32(args + 16, from);
+    wrs32(args + 20, to);
+    assert(fme_emittance_weather(outgoing) == outgoing);
+    assert(fme_emittance_weather(0) == current);
+    assert(fme_emittance_colors(sky, args));
+    assert(rds32(colors) == 11 && rds32(colors + 4) == 12);
+    assert(rds32(colors + 8) == 21 && rds32(colors + 12) == 22);
+    wrs32(sky + 0x14, 0);
+    assert(fme_emittance_colors(sky, args) && rds32(colors + 12) == 12);
+    wrs32(to, 6);
+    assert(!fme_emittance_colors(sky, args));
+    emittance_weather = 0;
+
+    uint32_t shader = fixture_alloc(0x34), material = fixture_alloc(0x44);
+    assert(!fme_emittance_material(shader, material));
+    wrs32(shader + 0x24, 0x20000000);
+    wrsf(shader + 0x28, 1.5f);
+    wrsf(shader + 0x30, -9.f);
+    wrsf(material + 0x40, .5f);
+    for (int i = 0; i < 3; i++) wrsf(sky + 0x3c + 9*12 + 4*i, i + 1);
+    assert(fme_emittance_material(shader, material));
+    assert(rdsf(0x1202010) == .5f && rdsf(0x1202014) == 1.f);
+    assert(rdsf(0x1202018) == 1.5f && rdsf(0x120201c) == 1.f);
+    wrsf(shader + 0x30, 30.f);
+    assert(fme_emittance_material(shader, 0) && rdsf(0x1202010) == 1.f);
+    wrs32(0x11dea20, 0);
+    assert(!fme_emittance_material(shader, material));
+
+    const FMEInterface *old = fx;
+    FMEInterface api = {.call_this = render_this};
+    fx = &api;
+    for (unsigned i = 0; i < 4; i++) wrs32(args + 4*i, 20 + i);
+    wrs32(0x11f91ac, 200);
+    wrs32(0x11f4748, 300);
+    fme_render_dof(100, args);
+    assert(!render_calls);
+    wrs8(0x12023d4, 1);
+    fme_render_dof(100, args);
+    fme_render_image_space(100, args);
+    assert(render_calls == 3 && rds8(0x12023d4));
+    wrs8(0x12023d4, 0);
+    wrs32(0x11f91ac, 0);
+    wrs32(0x11f4748, 0);
+    fx = old;
+}
+
+static void fixture_log(const char *fmt, ...) { (void)fmt; }
+
+static void test_native_profile(void) {
+    const FMEInterface *old = fx;
+    FMEInterface api = {.log = fixture_log};
+    fx = &api;
+    const char *file = "MacBethVNV.ini", *alpha = "../NVSE/Plugins/FART.ini";
+    const char *plugins[] = {"ML Utilities Checker.esm", "d20Fixes.esm", "d20Consistency.esm"};
+    const char *settings[] = {file, alpha, stewie_path};
+    for (int i = 0; i < 3; ++i) snprintf(ini_loaded[nloaded++], 128, "%s", settings[i]);
+    uint32_t dh = fixture_alloc(0x228);
+    wrs32(0x11c3f2c, dh);
+    for (int i = 0; i < 3; ++i) {
+        uint32_t plugin = fixture_alloc(0x50);
+        strcpy(gp(plugin + 0x20), plugins[i]);
+        wrs32(dh + 0x21c + i * 4, plugin);
+    }
+    wrs32(dh + 0x218, 2);
+    fme_load_native_fixes();
+    assert(!fme_zlib_update && !fme_alpha_blend && !fme_vats_lag);
+    wrs32(dh + 0x218, 3);
+    fme_load_native_fixes();
+    assert(fme_zlib_update && fme_alpha_blend && fme_tex_effect && fme_patch_particles && fme_vats_lag);
+    strcpy(ini_find(alpha, "Main", "bForcePatchParticles", 1)->val, "0");
+    strcpy(ini_find(file, "Fixes", "zlibUpdate", 1)->val, "0");
+    fme_load_native_fixes();
+    assert(!fme_zlib_update && fme_alpha_blend && fme_tex_effect && !fme_patch_particles);
+    strcpy(ini_find(file, "Fixes", "AlphaFixes", 1)->val, "0");
+    fme_load_native_fixes();
+    assert(!fme_alpha_blend && !fme_tex_effect && !fme_patch_particles);
+    wrs32(0x11c3f2c, 0);
+    fme_load_native_fixes();
+    for (int i = 0; i < 3; ++i) fme_clear_ini(settings[i]);
+    fx = old;
+}
+
+static uint32_t as_particles(uint32_t fn, uint32_t obj, int n, const uint32_t *args) {
+    assert(obj && !n && !args && fn == 0x410000);
+    return obj;
+}
+
+static void test_alpha_fixes(void) {
+    uint32_t shader = fixture_alloc(0x30), alpha = fixture_alloc(0x20);
+    wrsf(shader + 0x28, .5f);
+    wrsf(shader + 0x2c, 1.f);
+    assert(fme_blend_required(shader, 0));
+    wrs32(shader + 0x24, 8);
+    assert(!fme_blend_required(shader, alpha));
+    wrs16(alpha + 0x18, 1);
+    assert(fme_blend_required(shader, alpha) && !fme_blend_required(0, alpha));
+    wrsf(shader + 0x2c, .5f);
+    assert(fme_blend_required(shader, 0));
+
+    const FMEInterface *old = fx;
+    FMEInterface api = {.call_this = as_particles};
+    fx = &api;
+    uint32_t pass = fixture_alloc(4), geo = fixture_alloc(0xac), vt = fixture_alloc(0x34);
+    wrs32(0x11f91e0, pass);
+    wrs32(pass, geo);
+    wrs32(geo, vt);
+    wrs32(geo + 0xa8, shader);
+    wrs32(shader + 0x24, 1u << 22);
+    assert(!fme_suppress_tmsaa());
+    fme_tex_effect = 1;
+    assert(fme_suppress_tmsaa());
+    fme_tex_effect = 0;
+    fme_patch_particles = 1;
+    assert(!fme_suppress_tmsaa());
+    wrs32(vt + 0x30, 0x410000);
+    assert(fme_suppress_tmsaa());
+    fme_patch_particles = 0;
+    wrs32(0x11f91e0, 0);
+    fx = old;
+}
+
+static void test_native_fixes(void) {
+    uint32_t manager = fixture_alloc(0x24c), buffer = fixture_alloc(16);
+    wrs32(0x11ddf38, manager);
+    wrs32(buffer + 8, 100);
+    wrs32(buffer + 12, 16);
+    assert(fme_actor_cause_count(buffer, 2) == 2 && rds32(buffer + 12) == 16);
+    fme_actor_cause = 1;
+    wrs8(manager + 0x248, 7);
+    assert(!fme_actor_cause_count(buffer, 2) && rds32(buffer + 12) == 96);
+    wrs8(manager + 0x248, 8);
+    wrs32(buffer + 12, 16);
+    assert(fme_actor_cause_count(buffer, UINT32_MAX) == UINT32_MAX);
+    assert(fme_actor_cause_count(buffer, 3) == 3 && rds32(buffer + 12) == 16);
+    assert(!fme_actor_cause_count(buffer, 2) && rds32(buffer + 12) == 100);
+    wrs32(buffer + 12, 101);
+    assert(fme_actor_cause_count(buffer, 1) == 1 && rds32(buffer + 12) == 101);
+    fme_actor_cause = 0;
+    wrs32(0x11ddf38, 0);
+
+    uint32_t hud = fixture_alloc(0x244);
+    wrs32(0x11d96c0, hud);
+    assert(!fme_weapon_timer_site(hud + 0x224));
+    fme_weapon_timer = 1;
+    assert(fme_weapon_timer_site(hud + 0x224));
+    assert(!fme_weapon_timer_site(0x11f6394));
+    assert(!fme_weapon_timer_site(hud + 0x228));
+    wrs32(0x11d96c0, 0);
+    assert(!fme_weapon_timer_site(hud + 0x224));
+    fme_weapon_timer = 0;
+
+    uint32_t menu = fixture_alloc(0xfc);
+    assert(!fme_vats_refresh(menu));
+    wrs8(menu + 0xf8, 1);
+    assert(fme_vats_refresh(menu));
+
+    uint32_t flash = fixture_alloc(0x14), light = fixture_alloc(0x34);
+    wrs32(flash + 0x10, light);
+    wrs8(light + 0x30, 0xa0);
+    fme_sync_muzzle_light(flash);
+    assert(rds8(light + 0x30) == 0xa0);
+    fme_muzzle_light = 1;
+    fme_sync_muzzle_light(flash);
+    assert(rds8(light + 0x30) == 0xa1);
+    wrs8(flash, 1);
+    fme_sync_muzzle_light(flash);
+    assert(rds8(light + 0x30) == 0xa0);
+    fme_muzzle_light = 0;
+
+    fme_real_hold = 1;
+    assert(fme_hold_elapsed(2., .25f, .5f) == 2.25);
+    assert(fme_hold_elapsed(2., .25f, 0.f) == 2.);
+    fme_real_hold = 0;
+
+    uint32_t victim = fixture_alloc(0x6c), process = fixture_alloc(0x244);
+    uint32_t hit = fixture_alloc(0x34);
+    wrs32(victim + 0x68, process);
+    wrs32(process + 0x240, hit);
+    wrs32(hit + 0x30, 0x123450);
+    fme_kill_source = 1;
+    assert(fme_hit_weapon(victim) == 0x123450);
+    wrs32(process + 0x28, 2);
+    assert(!fme_hit_weapon(victim));
+    fme_kill_source = 0;
+}
+
 void test_vnv_handlers(void) {
+    test_render_fixes();
+    test_native_fixes();
+    test_alpha_fixes();
+    test_native_profile();
     test_native_utilities();
     const FMEInterface *old = fx;
     FMEInterface api = {.alloc = fixture_alloc, .free = fixture_free, .extract_args = fixture_args, .call_this = fixture_this};

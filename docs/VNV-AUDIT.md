@@ -126,9 +126,47 @@ Run `python3 tests/vnv_gameplay.py prepare build/vnv-replay`. Use a disposable c
 
 1. Launch the game executable with FME_AUTORUN_FILE pointing to the absolute path of the generated setup file. Confirm the GPStart save and co-save exist in the isolated profile.
 2. Launch again with FME_AUTORUN_FILE pointing to exercise and FNV_INPUT_SCRIPT pointing to inputs. Run `python3 tests/vnv_gameplay.py verify /path/to/fnv.log` on the second run. The inputs use frame numbers and assume default key bindings and English console output.
+3. For the combat save test, remove FNV_INPUT_SCRIPT and point FME_AUTORUN_FILE at roundtrip. This loads GPStart, spawns a bloatfly, adds seven caps, saves GPCombat, removes the caps and reloads GPCombat. Run `python3 tests/vnv_gameplay.py verify-roundtrip /path/to/fnv.log`. The check requires the GPCombat co-save, the restored caps, quest stage, equipped weapon and HUD.
 
 ## Next checks
 
 1. Inspect sight alignment visually and test perks, dialogue, quest completion and long play sessions. Track remaining DLL-only rendering, engine and gameplay fixes separately.
 2. Retest TTW in game once the two missing mod directories referenced by the local TTW profile are available. The TTW scanner and installer fixtures passed.
 3. Retest Extended after the change to the UI Organizer version check. Exercise Enhanced Movement, Bad Touch hazards and CC rain during a weather transition.
+
+## Native fixes in the translated runtime
+
+The Wabbajack installer skips the Windows DLLs. For the nine standalone fixes below it describes the corresponding FME/host behavior in the installation review. Each row covers a specific behavior, and the Stewie row covers only the listed switches.
+
+| Windows mod or INI key | MacBeth behavior |
+| --- | --- |
+| `FastWeaponLagFix` | Skips the minimum-frame sleep in the weapon HUD timer. It keeps the game's time clamp and leaves the main timer to MacBeth's Tick Fix. |
+| `VATSLagFix` | Refreshes targets when VATS requests it, independently of the vanilla two-second check. |
+| `MuzzleFlashLightFix` | Sets the light's visibility from the flash's active state each time the game updates that light. |
+| `ActorCauseSaveBloatFix` | Omits transient ActorCause lists from new saves. On load, consumes the old records only when their count and version-specific stride fit the enclosing chunk. |
+| `ExternalEmittanceFix` | Preserves the color index when cloning unlit shaders and applies sky colors and emissive multipliers during weather transitions. |
+| `DepthOfFieldFix` | Runs the game's DoF pass before the first-person model, uses a floating-point target and suppresses the duplicate pass in image space. MacBeth's separate SceneFX DoF setting is unchanged. |
+| `ViewmodelShakeFix` | Centers the viewmodel temporarily, aligns the camera to the eye node outside VATS when applicable, and restores the local and world translations before the engine updates the node again. |
+| `AlphaFixes` (`Alpha Fixes.dll`) | Preserves engine blend factors/state cache when alpha blending is required and suppresses transparency MSAA on texture effects and `NiParticles` (`FART.ini` `bForcePatchParticles`). |
+| `zlibUpdate` (`zlibUpdate.dll`) | Routes supported 32-bit `z_stream` inflate callers through macOS system `zlib` once activated, leaving earlier streams on the translated implementation. |
+| Stewie Tweaks | Honors the INI switches for VATS cancellation, lockpick entry, hacking transition, save-menu close, and shorter dialogue and start-menu delays. It also honors NPC light update frequency, unscaled Pip-Boy light and holster holds, harmless-explosion indicator suppression, explosion knockback direction and kill-challenge weapon attribution. |
+
+FME reads the winning Stewie INI at startup. Profiles containing ML Utilities Checker, d20Fixes and d20Consistency enable the nine standalone fixes by default. This detects existing VNV profiles even if their installer skipped every DLL-only mod. Other profiles default to off. Override individual keys under `[Fixes]` in `Data/Config/MacBethVNV.ini` with 0 or 1 and relaunch. For example, `DepthOfFieldFix=0` disables the change to the game's DoF pass. The Stewie switches remain independent of that file.
+
+Additional host and FME updates in the same cycle:
+
+* `upstream/recomp/host/d3dx9.c`: adds a macOS `ImageIO` fallback for TGA/PNG/BMP/JPG textures when a mod supplies non-DDS images.
+* `upstream/recomp/host/input.c`: dynamically switches between keyboard/mouse and XInput gamepad on real activity (`input_prefer_keyboard`) so keyboard controls including VATS still respond with a controller connected.
+* `upstream/fme/`: bumps reported versions to ShowOff 184, Stewie Tweaks 960 and `MCM Extensions` 1, adds `ToANSIChar` / `GetSpellUsageNumEx`, and deduplicates hoisted lambda/script parameter declarations in `fme_script.c`.
+
+### Base validation on 2026-12-19
+
+The Steam translation included 38 new hook sites. In an isolated 11.8.26 Base profile with all 22 plugins, the startup log reported all seven standalone fixes off with explicit zero overrides and on again after removing the test INI. Both runs retained the 0.25-second NPC light interval and Stewie hold and VATS settings.
+
+The headless Goodsprings run passed the HUD, ISControl, menu, quest and combat checks. Health fell from 200 to 190.25 and ammunition from 120 to 118. The GPCombat test restored 20 caps after a temporary reduction to 13, stage 10 of quest 0010A214 and equipped form 000E3778. The game wrote and read the matching FME co-save. Both the initial and final runs warned about a missing `RagdollConstraint\Default.rdt`, an action link outside a menu trait and conflicting blend values in `2hlattackloop.kf`.
+
+One earlier replay entered VATS mode 2 and reached menus 1056 and 1059. The final build's replay kept reporting mode 0 even with the weapon drawn. The crosshair reference stayed on 00107D91 while the spawned creature was in combat. Target refresh and cancellation still need a repeatable in-game test.
+
+The guest-memory tests check weather colors, material parameters, DoF call ordering, viewmodel translation restoration, save chunk boundaries, timer selection, VATS refresh requests, light flags and hit attribution. These checks do not measure lighting parity, long-term save growth or differences in frame times with the Windows plugins.
+
+Engine Optimizations, Depth Resolve, shader loading, viewmodel shading, climate, terrain and LOD still need dedicated work.

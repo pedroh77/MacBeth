@@ -32,6 +32,7 @@ with tempfile.TemporaryDirectory(prefix='fnv-fme-shim-') as temp:
             '-I', str(host),
             str(root / 'tests/fme_shim_test.c'),
             str(host / 'fme_macbeth_shim.c'),
+            '-lz',
             *LIBRARIES,
             '-o', str(binary),
         ],

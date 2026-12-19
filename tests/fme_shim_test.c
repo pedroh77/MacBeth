@@ -4,6 +4,7 @@
 // side: the register file (GPR offsets, x87 TOP byte, the shift-register pop) and the host-function
 // table (allocation, dedup, dispatch, and the cdecl argument list that is consumed on return).
 #include <assert.h>
+#include <zlib.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -91,10 +92,47 @@ static uintptr_t seen_ctx;
 static void hostfn_a(CPU *c) { (void)c; calls_a++; }
 static void hostfn_b(CPU *c, uintptr_t ctx) { (void)c; calls_b++; seen_ctx = ctx; }
 
+_Atomic int fme_zlib_update;
+int fnv_inflate_init(uint32_t, uint32_t, uint32_t);
+int fnv_inflate_step(uint32_t, int, uint32_t *);
+int fnv_inflate_end(uint32_t, uint32_t *);
+
+static void test_inflate(void) {
+    const char text[] = "A compressed game record split over several reads";
+    uint32_t a = 0x50000, b = 0x52000, in = 0x60000, out = 0x70000, rc;
+    uLongf n = 256;
+    assert(compress(MEM + in, &n, (const Bytef *)text, sizeof(text)) == Z_OK);
+    P32(a + 28, a + 56);
+    P32(a + 32, 0x474460);
+    assert(!fnv_inflate_init(0x4742b1, a, 56));
+    fme_zlib_update = 1;
+    assert(!fnv_inflate_step(a, 0, &rc) && !fnv_inflate_end(a, &rc));
+    assert(!fnv_inflate_init(0, a, 56) && !fnv_inflate_init(0xafc53c, a, 55));
+    assert(!fnv_inflate_init(0x4742b1, UINT32_MAX - 10, 56));
+    assert(fnv_inflate_init(0x4742b1, a, 56) && fnv_inflate_init(0xafc53c, b, 56));
+    P32(a, in); P32(a + 4, n); P32(a + 12, out); P32(a + 16, 7);
+    assert(fnv_inflate_step(a, Z_NO_FLUSH, &rc) && rc == Z_OK);
+    assert(G32(a + 20) == 7 && G32(a + 12) == out + 7 && G32(a + 16) == 0);
+    P32(b, UINT32_MAX - 2); P32(b + 4, 8); P32(b + 12, out + 128); P32(b + 16, 128);
+    assert(fnv_inflate_step(b, 0, &rc) && (int)rc == Z_STREAM_ERROR);
+    P32(b, in + 1);
+    assert(fnv_inflate_step(b, 0, &rc) && (int)rc == Z_DATA_ERROR);
+    assert(fnv_inflate_end(b, &rc) && rc == Z_OK);
+    fme_zlib_update = 0;
+    P32(a + 16, 128);
+    assert(fnv_inflate_step(a, 0, &rc) && rc == Z_STREAM_END);
+    assert(G32(a + 8) == n && G32(a + 20) == sizeof(text) && !memcmp(text, MEM + out, sizeof(text)));
+    assert(G32(a + 28) == a + 56 && G32(a + 32) == 0x474460);
+    assert(fnv_inflate_end(a, &rc) && rc == Z_OK && !G32(a + 28));
+    assert(!fnv_inflate_end(a, &rc));
+    check("zlib preserves Win32 streams across partial reads and activation changes", 1);
+}
+
 int main(void) {
     void *window = fnv_reserve_guest();
     assert(window != MAP_FAILED);
     MEM = window;
+    test_inflate();
     // A bound CPU, as host_thread_init leaves it.
     static CPU cpu;
     SETREG(&cpu, R_ESP, 0x00080000);

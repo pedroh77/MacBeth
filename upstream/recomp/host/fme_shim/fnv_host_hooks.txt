@@ -1,3 +1,11 @@
 # MacBeth host hooks into the translated game, added to the translation with emit.py --hooks.
 # FME's frame tick: once per frame, from Main::OnIdle_PollControls (0x86f390, entry).
 86f390 void fme_frame(CPU *); fme_frame(c);
+# Controls::Poll has already checked the XInput result and bDisable360Controller.
+# Take the game's keyboard path after keyboard/mouse activity, including VATS.
+a2305f { int input_prefer_keyboard(uint32_t,uint32_t,uint32_t); if (input_prefer_keyboard(rd32(0x11f35ac), rd32(0x11f35b0), rd32(0x11f35b4))) goto L_a23068; }
+# zlib Update. The guest owns the 32-bit stream and buffers. Only the two
+# supported init callers can opt a stream into the host implementation.
+b43fe0 { int fnv_inflate_init(uint32_t,uint32_t,uint32_t); if (fnv_inflate_init(rd32(R_esp), rd32(R_esp+4), rd32(R_esp+12))) { R_eax = 0; R_esp += 4; return; } }
+b44000 { int fnv_inflate_step(uint32_t,int,uint32_t *); uint32_t result; if (fnv_inflate_step(rd32(R_esp+4), rd32(R_esp+8), &result)) { R_eax = result; R_esp += 4; return; } }
+b45db0 { int fnv_inflate_end(uint32_t,uint32_t *); uint32_t result; if (fnv_inflate_end(rd32(R_esp+4), &result)) { R_eax = result; R_esp += 4; return; } }

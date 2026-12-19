@@ -20,6 +20,7 @@ entry points, `com_*`, `host_path`, `MEM`, `gmalloc` and `gfree` stubbed by the 
 No game files or Apple frameworks are needed.
 """
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
@@ -27,6 +28,10 @@ from native_test_toolchain import COMPILER, PLATFORM_FLAGS, LIBRARIES
 
 root = Path(__file__).resolve().parents[1]
 host = root / 'upstream/recomp/host'
+apple_frameworks = (
+    ['-framework', 'CoreFoundation', '-framework', 'CoreGraphics', '-framework', 'ImageIO']
+    if sys.platform == 'darwin' else []
+)
 
 with tempfile.TemporaryDirectory(prefix='fnv-dds-align-') as temp:
     binary = Path(temp) / 'd3dx9-dds-align-test'
@@ -43,6 +48,7 @@ with tempfile.TemporaryDirectory(prefix='fnv-dds-align-') as temp:
             '-I', str(host),
             '-I', str(root / 'upstream/recomp'),
             str(root / 'tests/d3dx9_dds_align_test.c'),
+            *apple_frameworks,
             *LIBRARIES,
             '-o', str(binary),
         ],

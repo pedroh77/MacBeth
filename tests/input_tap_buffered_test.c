@@ -84,6 +84,24 @@ int main(void) {
     input_script_release_scancode(31);
     input_set_scancode_disabled(31, 0);
 
-    printf("%s\n", name ? "FAILED" : "PASS: input_script_tap_buffered verified (polling, queue, mouse, hold/disable)");
+    // A connected pad must not permanently mask the VATS key. Switching
+    // uses new presses, not releases, repeat events or neutral stick noise.
+    check("pad button takes focus", !input_prefer_keyboard(0x1000, 0, 0));
+    input_key(47, 1);
+    check("V takes focus from held pad button", input_prefer_keyboard(0x1000, 0, 0));
+    input_key(47, 0);
+    check("release and drift do not switch devices", input_prefer_keyboard(30u << 24, 7800, 8500));
+    check("trigger press selects pad", !input_prefer_keyboard(31u << 24, 0, 0));
+    input_script_tap_buffered(47);
+    check("script tap leaves pad selected", !input_prefer_keyboard(0, 0, 0));
+    input_mouse_button(1, 1);
+    check("aim selects mouse", input_prefer_keyboard(0, 0, 0));
+    check("left stick selects pad", !input_prefer_keyboard(0, 0x90000000, 0));
+    input_mouse_button(1, 0);
+    check("mouse release leaves pad selected", !input_prefer_keyboard(0, 0, 0));
+    input_mouse_move(3, 0);
+    check("mouse movement selects keyboard and mouse", input_prefer_keyboard(0, 0, 0));
+    check("right stick selects pad", !input_prefer_keyboard(0, 0, 11000));
+    printf("%s\n", name ? "FAILED" : "PASS: input polling, queue, mouse, hold/disable and device switching");
     return name ? 1 : 0;
 }

@@ -243,7 +243,16 @@ static NSArray *ReadLines(NSURL *url) {
         @"nvse/plugins/ui_organizer.dll": @"Windows DLL skipped. FME loads public and private menu prefabs.",
         @"nvse/plugins/mlf.dll": @"Windows DLL skipped. MacBeth raises the open-file limit when available.",
         @"nvse/plugins/crashlogger.dll": @"Windows DLL skipped. MacBeth logs memory faults in its own format.",
-        @"nvse/plugins/improved_console.dll": @"Windows DLL skipped. FME prints typed results for console queries."
+        @"nvse/plugins/improved_console.dll": @"Windows DLL skipped. FME prints typed results for console queries.",
+        @"nvse/plugins/weapon_lag_fix.dll": @"Windows DLL skipped. FME can bypass the minimum-frame sleep for the weapon HUD timer.",
+        @"nvse/plugins/vatslagfix.dll": @"Windows DLL skipped. FME can refresh VATS targets when the menu requests an update.",
+        @"nvse/plugins/muzzleflashfix.dll": @"Windows DLL skipped. FME can synchronize muzzle flash light visibility with flash activity.",
+        @"nvse/plugins/externalemittancefix.dll": @"Windows DLL skipped. FME can apply sky colors to emissive materials during weather transitions.",
+        @"nvse/plugins/dof-fix.dll": @"Windows DLL skipped. FME can apply depth of field before rendering the first-person model.",
+        @"nvse/plugins/actorcausesavebloatfix.dll": @"Windows DLL skipped. FME can omit transient ActorCause lists from saves.",
+        @"nvse/plugins/zlibupdate.dll": @"Windows DLL skipped. MacBeth can use system zlib for compressed game data after profile activation.",
+        @"nvse/plugins/alpha fixes.dll": @"Windows DLL skipped. FME can adjust alpha blending and transparency multisampling for texture effects and particles.",
+        @"nvse/plugins/viewmodelshakefix.dll": @"Windows DLL skipped. FME can stabilize the viewmodel position during rendering."
     } : nil;
     NSString *itrHash = nil;
     for (NSDictionary *entry in entries)

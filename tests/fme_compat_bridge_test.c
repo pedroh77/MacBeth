@@ -401,7 +401,8 @@ int main(int argc, char **argv) {
     memset(&r, 0, sizeof r);
     check("ShowOff plugin is scanned", fme_macbeth_compat_scan_plugin(path, &r) == 1);
     check("ShowOff: catalogued under ShowOff NVSE", strstr(r.report, "ShowOff NVSE") != NULL);
-    check("ShowOff: 0x3CE0 is implemented (2 of 3 missing)", r.commands == 3 && r.calls == 3 && r.missing == 2);
+    check("ShowOff: only ModNumericGameSetting is missing",
+          r.commands == 3 && r.calls == 3 && r.missing == 1 && strstr(r.report, "ModNumericGameSetting"));
     check("ShowOff: not reported as raw opcode 0x3CE0", strstr(r.report, "0x3CE0") == NULL);
 
     const uint16_t ttw_ops[3] = {0x3800u, 0x3806u, 0x3808u};

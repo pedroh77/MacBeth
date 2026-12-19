@@ -13,6 +13,30 @@ static uint8_t mbtn[8];
 static uint8_t disabled_scancodes[264];
 static uint8_t script_held[264];
 static uint8_t script_tapped[264];
+static int keyboard_active;
+static uint32_t previous_pad;
+
+// New Vegas normally ignores *all* keyboard bindings with an XInput device
+// attached. Switch on actual activity, without reporting a disconnect. A held
+// button, stick drift, trigger noise and release events must not steal focus.
+static unsigned stick_direction(uint32_t axes, int deadzone) {
+    int x = (int16_t)axes, y = (int16_t)(axes >> 16);
+    return (x > deadzone) | ((x < -deadzone) << 1) |
+           ((y > deadzone) << 2) | ((y < -deadzone) << 3);
+}
+
+int input_prefer_keyboard(uint32_t buttons, uint32_t left, uint32_t right) {
+    // Three packed XINPUT_GAMEPAD words, excluding the packet number.
+    uint32_t active = (buttons & 0xffffu) |
+        ((((buttons >> 16) & 255) > 30u) << 16) | (((buttons >> 24) > 30u) << 17) |
+        (stick_direction(left, 7849) << 18) | (stick_direction(right, 8689) << 22);
+    pthread_mutex_lock(&lk);
+    if (active & ~previous_pad) keyboard_active = 0;
+    previous_pad = active;
+    int selected = keyboard_active;
+    pthread_mutex_unlock(&lk);
+    return selected;
+}
 #define QN 1024
 typedef struct { uint32_t ofs, data; } Ev;
 static Ev q[2][QN];
@@ -48,6 +72,7 @@ void input_key(int dik, int down) {
     if (dik <= 0 || dik > 255) return;
     pthread_mutex_lock(&lk);
     int changed = (keys[dik] != 0) != (down != 0);
+    if (changed && down) keyboard_active = 1;
     if (changed) { keys[dik] = down ? 0x80 : 0; push(0, (uint32_t)dik, down ? 0x80 : 0); }
     int shift = keys[0x2A] || keys[0x36];
     pthread_mutex_unlock(&lk);
@@ -62,15 +87,23 @@ void input_key(int dik, int down) {
 }
 void input_mouse_move(int dx, int dy) {
     pthread_mutex_lock(&lk);
+    if (dx || dy) keyboard_active = 1;
     mdx += dx; mdy += dy;
     if (dx) push(1, 0, (uint32_t)dx);
     if (dy) push(1, 4, (uint32_t)dy);
     pthread_mutex_unlock(&lk);
 }
-void input_mouse_wheel(int dz) { pthread_mutex_lock(&lk); mdz += dz; push(1, 8, (uint32_t)dz); pthread_mutex_unlock(&lk); }
+void input_mouse_wheel(int dz) {
+    pthread_mutex_lock(&lk);
+    if (dz) keyboard_active = 1;
+    mdz += dz;
+    push(1, 8, (uint32_t)dz);
+    pthread_mutex_unlock(&lk);
+}
 void input_mouse_button(int b, int down) {
     if (b < 0 || b > 7) return;
     pthread_mutex_lock(&lk);
+    if (down && !mbtn[b]) keyboard_active = 1;
     mbtn[b] = down ? 0x80 : 0; push(1, 12 + (uint32_t)b, down ? 0x80 : 0);
     pthread_mutex_unlock(&lk);
 }

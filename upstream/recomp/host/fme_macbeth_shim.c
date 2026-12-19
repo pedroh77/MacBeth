@@ -32,6 +32,109 @@ extern void input_script_release_scancode(int sc);
 // FME only means anything for Fallout: New Vegas, and only when its sources are compiled in.
 #if defined(WITH_FME) && !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_FALLOUT3) && !defined(FNV_GAME_OBLIVION)
 
+#include <stdatomic.h>
+#include <zlib.h>
+
+// The game allocates a 56-byte Win32 z_stream with trailing private storage.
+// Host z_stream contains 64-bit pointers and must never be copied into it.
+// Claim streams only at init, so loads started before profile activation
+// continue through the translated implementation, including inflateEnd.
+extern _Atomic int fme_zlib_update;
+typedef struct {
+    uint32_t guest;
+    int busy;
+    z_stream z;
+} FNVInflater;
+static FNVInflater inflaters[64];
+static pthread_mutex_t inflater_lock = PTHREAD_MUTEX_INITIALIZER;
+
+// Keep zlib work outside the lock. If all slots are taken, init falls back
+// to the engine. Neither a guest pointer nor a stream ID can select host memory.
+static FNVInflater *claim_inflater(uint32_t guest, int create) {
+    if (!guest || guest > UINT32_MAX - 55) return NULL;
+    FNVInflater *slot = NULL;
+    pthread_mutex_lock(&inflater_lock);
+    for (size_t i = 0; i < sizeof(inflaters) / sizeof(*inflaters); ++i) {
+        FNVInflater *it = &inflaters[i];
+        if (it->guest == guest) {
+            slot = it;
+            break;
+        }
+        if (create && !slot && !it->guest) slot = it;
+    }
+    if (slot && !slot->busy) {
+        slot->guest = guest;
+        slot->busy = 1;
+    } else slot = NULL;
+    pthread_mutex_unlock(&inflater_lock);
+    return slot;
+}
+
+static void release_inflater(FNVInflater *slot, int remove) {
+    pthread_mutex_lock(&inflater_lock);
+    if (remove) slot->guest = 0;
+    slot->busy = 0;
+    pthread_mutex_unlock(&inflater_lock);
+}
+
+int fnv_inflate_init(uint32_t caller, uint32_t guest, uint32_t size) {
+    if (!fme_zlib_update || size != 56 || (caller != 0x4742b1 && caller != 0xafc53c)) return 0;
+    FNVInflater *slot = claim_inflater(guest, 1);
+    if (!slot) return 0;
+    z_stream *z = &slot->z;
+    if (z->state) inflateEnd(z);
+    memset(z, 0, sizeof(*z));
+    if (inflateInit(z) != Z_OK) {
+        release_inflater(slot, 1);
+        return 0;
+    }
+    P32(guest + 8, 0);
+    P32(guest + 20, 0);
+    P32(guest + 24, 0);
+    P32(guest + 48, z->adler);
+    release_inflater(slot, 0);
+    return 1;
+}
+
+int fnv_inflate_step(uint32_t guest, int flush, uint32_t *result) {
+    FNVInflater *slot = claim_inflater(guest, 0);
+    if (!slot) return 0;
+    z_stream *z = &slot->z;
+    uint32_t in = G32(guest), src = G32(guest + 4);
+    uint32_t out = G32(guest + 12), dst = G32(guest + 16);
+    if ((!in && src) || !out || src > UINT32_MAX - in || dst > UINT32_MAX - out) {
+        *result = Z_STREAM_ERROR;
+    } else {
+        z->next_in = in ? MEM + in : NULL;
+        z->avail_in = src;
+        z->next_out = MEM + out;
+        z->avail_out = dst;
+        *result = inflate(z, flush);
+        static atomic_flag reported = ATOMIC_FLAG_INIT;
+        if (*result == Z_STREAM_END && !atomic_flag_test_and_set(&reported) && getenv("FME_ECHO_LOG"))
+            fprintf(stderr, "[fme] system zlib completed first stream (%lu bytes)\n", z->total_out);
+        P32(guest, in + (src - z->avail_in));
+        P32(guest + 4, z->avail_in);
+        P32(guest + 8, z->total_in);
+        P32(guest + 12, out + (dst - z->avail_out));
+        P32(guest + 16, z->avail_out);
+        P32(guest + 20, z->total_out);
+        P32(guest + 44, z->data_type);
+        P32(guest + 48, z->adler);
+    }
+    release_inflater(slot, 0);
+    return 1;
+}
+
+int fnv_inflate_end(uint32_t guest, uint32_t *result) {
+    FNVInflater *slot = claim_inflater(guest, 0);
+    if (!slot) return 0;
+    *result = inflateEnd(&slot->z);
+    P32(guest + 28, 0);
+    release_inflater(slot, 1);
+    return 1;
+}
+
 // FME's host entry points, declared here rather than by including upstream/fme/fme_host.h: that header
 // pulls in cpu32.h (the extension's own CPU), which must not meet rt.h's. Signatures match fme_host.h.
 void fme_reserve(void);   // before the image is mapped: reserve the script command table's range
