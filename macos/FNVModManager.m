@@ -1498,7 +1498,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
         @[@"status", @"Status", @100.0],
     ]];
     table.tag = 1;
-    table.allowsMultipleSelection = NO;
+    table.allowsMultipleSelection = YES;
     [table registerForDraggedTypes:@[kFNVModRowDragType, NSPasteboardTypeFileURL]];
     [table setDraggingSourceOperationMask:NSDragOperationMove forLocal:YES];
     [table setDraggingSourceOperationMask:NSDragOperationCopy forLocal:NO];
@@ -1675,11 +1675,30 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     self.reshadePresetKeyPresent = (storedPreset != nil);
     self.reshadePreset = storedPreset ?: @"";
 
+    // Scan the shared mods/ directory once so we both skip entries whose folder was deleted on
+    // disk and discover new shared mod folders without redundant filesystem calls.
+    NSArray<NSString *> *rawLeaves = [fm contentsOfDirectoryAtPath:self.modsDir error:NULL];
+    NSArray<NSString *> *sortedLeaves = [(rawLeaves ?: @[]) sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)];
+    NSMutableArray<NSString *> *diskLeaves = [NSMutableArray arrayWithCapacity:sortedLeaves.count];
+    NSMutableSet<NSString *> *diskIds = [NSMutableSet setWithCapacity:sortedLeaves.count];
+    for (NSString *leaf in sortedLeaves) {
+        if ([leaf hasPrefix:@"."]) continue;
+        if (!FNVIsDirectory([self.modsDir stringByAppendingPathComponent:leaf])) continue;
+        [diskLeaves addObject:leaf];
+        [diskIds addObject:leaf.lowercaseString];
+    }
+
     [self.mods removeAllObjects];
     [self.modsById removeAllObjects];
+    NSUInteger prunedMissing = 0;
     for (NSDictionary *item in FNVJSONModArray(json)) {
         NSString *identifier = item[@"id"];
         if (![identifier isKindOfClass:NSString.class] || identifier.length == 0) continue;
+        BOOL isSeparator = item[@"separator"] ? [item[@"separator"] boolValue] : NO;
+        if (!isSeparator && ![diskIds containsObject:identifier.lowercaseString]) {
+            prunedMissing++;
+            continue;
+        }
         FNVModEntry *entry = [[FNVModEntry alloc] init];
         entry.identifier = identifier;
         NSString *name = item[@"name"];
@@ -1704,7 +1723,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
         entry.author = [author isKindOfClass:NSString.class] ? author : @"";
         NSDictionary *choices = item[@"fomodChoices"];
         entry.fomodChoices = [choices isKindOfClass:NSDictionary.class] && choices.count ? choices : nil;
-        entry.isSeparator = item[@"separator"] ? [item[@"separator"] boolValue] : NO;
+        entry.isSeparator = isSeparator;
         if (entry.nexusModId == 0) {
             NSString *archiveName = entry.archivePath.length ? entry.archivePath.lastPathComponent
                                                              : entry.archive;
@@ -1714,10 +1733,14 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
         self.modsById[identifier.lowercaseString] = entry;
     }
 
-    [self reconcileSharedModsWithMetadata:[self metadataByModIdentifierFromOtherProfiles]];
+    [self reconcileSharedModsWithMetadata:[self metadataByModIdentifierFromOtherProfiles]
+                               diskLeaves:diskLeaves];
 
     [self.manualPlugins removeAllObjects];
     [self.manualPlugins addObjectsFromArray:FNVJSONStringArray(json, @"manualPlugins")];
+    if (prunedMissing > 0) {
+        [self saveState];
+    }
 }
 
 // Metadata for every mod known to another profile, keyed by lowercase identifier. Used when the
@@ -1740,17 +1763,13 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
 // Mods live in one shared mods/ directory, so a mod installed while another profile was active is
 // present on disk but absent from this profile's modlist.json. Discover those directories and add
 // them disabled, so any profile can enable already-installed mods without re-extracting.
-- (void)reconcileSharedModsWithMetadata:(NSDictionary<NSString *, NSDictionary *> *)metadata {
-    NSArray<NSString *> *leaves = [NSFileManager.defaultManager contentsOfDirectoryAtPath:self.modsDir
-                                                                                   error:NULL];
-    leaves = [(leaves ?: @[]) sortedArrayUsingSelector:@selector(caseInsensitiveCompare:)];
+- (void)reconcileSharedModsWithMetadata:(NSDictionary<NSString *, NSDictionary *> *)metadata
+                             diskLeaves:(NSArray<NSString *> *)leaves {
     if (leaves.count == 0) return;
 
     for (NSString *leaf in leaves) {
-        if ([leaf hasPrefix:@"."]) continue;
-        NSString *dir = [self.modsDir stringByAppendingPathComponent:leaf];
-        if (!FNVIsDirectory(dir)) continue;
         if (self.modsById[leaf.lowercaseString]) continue;
+        NSString *dir = [self.modsDir stringByAppendingPathComponent:leaf];
 
         NSDictionary *known = metadata[leaf.lowercaseString];
         FNVModEntry *entry = [[FNVModEntry alloc] init];
@@ -2001,6 +2020,26 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
 }
 
 // Row under the cursor (context menu) or else the selection, resolved through the active filter.
+- (NSIndexSet *)targetedModVisibleRows {
+    NSInteger clicked = self.modsTable.clickedRow;
+    NSIndexSet *selected = self.modsTable.selectedRowIndexes;
+    if (clicked >= 0) {
+        if ([selected containsIndex:(NSUInteger)clicked]) return selected;
+        return [NSIndexSet indexSetWithIndex:(NSUInteger)clicked];
+    }
+    return selected ?: [NSIndexSet indexSet];
+}
+
+- (NSArray<FNVModEntry *> *)targetedMods {
+    NSMutableArray<FNVModEntry *> *out = [NSMutableArray array];
+    [[self targetedModVisibleRows] enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
+        (void)stop;
+        FNVModEntry *entry = [self visibleModAtRow:(NSInteger)idx];
+        if (entry) [out addObject:entry];
+    }];
+    return out;
+}
+
 - (FNVModEntry *)targetedMod {
     NSInteger row = self.modsTable.clickedRow;
     if (row < 0) row = self.modsTable.selectedRow;
@@ -2825,30 +2864,39 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
 
     if (isMods ? [self modsFiltered] : [self pluginsFiltered]) return NO;   // see pasteboardWriter
     NSString *rowType = isMods ? kFNVModRowDragType : kFNVPluginRowDragType;
+    if (isMods) {
+        NSMutableIndexSet *sources = [NSMutableIndexSet indexSet];
+        for (NSPasteboardItem *item in pasteboard.pasteboardItems) {
+            NSString *val = [item stringForType:rowType];
+            if (!val) continue;
+            NSInteger idx = val.integerValue;
+            if (idx >= 0 && idx < (NSInteger)self.mods.count) [sources addIndex:(NSUInteger)idx];
+        }
+        if (sources.count == 0) return NO;
+        NSInteger destination = row;
+        __block NSInteger beforeDest = 0;
+        [sources enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
+            (void)stop;
+            if ((NSInteger)idx < row) beforeDest++;
+        }];
+        destination -= beforeDest;
+        NSArray<FNVModEntry *> *moving = [self.mods objectsAtIndexes:sources];
+        [self.mods removeObjectsAtIndexes:sources];
+        if (destination < 0) destination = 0;
+        if (destination > (NSInteger)self.mods.count) destination = (NSInteger)self.mods.count;
+        NSIndexSet *destIndexes = [NSIndexSet indexSetWithIndexesInRange:NSMakeRange((NSUInteger)destination, moving.count)];
+        [self.mods insertObjects:moving atIndexes:destIndexes];
+        [self saveState];
+        [self reloadMods];
+        [self reloadPlugins];
+        [self.modsTable selectRowIndexes:destIndexes byExtendingSelection:NO];
+        return YES;
+    }
     NSString *value = [pasteboard stringForType:rowType];
     if (!value) return NO;
     NSInteger source = value.integerValue;
     NSInteger destination = row;
     if (source < destination) destination -= 1;
-
-    if (isMods) {
-        if (source < 0 || source >= (NSInteger)self.mods.count) return NO;
-        if (destination < 0) destination = 0;
-        if (destination >= (NSInteger)self.mods.count) destination = (NSInteger)self.mods.count - 1;
-        if (destination == source) return NO;
-        FNVModEntry *entry = self.mods[(NSUInteger)source];
-        [self.mods removeObjectAtIndex:(NSUInteger)source];
-        [self.mods insertObject:entry atIndex:(NSUInteger)destination];
-        [self saveState];
-        [self reloadMods];
-        [self reloadPlugins];
-        NSInteger visible = [self visibleRowForRealModIndex:destination];
-        if (visible >= 0) {
-            [self.modsTable selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)visible]
-                        byExtendingSelection:NO];
-        }
-        return YES;
-    }
 
     if (source < 1 || source >= (NSInteger)self.plugins.count) return NO;
     if (destination < 1) destination = 1;
@@ -3461,31 +3509,56 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
 
 - (void)removeModClicked:(id)sender {
     (void)sender;
-    FNVModEntry *entry = [self targetedMod];   // filter-aware: cursor row, else the selection
-    if (!entry) return;
+    NSArray<FNVModEntry *> *targets = [self targetedMods];   // filter-aware: cursor row or multi-selection
+    if (targets.count == 0) return;
 
-    if (entry.isSeparator) {
+    if (targets.count == 1 && targets.firstObject.isSeparator) {
         // A separator owns no files: removing it must never touch the shared mods/ folder.
-        [self.mods removeObject:entry];
+        [self.mods removeObject:targets.firstObject];
         [self saveState];
         [self reloadMods];
         return;
     }
 
+    NSUInteger regularCount = 0;
+    for (FNVModEntry *entry in targets) {
+        if (!entry.isSeparator) regularCount++;
+    }
+
     NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = [NSString stringWithFormat:@"Remove %@?", entry.name];
-    alert.informativeText = @"The extracted files are deleted from the mods folder. The original archive "
-                            @"is not touched.";
+    if (targets.count == 1) {
+        alert.messageText = [NSString stringWithFormat:@"Remove %@?", targets.firstObject.name];
+        alert.informativeText = @"The extracted files are deleted from the mods folder. The original archive "
+                                @"is not touched.";
+    } else if (regularCount == targets.count) {
+        alert.messageText = [NSString stringWithFormat:@"Remove %lu mods?", (unsigned long)targets.count];
+        alert.informativeText = @"The extracted files for the selected mods are deleted from the mods folder. "
+                                @"Original archives are not touched.";
+    } else if (regularCount == 0) {
+        alert.messageText = [NSString stringWithFormat:@"Remove %lu separators?", (unsigned long)targets.count];
+        alert.informativeText = @"Separators are organizational headings only; no mod files will be deleted.";
+    } else {
+        alert.messageText = [NSString stringWithFormat:@"Remove %lu selected items?", (unsigned long)targets.count];
+        alert.informativeText = [NSString stringWithFormat:
+            @"The extracted files for %lu selected mod%@ will be deleted from the mods folder. "
+            @"Original archives are not touched.",
+            (unsigned long)regularCount, regularCount == 1 ? @"" : @"s"];
+    }
     [alert addButtonWithTitle:@"Remove"];
     [alert addButtonWithTitle:@"Cancel"];
     if ([alert runModal] != NSAlertFirstButtonReturn) return;
 
-    [NSFileManager.defaultManager removeItemAtPath:[self modPathForEntry:entry] error:NULL];
-    [self.modsById removeObjectForKey:entry.identifier.lowercaseString];
-    [self.mods removeObject:entry];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (FNVModEntry *entry in targets) {
+        if (!entry.isSeparator) {
+            [fm removeItemAtPath:[self modPathForEntry:entry] error:NULL];
+            [self.modsById removeObjectForKey:entry.identifier.lowercaseString];
+        }
+        [self.mods removeObject:entry];
+    }
     [self saveState];
     [self reloadMods];
-    [self reloadPlugins];
+    if (regularCount > 0) [self reloadPlugins];
 }
 
 - (void)refreshClicked:(id)sender {
@@ -4949,27 +5022,35 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
 - (void)moveModUpClicked:(id)sender {
     (void)sender;
     if ([self refuseReorderWhileFiltered]) return;
-    NSInteger row = self.modsTable.selectedRow;
-    if (row <= 0 || row >= (NSInteger)self.mods.count) return;
-    [self.mods exchangeObjectAtIndex:(NSUInteger)row withObjectAtIndex:(NSUInteger)(row - 1)];
+    NSIndexSet *selected = [self targetedModVisibleRows];
+    if (selected.count == 0 || selected.firstIndex == 0 || selected.lastIndex >= self.mods.count) return;
+    NSMutableIndexSet *next = [NSMutableIndexSet indexSet];
+    [selected enumerateIndexesUsingBlock:^(NSUInteger idx, BOOL *stop) {
+        (void)stop;
+        [self.mods exchangeObjectAtIndex:idx withObjectAtIndex:idx - 1];
+        [next addIndex:idx - 1];
+    }];
     [self saveState];
     [self reloadMods];
     [self reloadPlugins];
-    [self.modsTable selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)(row - 1)]
-                byExtendingSelection:NO];
+    [self.modsTable selectRowIndexes:next byExtendingSelection:NO];
 }
 
 - (void)moveModDownClicked:(id)sender {
     (void)sender;
     if ([self refuseReorderWhileFiltered]) return;
-    NSInteger row = self.modsTable.selectedRow;
-    if (row < 0 || row + 1 >= (NSInteger)self.mods.count) return;
-    [self.mods exchangeObjectAtIndex:(NSUInteger)row withObjectAtIndex:(NSUInteger)(row + 1)];
+    NSIndexSet *selected = [self targetedModVisibleRows];
+    if (selected.count == 0 || selected.lastIndex + 1 >= self.mods.count) return;
+    NSMutableIndexSet *next = [NSMutableIndexSet indexSet];
+    [selected enumerateIndexesWithOptions:NSEnumerationReverse usingBlock:^(NSUInteger idx, BOOL *stop) {
+        (void)stop;
+        [self.mods exchangeObjectAtIndex:idx withObjectAtIndex:idx + 1];
+        [next addIndex:idx + 1];
+    }];
     [self saveState];
     [self reloadMods];
     [self reloadPlugins];
-    [self.modsTable selectRowIndexes:[NSIndexSet indexSetWithIndex:(NSUInteger)(row + 1)]
-                byExtendingSelection:NO];
+    [self.modsTable selectRowIndexes:next byExtendingSelection:NO];
 }
 
 - (void)movePluginUpClicked:(id)sender {
@@ -5465,8 +5546,14 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
     NSMenu *menu = [[NSMenu alloc] initWithTitle:@"Mods"];
     menu.autoenablesItems = NO;
     menu.delegate = self;
-    [menu addItemWithTitle:@"Enable / Disable" action:@selector(toggleSelectedMod:) keyEquivalent:@""].target = self;
-    [menu addItemWithTitle:@"Rename..." action:@selector(renameSelectedMod:) keyEquivalent:@""].target = self;
+    NSMenuItem *toggleItem =
+        [menu addItemWithTitle:@"Enable / Disable" action:@selector(toggleSelectedMod:) keyEquivalent:@""];
+    toggleItem.tag = 107;
+    toggleItem.target = self;
+    NSMenuItem *renameItem =
+        [menu addItemWithTitle:@"Rename..." action:@selector(renameSelectedMod:) keyEquivalent:@""];
+    renameItem.tag = 103;
+    renameItem.target = self;
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"Move Up" action:@selector(moveModUpClicked:) keyEquivalent:@""].target = self;
     [menu addItemWithTitle:@"Move Down" action:@selector(moveModDownClicked:) keyEquivalent:@""].target = self;
@@ -5480,8 +5567,14 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
     openNexusItem.tag = 101;
     openNexusItem.target = self;
     [menu addItem:[NSMenuItem separatorItem]];
-    [menu addItemWithTitle:@"View Conflicts..." action:@selector(viewConflictsClicked:) keyEquivalent:@""].target = self;
-    [menu addItemWithTitle:@"Reveal in Finder" action:@selector(revealSelectedMod:) keyEquivalent:@""].target = self;
+    NSMenuItem *conflictsItem =
+        [menu addItemWithTitle:@"View Conflicts..." action:@selector(viewConflictsClicked:) keyEquivalent:@""];
+    conflictsItem.tag = 104;
+    conflictsItem.target = self;
+    NSMenuItem *revealItem =
+        [menu addItemWithTitle:@"Reveal in Finder" action:@selector(revealSelectedMod:) keyEquivalent:@""];
+    revealItem.tag = 105;
+    revealItem.target = self;
     [menu addItem:[NSMenuItem separatorItem]];
     [menu addItemWithTitle:@"Create Separator..." action:@selector(createSeparatorClicked:) keyEquivalent:@""].target = self;
     NSMenuItem *browseItem =
@@ -5489,7 +5582,10 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
     browseItem.tag = 102;
     browseItem.target = self;
     [menu addItem:[NSMenuItem separatorItem]];
-    [menu addItemWithTitle:@"Remove..." action:@selector(removeModClicked:) keyEquivalent:@""].target = self;
+    NSMenuItem *removeItem =
+        [menu addItemWithTitle:@"Remove..." action:@selector(removeModClicked:) keyEquivalent:@""];
+    removeItem.tag = 106;
+    removeItem.target = self;
     return menu;
 }
 
@@ -5530,12 +5626,23 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
 
 - (void)toggleSelectedMod:(id)sender {
     (void)sender;
-    FNVModEntry *entry = [self targetedMod];   // filter-aware: cursor row, else the selection
-    if (!entry || entry.isSeparator) return;   // a separator has no enabled state
-    entry.enabled = !entry.enabled;
+    NSIndexSet *rows = [self targetedModVisibleRows];
+    NSArray<FNVModEntry *> *targets = [self targetedMods];
+    BOOL anyDisabled = NO;
+    BOOL anyRegular = NO;
+    for (FNVModEntry *entry in targets) {
+        if (entry.isSeparator) continue;
+        anyRegular = YES;
+        if (!entry.enabled) anyDisabled = YES;
+    }
+    if (!anyRegular) return;   // separators have no enabled state
+    for (FNVModEntry *entry in targets) {
+        if (!entry.isSeparator) entry.enabled = anyDisabled;
+    }
     [self saveState];
     [self reloadMods];
     [self reloadPlugins];
+    if (rows.count > 0) [self.modsTable selectRowIndexes:rows byExtendingSelection:NO];
 }
 
 - (void)renameSelectedMod:(id)sender {
@@ -5813,12 +5920,27 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
 
 // Keeps the context menu's availability in step with the row under the cursor.
 - (void)menuNeedsUpdate:(NSMenu *)menu {
-    FNVModEntry *entry = [self targetedMod];   // filter-aware: cursor row, else the selection
+    NSArray<FNVModEntry *> *targets = [self targetedMods];
+    BOOL single = (targets.count == 1);
+    FNVModEntry *entry = single ? targets.firstObject : nil;
+    BOOL anyRegular = NO;
+    for (FNVModEntry *m in targets) {
+        if (!m.isSeparator) { anyRegular = YES; break; }
+    }
     FNVPluginRow *plugin = [self targetedPlugin];
     for (NSMenuItem *item in menu.itemArray) {
         if (item.tag == 100) item.enabled = (entry != nil) && !entry.isSeparator && !self.busy;
         if (item.tag == 101) item.enabled = (entry != nil) && !entry.isSeparator && entry.nexusModId > 0;
         if (item.tag == 102) item.enabled = (entry != nil) && !entry.isSeparator;
+        if (item.tag == 103) item.enabled = (entry != nil);
+        if (item.tag == 104 || item.tag == 105) item.enabled = (entry != nil) && !entry.isSeparator;
+        if (item.tag == 106) {
+            item.enabled = (targets.count > 0);
+            item.title = targets.count > 1
+                ? [NSString stringWithFormat:@"Remove %lu Selected...", (unsigned long)targets.count]
+                : @"Remove...";
+        }
+        if (item.tag == 107) item.enabled = anyRegular;
         if (item.tag == 110 || item.tag == 111) item.enabled = (plugin != nil) && !plugin.pinned;
         if (item.tag == 112) item.enabled = (plugin != nil);
     }

@@ -393,6 +393,7 @@ static NSScrollView *WJDetails(NSTextView **output) {
 @property (nonatomic, strong) NSTextField *summary;
 @property (nonatomic, strong) NSTextField *status;
 @property (nonatomic, strong) NSProgressIndicator *bar;
+@property (nonatomic, strong) NSProgressIndicator *spinner;
 @property (nonatomic, copy) NSString *gameDir;
 @property (nonatomic, copy) NSString *lastActiveID;
 @property (nonatomic, strong) NSArray<NSButton *> *rowActions;
@@ -418,6 +419,14 @@ static NSScrollView *WJDetails(NSTextView **output) {
     self.summary = [NSTextField labelWithString:@""];
     self.status = [NSTextField wrappingLabelWithString:@""];
     [self.status.heightAnchor constraintEqualToConstant:45].active = YES;
+    self.spinner = [[NSProgressIndicator alloc] init];
+    self.spinner.style = NSProgressIndicatorStyleSpinning;
+    self.spinner.controlSize = NSControlSizeSmall;
+    self.spinner.displayedWhenStopped = NO;
+    [self.spinner sizeToFit];
+    NSStackView *statusRow = WJRow(@[self.spinner, self.status]);
+    statusRow.spacing = 6;
+    [self.status setContentHuggingPriority:100 forOrientation:NSLayoutConstraintOrientationHorizontal];
     [self.summary.heightAnchor constraintEqualToConstant:20].active = YES;
     self.bar = [[NSProgressIndicator alloc] init];
     self.bar.indeterminate = NO;
@@ -439,7 +448,7 @@ static NSScrollView *WJDetails(NSTextView **output) {
     NSStackView *heading = WJRow(@[back,self.summary,self.installButton]);
     [self.summary setContentHuggingPriority:100 forOrientation:NSLayoutConstraintOrientationHorizontal];
     [self buildPanel:@"Wabbajack Downloads" views:@[heading, WJTableScroll(self.table),
-                                                    self.status, self.bar, buttons]];
+                                                    statusRow, self.bar, buttons]];
     self.window.contentMinSize = NSMakeSize(920, 480);
     [self.window setContentSize:NSMakeSize(980, 620)];
     NSTimer *timer = [NSTimer timerWithTimeInterval:0.6 target:self selector:@selector(refresh:)
@@ -504,6 +513,8 @@ static NSScrollView *WJDetails(NSTextView **output) {
     NSDictionary *entry = self.selectedEntry;
     self.status.stringValue = error.localizedDescription ?: (queue.activeID ? queue.message :
         (entry[@"error"] ?: entry[@"reason"] ?: queue.message)) ?: @"Choose Start / Continue to process queued archives.";
+    if (queue.activeID != nil || queue.progress != nil) [self.spinner startAnimation:nil];
+    else [self.spinner stopAnimation:nil];
     self.bar.doubleValue = queue.progress.fractionCompleted;
     self.installButton.enabled = batchReady && !batchPending && queue.lock < 0;
     self.pauseButton.enabled = queue.progress != nil || browserPending;
@@ -677,6 +688,8 @@ static NSScrollView *WJDetails(NSTextView **output) {
 @property (nonatomic, strong) NSPopUpButton *tag, *size, *scope;
 @property (nonatomic, strong) NSButton *exclude, *featured, *adult, *download, *install, *readme, *refresh;
 @property (nonatomic, strong) NSTextField *titleField, *info, *status, *support, *reason;
+@property (nonatomic, strong) NSProgressIndicator *spinner;
+@property (nonatomic, copy) NSString *progressPrefix;
 @property (nonatomic, strong) NSTextView *details;
 @property (nonatomic, strong) NSProgress *progress;
 @property (nonatomic) NSInteger missed;
@@ -842,9 +855,17 @@ static NSScrollView *WJDetails(NSTextView **output) {
     self.status.textColor = NSColor.secondaryLabelColor;
     self.status.lineBreakMode = NSLineBreakByTruncatingTail;
     [self.status.heightAnchor constraintEqualToConstant:18].active = YES;
+    self.spinner = [[NSProgressIndicator alloc] init];
+    self.spinner.style = NSProgressIndicatorStyleSpinning;
+    self.spinner.controlSize = NSControlSizeSmall;
+    self.spinner.displayedWhenStopped = NO;
+    [self.spinner sizeToFit];
+    NSStackView *statusRow = WJRow(@[self.spinner, self.status]);
+    statusRow.spacing = 6;
+    [self.status setContentHuggingPriority:100 forOrientation:NSLayoutConstraintOrientationHorizontal];
     [body setContentHuggingPriority:1 forOrientation:NSLayoutConstraintOrientationVertical];
     NSString *game = [gameDir isEqual:@"FalloutNV"] ? @"Fallout: New Vegas" : gameDir;
-    [self buildPanel:[@"Wabbajack Lists — " stringByAppendingString:game] views:@[top, filters, body, self.status]];
+    [self buildPanel:[@"Wabbajack Lists — " stringByAppendingString:game] views:@[top, filters, body, statusRow]];
     [self.window.contentView layoutSubtreeIfNeeded];
     self.window.contentMinSize = NSMakeSize(960, 610);
     NSSize screen = NSScreen.mainScreen.visibleFrame.size;
@@ -858,10 +879,18 @@ static NSScrollView *WJDetails(NSTextView **output) {
     [timer invalidate];
 }
 
+- (void)syncActivityIndicator {
+    if (self.loading || self.progress != nil) [self.spinner startAnimation:nil];
+    else [self.spinner stopAnimation:nil];
+}
+
 - (void)updateProgress:(NSTimer *)timer {
-    if (self.progress && self.progress.completedUnitCount) {
-        self.status.stringValue = [NSString stringWithFormat:@"Preparing installation files… %.0f%%",
-                                   self.progress.fractionCompleted * 100];
+    (void)timer;
+    [self syncActivityIndicator];
+    if (self.progress && self.progress.totalUnitCount > 0 && self.progress.completedUnitCount > 0) {
+        double pct = MIN(100.0, MAX(0.0, self.progress.fractionCompleted * 100.0));
+        NSString *prefix = self.progressPrefix.length ? self.progressPrefix : @"Preparing installation files…";
+        self.status.stringValue = [NSString stringWithFormat:@"%@ %.0f%%", prefix, pct];
     }
 }
 
@@ -883,6 +912,7 @@ static NSScrollView *WJDetails(NSTextView **output) {
     self.loading = YES;
     self.refresh.enabled = NO;
     self.status.stringValue = @"Loading Wabbajack lists…";
+    [self syncActivityIndicator];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSInteger missed = 0;
         NSError *error = nil;
@@ -891,6 +921,7 @@ static NSScrollView *WJDetails(NSTextView **output) {
             if (self.closed) return;
             self.loading = NO;
             self.refresh.enabled = YES;
+            [self syncActivityIndicator];
             if (!catalog) {
                 self.status.stringValue = error.localizedDescription ?: @"Could not load the catalog.";
                 return;
@@ -1201,8 +1232,10 @@ static NSScrollView *WJDetails(NSTextView **output) {
         if ([alert runModal] != NSAlertFirstButtonReturn) return;
     }
     self.progress = [NSProgress progressWithTotalUnitCount:MAX(1,list.packageSize)];
+    self.progressPrefix = [NSString stringWithFormat:@"Reading %@…", list.title ?: list.localPackage.lastPathComponent];
     self.refresh.enabled = NO;
-    self.status.stringValue = [NSString stringWithFormat:@"Reading %@…",list.title ?: list.localPackage.lastPathComponent];
+    self.status.stringValue = self.progressPrefix;
+    [self syncActivityIndicator];
     [self updateDownload];
     NSProgress *progress = self.progress;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
@@ -1213,7 +1246,9 @@ static NSScrollView *WJDetails(NSTextView **output) {
         WJOnMain(^{
             if (self.closed) return;
             self.progress = nil;
+            self.progressPrefix = nil;
             self.refresh.enabled = !self.loading;
+            [self syncActivityIndicator];
             [self updateDownload];
             if (!entries || (install && !plan)) {
                 self.status.stringValue = @"Package unavailable";
@@ -1256,7 +1291,9 @@ static NSScrollView *WJDetails(NSTextView **output) {
     NSString *profile = profiles.titleOfSelectedItem;
     NSProgress *progress = [NSProgress progressWithTotalUnitCount:1];
     self.progress = progress;
+    self.progressPrefix = @"Preparing installation files…";
     self.refresh.enabled = NO;
+    [self syncActivityIndicator];
     [self updateDownload];
     self.status.stringValue = [NSString stringWithFormat:@"Verifying and preparing %@…",profile];
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED,0), ^{
@@ -1265,7 +1302,9 @@ static NSScrollView *WJDetails(NSTextView **output) {
         WJOnMain(^{
             if (self.closed) return;
             self.progress = nil;
+            self.progressPrefix = nil;
             self.refresh.enabled = YES;
+            [self syncActivityIndicator];
             [self updateDownload];
             self.status.stringValue = @"Preparation finished";
             if (!ok) { WJAlert(@"Could not prepare the profile",error.localizedDescription); return; }
