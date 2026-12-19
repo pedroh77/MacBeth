@@ -67,6 +67,9 @@ typedef NS_ENUM(NSInteger, FNVModCompatStatus) {
 @property (nonatomic, copy) NSString *directURL;
 @property (nonatomic, copy) NSString *downloadType;
 @property (nonatomic, copy) NSString *wabbajackHash;
+@property (nonatomic) BOOL settingsOnly;
+@property (nonatomic) BOOL itrScripts;
+@property (nonatomic) BOOL hasBinaryPatch;
 @property (nonatomic) long long archiveSize;
 @property (nonatomic, copy) NSString *localArchivePath;       // non-empty when already cached locally
 @property (nonatomic) FNVModCompatStatus compatibility;

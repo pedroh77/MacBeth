@@ -4301,7 +4301,7 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
 }
 
 - (void)browseWabbajack:(id)sender {
-    [FNVWabbajackWindow showGalleryForGame:self.gameDir commit:^BOOL(FNVWabbajackInstall *plan, NSString *suggested) {
+    [FNVWabbajackWindow showGalleryForGame:self.gameDir gameData:[self.gameRoot URLByAppendingPathComponent:@"Data"] commit:^BOOL(FNVWabbajackInstall *plan, NSString *suggested) {
         NSString *name = [self promptForNewProfileNameWithTitle:@"Create Wabbajack Profile"
                                                      suggested:FNVSanitizeProfileName(suggested)];
         if (!name) return NO;
@@ -4355,6 +4355,8 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
     if (!data || ![fm createDirectoryAtPath:staged withIntermediateDirectories:NO attributes:nil error:error] ||
         ![data writeToFile:[staged stringByAppendingPathComponent:@"modlist.json"] options:NSDataWritingAtomic error:error])
         return NO;
+    NSURL *ini = [NSURL fileURLWithPath:[staged stringByAppendingPathComponent:@"ini"] isDirectory:YES];
+    if (![plan stageINIsAtURL:ini error:error]) return NO;
     NSString *pluginPath = [staged stringByAppendingPathComponent:@"plugins.txt"];
     FNVWritePluginNamesToFile(pluginPath, plugins);
     if (!FNVFileExists(pluginPath)) return NO;

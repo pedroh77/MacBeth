@@ -30,6 +30,8 @@ _Static_assert(FME_MACBETH_COMPAT_NO == FME_COMPAT_NO, "NO must be FME's NO");
 uint8_t *MEM;
 int64_t rt_budget = INT64_MAX;
 int host_import_count;
+int rt_fallout_tickfix_active(void) { return 0; }
+int host_fault_logger_active(void) { return 0; }
 HostImport host_imports[MAX_IMPORTS];
 
 static int failed;
@@ -232,6 +234,14 @@ int main(int argc, char **argv) {
     MEM = window;
 
     const int available = fme_macbeth_compat_available();
+    // Offline audit mode, one real plugin per invocation. Never create fixtures in a profile.
+    if (argc == 3 && !strcmp(argv[1], "--scan")) {
+        FmeMacbethCompat scan;
+        if (!available || !fme_macbeth_compat_scan_plugin(argv[2], &scan)) return 1;
+        printf("%d %d %d %d %d %d\n%s", scan.status, scan.scripts, scan.commands, scan.calls,
+               scan.missing, scan.missing_calls, scan.report);
+        return 0;
+    }
     printf("compat bridge available: %d\n", available);
 
     char path[512];
@@ -265,6 +275,46 @@ int main(int argc, char **argv) {
 
     // ---- WITH_FME: the four verdicts -------------------------------------------------------------
     check("FME build reports the bridge available", available == 1);
+
+#ifdef TEST_VNV
+    void test_vnv_handlers(void);
+    test_vnv_handlers();
+    puts("PASS: VNV handler behavior in guest memory");
+#endif
+    // VNV 11.8.26: the missing commands in the three Base plugins plus SetEquippedData in a lambda.
+    const uint16_t vnv_ops[] = {
+        0x2269u, 0x226Fu, 0x2270u, 0x22C0u, 0x22D6u, 0x22D7u, 0x22F5u, 0x2323u, 0x2324u,
+        0x2327u, 0x2600u, 0x260Du, 0x2617u, 0x2618u, 0x2619u, 0x261Au, 0x261Bu, 0x261Du,
+        0x264Eu, 0x264Fu, 0x267Du, 0x268Bu, 0x269Du, 0x26A0u, 0x26A3u, 0x26A4u, 0x26A5u,
+        0x26A6u, 0x26A7u, 0x26DDu, 0x26DEu, 0x26E8u, 0x26F6u, 0x2710u, 0x2735u, 0x2739u,
+        0x2773u, 0x279Cu, 0x279Du, 0x27ADu, 0x2801u, 0x2804u, 0x2845u, 0x2864u, 0x28C9u,
+        0x28EDu, 0x3128u, 0x314Eu, 0x317Cu, 0x318Du, 0x318Eu, 0x31C4u, 0x31E3u, 0x3D29u,
+        0x3D2Cu,
+    };
+    size_t vnv_count = sizeof vnv_ops / sizeof vnv_ops[0];
+    write_plugin(dir, "VNV.esp", vnv_ops, vnv_count, path, sizeof path);
+    check("VNV Base commands are available", fme_macbeth_compat_scan_plugin(path, &r) &&
+          r.status == OK && r.commands == (int)vnv_count && !r.missing_calls);
+
+    // The Extended profile also includes StewVal (0x2139) and two JIP
+    // opcode assignments for SetLinkedReference. Pin the compiled IDs.
+    const uint16_t extended_ops[] = {
+        0x221Cu, 0x221Fu, 0x2224u, 0x2226u, 0x222Du, 0x222Eu, 0x2230u, 0x223Cu, 0x224Cu, 0x2255u,
+        0x2281u, 0x228Au, 0x22A3u, 0x22C2u, 0x22C5u, 0x22C6u, 0x22D4u, 0x22E8u, 0x22EDu, 0x22F7u,
+        0x22F8u, 0x22F9u, 0x22FCu, 0x230Cu, 0x2312u, 0x2314u, 0x2315u, 0x2320u, 0x2604u, 0x2605u,
+        0x2607u, 0x260Au, 0x2623u, 0x2626u, 0x2634u, 0x2637u, 0x2650u, 0x2659u, 0x2681u, 0x2685u,
+        0x26BDu, 0x26D5u, 0x26EAu, 0x26FCu, 0x2712u, 0x2722u, 0x2745u, 0x2747u, 0x2749u, 0x2758u,
+        0x2769u, 0x2784u, 0x2788u, 0x278Fu, 0x2798u, 0x27AAu, 0x27B6u, 0x27BFu, 0x27CDu, 0x27CFu,
+        0x27D2u, 0x27DCu, 0x27F7u, 0x27FCu, 0x2807u, 0x281Eu, 0x2835u, 0x284Cu, 0x284Du, 0x284Eu,
+        0x288Au, 0x2891u, 0x28AEu, 0x28B2u, 0x28B7u, 0x28BDu, 0x28D3u, 0x28DAu, 0x28DCu, 0x28DFu,
+        0x28E0u, 0x2907u, 0x293Au, 0x293Bu, 0x293Cu, 0x3157u, 0x3168u, 0x317Fu, 0x3187u, 0x31A7u,
+        0x320Bu, 0x2139u, 0x3D10u, 0x3D12u, 0x3D1Au, 0x3D30u, 0x3D3Eu, 0x3D3Fu, 0x3D43u, 0x3D45u,
+        0x26CFu, 0x3DEFu, 0x3D29u, 0x3D2Au, 0x3D2Cu,
+    };
+    size_t extended_count = sizeof extended_ops / sizeof extended_ops[0];
+    write_plugin(dir, "Extended.esp", extended_ops, extended_count, path, sizeof path);
+    check("VNV Extended commands are available", fme_macbeth_compat_scan_plugin(path, &r) &&
+          r.status == OK && r.commands == (int)extended_count && !r.missing_calls);
 
     // PLAIN: a plugin whose scripts call only base-game opcodes.
     uint16_t plain_ops[3] = {0x0010u, 0x0011u, 0x1000u};

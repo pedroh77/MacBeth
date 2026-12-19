@@ -229,9 +229,23 @@ Sorting is Foundation-only and offline-first:
   including partial FME support. **Download** starts with compatible archives by default.
 * **Install in New Profile…** gets the matching package and uses the selected Mod Organizer
   profile's enabled mods, priority and available plugins. MacBeth verifies and stages ordinary
-  archive files and embedded assets. Review the omissions before creating the profile. Mods
-  requiring binary patches, nested archives, BSA reconstruction or Windows binaries can be
-  skipped. Game-root changes and external setup steps such as TTW require separate attention.
+  archive files and embedded assets. The review lists imported game INIs and skipped mods.
+  Nonempty game INIs go in the new profile's isolated `ini/` directory. MO2 manager preferences, existing saves
+  and empty preference templates are excluded. Archives selected solely for settings
+  can be downloaded even if their names mention Windows plugins.
+* **Viva New Vegas Base.** With FME, the itr nvse download offers **Scripts only**.
+  The installer verifies the runner, its event function and the MCM definition as a set.
+  Only the single-button message shortcut is implemented from the itr tweaks. The review
+  describes the native services available for skipped NVTF, UIO, MLF, Crash Logger and
+  Improved Console DLLs. Installing a new profile leaves existing mod lists unchanged.
+  Profile saves also handle the MO2 directory name `__MO_Saves` so FME co-saves stay
+  alongside game saves. Existing files outside the profile are left in place.
+* **Binary patches.** The installer applies Octodiff v1 SHA-1 deltas to verified archive
+  members or matching original files directly under the current game's `Data/` directory.
+  It writes into private staging, leaving the originals intact. A wrong source hash, malformed
+  delta, incorrect size or wrong output hash excludes the entire affected mod. Nested archives,
+  BSA reconstruction, other patch formats and mods containing Windows binaries may be skipped.
+  Game-root changes and external setup steps such as TTW require separate attention.
   A partial import may lack dependencies. Check the readme and the Plugins tab.
 * **Wabbajack download queue.** Progress is saved in `MacBeth/wabbajack-queue.json`. Downloads
   reuse verified archives in `Downloads/<Game>/` and verify size and xxHash64 before moving new

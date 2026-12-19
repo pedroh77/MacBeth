@@ -439,8 +439,12 @@ static int user_profile_redirect(const char *rel, char *out, size_t n) {
     const char *leaf = game_end + 1;
 
     const char *saves = getenv("FNV_SAVES_DIR");
-    if (saves && saves[0] && !strncasecmp(leaf, "Saves", 5) && (!leaf[5] || leaf[5] == '/')) {
-        const char *rest = leaf[5] == '/' ? leaf + 6 : leaf + 5;
+    // MO2 sets SLocalSavePath=__MO_Saves\. Keep the game save and its FME
+    // companion together when profile-specific saves are enabled.
+    size_t prefix = !strncasecmp(leaf, "Saves", 5) ? 5 :
+                    !strncasecmp(leaf, "__MO_Saves", 10) ? 10 : 0;
+    if (saves && saves[0] && prefix && (!leaf[prefix] || leaf[prefix] == '/')) {
+        const char *rest = leaf + prefix + (leaf[prefix] == '/');
         if (*rest) snprintf(out, n, "%s/%s", saves, rest);
         else snprintf(out, n, "%s", saves);
         return 1;

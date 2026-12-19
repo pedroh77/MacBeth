@@ -657,16 +657,36 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
     NSMutableArray<FNVExternalModItem *> *items = [NSMutableArray array];
     NSMutableArray<NSString *> *patchedArchives = [NSMutableArray array];
     NSMutableSet<NSString *> *patchedHashes = [NSMutableSet set];
+    NSMutableSet *settings = [NSMutableSet set], *other = [NSMutableSet set];
+    NSMutableSet *deltaSources = [NSMutableSet set];
+    NSMutableSet *itrSources = [NSMutableSet set];
     NSInteger patchDirectives = 0;
 
     for (id rawDirective in FNVMLArray(FNVMLValueIgnoringCase(json, @"Directives")) ?: @[]) {
         NSDictionary *directive = FNVMLDictionary(rawDirective);
         if (!directive) continue;
         NSString *type = FNVMLString(FNVMLValueIgnoringCase(directive, @"$type"), @"");
-        if (![type containsString:@"PatchedFromArchive"]) continue;
-        patchDirectives++;
+
         NSArray *path = FNVMLArray(FNVMLValueIgnoringCase(directive, @"ArchiveHashPath"));
         NSString *hash = FNVMLString(path.firstObject, @"");
+        NSString *to = [FNVMLString(directive[@"To"], @"") stringByReplacingOccurrencesOfString:@"\\" withString:@"/"];
+        if (hash.length) {
+            if ([gameDir isEqual:@"FalloutNV"] && FNV_FME_AVAILABLE() &&
+                [type isEqual:@"FromArchive"] && path.count == 2 &&
+                [to.lowercaseString isEqual:@"mods/itr nvse/nvse/plugins/scripts/ln_itr-nvse-mcm.txt"])
+                [itrSources addObject:hash];
+            BOOL config = [to.lowercaseString hasPrefix:@"mods/"] &&
+                [@[@"ini", @"json", @"toml", @"cfg"] containsObject:to.pathExtension.lowercaseString];
+            [(config ? settings : other) addObject:hash];
+        }
+        if (![type containsString:@"PatchedFromArchive"]) continue;
+        patchDirectives++;
+        if (hash.length && [type isEqual:@"PatchedFromArchive"] && path.count <= 2 &&
+            FNVMLString(directive[@"PatchID"], @"").length && FNVMLString(directive[@"FromHash"], @"").length &&
+            FNVMLString(directive[@"Hash"], @"").length && [directive[@"Size"] isKindOfClass:NSNumber.class]) {
+            [deltaSources addObject:hash];
+            continue;
+        }
         if (hash.length) [patchedHashes addObject:hash];
         for (NSString *key in @[@"ArchiveName", @"PatchFileName", @"Target", @"To", @"From"]) {
             NSString *value = FNVMLString(FNVMLValueIgnoringCase(directive, key), @"");
@@ -692,6 +712,9 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
         item.directURL = FNVMLString(FNVMLValueIgnoringCase(state, @"Url"), @"");
         item.downloadType = FNVMLString(FNVMLValueIgnoringCase(state, @"$type"), @"");
         item.wabbajackHash = FNVMLString(FNVMLValueIgnoringCase(archive, @"Hash"), @"");
+        item.settingsOnly = [settings containsObject:item.wabbajackHash] && ![other containsObject:item.wabbajackHash];
+        item.itrScripts = [itrSources containsObject:item.wabbajackHash];
+        item.hasBinaryPatch = [deltaSources containsObject:item.wabbajackHash];
         id size = FNVMLValueIgnoringCase(archive, @"Size");
         item.archiveSize = [size isKindOfClass:NSNumber.class] ? [size longLongValue] : -1;
         if (!item.directURL.length &&
@@ -711,7 +734,7 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
     [self finalizeReport:report downloadsDir:downloadsDir];
     report.patchWarningCount = patchDirectives;
 
-    // Archives rewritten by a binary patch directive cannot be reproduced byte-for-byte on macOS.
+    // Warn for incomplete or unsupported patch metadata. Validate actual deltas during staging.
     if (patchedArchives.count || patchedHashes.count) {
         for (FNVExternalModItem *item in report.items) {
             if (![patchedArchives containsObject:item.archiveName] &&
@@ -721,9 +744,7 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
             }
             if (item.compatibility != FNVModCompatCompatible) continue;
             item.compatibility = FNVModCompatWarningPatchOrTool;
-            item.compatReason = @"A Wabbajack PatchedFromArchive directive rewrites this archive "
-                                @"byte-for-byte; the patch cannot be applied on macOS, so install "
-                                @"the original download instead.";
+            item.compatReason = @"This binary patch lacks supported source or verification metadata.";
             if (report.compatibleCount > 0) report.compatibleCount--;
             report.incompatibleCount++;
         }
@@ -744,6 +765,10 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
                                                       archiveName:item.archiveName
                                                            reason:&reason];
         item.compatReason = reason ?: @"";
+        if (item.settingsOnly) {
+            item.compatibility = FNVModCompatCompatible;
+            item.compatReason = @"Only configuration files are selected. Related native features may differ.";
+        }
 
         if (item.archiveName.length && downloadsDir.path.length) {
             FNVModlistEntry *probe = [[FNVModlistEntry alloc] init];
@@ -923,8 +948,7 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
         (long)report.totalCount, (long)report.compatibleCount, (long)report.incompatibleCount,
         (long)report.localAvailableCount];
     if (report.patchWarningCount > 0) {
-        [text appendFormat:@"%ld binary patch directive(s) — those archives cannot be reproduced "
-                           @"byte-for-byte on macOS\n", (long)report.patchWarningCount];
+        [text appendFormat:@"%ld binary patch directive(s) — Octodiff v1 patches are verified during installation\n", (long)report.patchWarningCount];
     }
 
     NSUInteger cached = 0;

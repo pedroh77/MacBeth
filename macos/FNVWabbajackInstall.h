@@ -4,6 +4,9 @@
 // All extracted files stay in scratch storage until the manager commits a new profile.
 @interface FNVWabbajackInstall : NSObject
 @property (nonatomic, readonly) NSURL *root;
+@property (nonatomic, strong) NSURL *gameData;
+@property (nonatomic, readonly) NSArray<NSString *> *profileINIs;
+- (BOOL)stageINIsAtURL:(NSURL *)dir error:(NSError **)error;
 @property (nonatomic, readonly) NSArray<NSString *> *profiles;
 @property (nonatomic, readonly) NSArray<NSDictionary *> *mods;
 @property (nonatomic, readonly) NSArray<NSString *> *plugins;

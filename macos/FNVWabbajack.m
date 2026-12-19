@@ -542,9 +542,19 @@ static NSURL *WJAlternateDestination(NSURL *destination, NSString *hash) {
              (item.compatibility == FNVModCompatProvidedByFme && [gameDir isEqualToString:@"FalloutNV"]));
         NSString *support = compatible ? @"Likely compatible" : @"Review";
         if (item.compatibility == FNVModCompatProvidedByFme && compatible) support = @"Native FME";
+        if (item.itrScripts && !gameFile && !windowsTool) {
+            compatible = YES;
+            support = @"Scripts only";
+            reason = @"Imports itr menu scripts and settings. FME supports quick close for single-button messages. Other DLL tweaks are unavailable.";
+        }
         if ([reason containsString:@"support is partial"]) support = @"Partial FME";
         if (item.compatibility == FNVModCompatWarningPatchOrTool) support = @"Patch required";
-        if ([gameDir isEqual:@"FalloutNV"] && ([name localizedCaseInsensitiveContainsString:@"NVTF"] ||
+        if (compatible && item.settingsOnly) support = @"Settings";
+        if (compatible && item.hasBinaryPatch) {
+            support = @"Binary patch";
+            reason = @"MacBeth verifies the patch input and reconstructed file during installation.";
+        }
+        if (!item.settingsOnly && [gameDir isEqual:@"FalloutNV"] && ([name localizedCaseInsensitiveContainsString:@"NVTF"] ||
             [name localizedCaseInsensitiveContainsString:@"Tick Fix"])) {
             reason = @"MacBeth provides native frame timing and Havok fixes. Other NVTF features may differ.";
             support = @"Native timing";
@@ -567,7 +577,7 @@ static NSURL *WJAlternateDestination(NSURL *destination, NSString *hash) {
              @"name": name, @"file": filename, @"game": gameDir, @"hash": item.wabbajackHash ?: @"",
              @"size": @(item.archiveSize), @"source": source, @"url": url.absoluteString ?: @"",
              @"domain": domain, @"mod": @(item.nexusModId), @"nexusFile": @(item.nexusFileId),
-             @"reason": reason, @"compatible": @(compatible), @"status": @"queued"}];
+             @"reason": reason, @"itrScripts": @(item.itrScripts), @"compatible": @(compatible), @"status": @"queued"}];
     }
     return entries;
 }

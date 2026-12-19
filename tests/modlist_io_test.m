@@ -936,6 +936,39 @@ static void FNVTestWabbajackDownloadEntries(void) {
     FNVCheck([FNVWabbajack entry:nexus matchesNxmLink:link], @"the exact free-account link matches the queue");
     link.fileId++;
     FNVCheck(![FNVWabbajack entry:nexus matchesNxmLink:link], @"a different file version cannot fulfill the queue entry");
+
+    NSDictionary *mixed = @{
+        @"GameType":@"FalloutNewVegas",
+        @"Archives":@[@{@"Name":@"itr nvse.zip", @"Hash":hash, @"Size":@3}],
+        @"Directives":@[
+            @{@"$type":@"FromArchive", @"ArchiveHashPath":@[hash, @"ln_itr-nvse-mcm.txt"],
+              @"To":@"mods/itr nvse/NVSE/Plugins/scripts/ln_itr-nvse-mcm.txt"},
+            @{@"$type":@"FromArchive", @"ArchiveHashPath":@[hash, @"itr-nvse.dll"],
+              @"To":@"mods/itr nvse/NVSE/Plugins/itr-nvse.dll"}
+        ]};
+    FNVExternalModlistReport *itr = [FNVModlistIO inspectWabbajackJSON:mixed gameDir:@"FalloutNV" downloadsDir:nil];
+    NSDictionary *entry = [FNVWabbajack queueEntriesForReport:itr gameDir:@"FalloutNV" compatibleOnly:NO].firstObject;
+#ifdef FNV_TEST_HAS_FME
+    FNVCheck([entry[@"itrScripts"] boolValue] && [entry[@"compatible"] boolValue] &&
+             [entry[@"support"] isEqual:@"Scripts only"], @"the mixed itr archive offers only scripts with FME");
+#else
+    FNVCheck(![entry[@"itrScripts"] boolValue], @"no itr override without FME");
+#endif
+
+    FNVExternalModlistReport *config = [FNVModlistIO inspectWabbajackJSON:@{
+        @"GameType":@"FalloutNewVegas",
+        @"Archives":@[@{@"Name":@"NVTF - INI.zip", @"Hash":hash, @"Size":@3},
+                      @{@"Name":@"Placement.zip", @"Hash":@"mQl3rfUsvEQ=", @"Size":@3}],
+        @"Directives":@[
+            @{@"$type":@"FromArchive", @"ArchiveHashPath":@[hash, @"NVTF.ini"],
+              @"To":@"mods/NVTF - INI/NVSE/Plugins/NVTF.ini"},
+            @{@"$type":@"PatchedFromArchive", @"ArchiveHashPath":@[@"mQl3rfUsvEQ=", @"Base.esm"],
+              @"To":@"mods/Placement/Fixed.esm", @"PatchID":NSUUID.UUID.UUIDString,
+              @"FromHash":@"mQl3rfUsvEQ=", @"Hash":hash, @"Size":@4}
+        ]} gameDir:@"FalloutNV" downloadsDir:nil];
+    NSArray *eligible = [FNVWabbajack queueEntriesForReport:config gameDir:@"FalloutNV" compatibleOnly:YES];
+    FNVCheck([[eligible valueForKey:@"support"] isEqual:@[@"Settings", @"Binary patch"]],
+             @"settings-only archives and verifiable patch sources are eligible for download");
 }
 
 static void FNVTestWabbajackProfile(void) {
@@ -943,7 +976,7 @@ static void FNVTestWabbajackProfile(void) {
     FNVEnsureDirectory(dir);
     NSString *order = @"00000000-0000-0000-0000-000000000001";
     NSString *payload = @"00000000-0000-0000-0000-000000000002";
-    FNVWriteText([dir stringByAppendingPathComponent:order], @"+High\r\n-Disabled\r\n+Low\r\n+Incomplete\r\n");
+    FNVWriteText([dir stringByAppendingPathComponent:order], @"+High\r\n-Disabled\r\n+Low\r\n+Incomplete\r\n+Crash Logger\r\n+itr nvse\r\n");
     FNVWriteText([dir stringByAppendingPathComponent:payload], @"abc");
     NSMutableArray *directives = [NSMutableArray arrayWithObject:
         @{@"$type":@"InlineFile", @"To":@"profiles\\Test\\modlist.txt", @"SourceDataID":order}];
@@ -951,7 +984,13 @@ static void FNVTestWabbajackProfile(void) {
         [directives addObject:@{@"$type":@"InlineFile", @"SourceDataID":payload, @"Hash":@"mQl3rfUsvEQ=",
             @"To":[NSString stringWithFormat:@"mods\\%@\\textures\\test.dds",name]}];
     }
+    [directives addObject:@{@"$type":@"FromArchive", @"To":@"mods/Crash Logger/NVSE/Plugins/CrashLogger.dll"}];
+    [directives addObject:@{@"$type":@"FromArchive", @"To":@"mods/itr nvse/NVSE/Plugins/itr-nvse.dll"}];
+    [directives addObject:@{@"$type":@"FromArchive", @"To":@"mods/itr nvse/NVSE/Plugins/scripts/ln_itr-nvse-mcm.txt",
+                            @"ArchiveHashPath":@[@"mQl3rfUsvEQ=", @"ln_itr-nvse-mcm.txt"]}];
     [directives addObject:@{@"$type":@"PatchedFromArchive", @"To":@"mods\\Incomplete\\patch.esp"}];
+    [directives addObject:@{@"$type":@"InlineFile", @"SourceDataID":payload, @"Hash":@"mQl3rfUsvEQ=",
+                            @"To":@"mods/Low/Sound/fx/amb/~casinos/sample.wav"}];
     [directives addObject:@{@"$type":@"InlineFile", @"SourceDataID":payload, @"Hash":@"mQl3rfUsvEQ=",
                             @"To":@"mods\\Low\\..\\outside.dds"}];
     FNVWriteJSON([dir stringByAppendingPathComponent:@"modlist"],
@@ -965,12 +1004,92 @@ static void FNVTestWabbajackProfile(void) {
     FNVCheck([FNVWabbajack inspectPackage:list progress:nil error:NULL] != nil, @"matching local package loads");
     FNVWabbajackInstall *plan = [FNVWabbajackInstall openList:list error:NULL];
     FNVCheck([plan.profiles isEqual:@[@"Test"]], @"embedded MO2 profile found");
-    FNVCheck([plan prepareProfile:@"Test" entries:@[] progress:[NSProgress progressWithTotalUnitCount:1] error:NULL],
+    NSDictionary *itr = @{@"game":@"FalloutNV", @"compatible":@YES, @"itrScripts":@YES, @"hash":@"mQl3rfUsvEQ="};
+    FNVCheck([plan prepareProfile:@"Test" entries:@[itr] progress:[NSProgress progressWithTotalUnitCount:1] error:NULL],
              @"stages verified inline assets");
-    FNVCheck([[plan.mods valueForKey:@"name"] isEqual:@[@"Low", @"High"]] && plan.skipped.count == 1,
+    FNVCheck([[plan.mods valueForKey:@"name"] isEqual:@[@"Low", @"High"]] && plan.skipped.count == 3,
              @"MO2 priority, disabled mods and incomplete mod exclusion");
+    NSString *skipped = [plan.skipped componentsJoinedByString:@" "];
+    FNVCheck([skipped containsString:@"incomplete itr script files"], @"a missing companion excludes the itr runner");
+    FNVCheck([skipped containsString:@"logs memory faults"], @"review describes native coverage for skipped DLLs");
+    NSURL *low = [plan.root URLByAppendingPathComponent:plan.mods.firstObject[@"id"]];
+    FNVCheck([NSFileManager.defaultManager fileExistsAtPath:
+              [low URLByAppendingPathComponent:@"Sound/fx/amb/~casinos/sample.wav"].path],
+             @"literal tilde in nested YUP paths is preserved");
     FNVCheck(plan && ![NSFileManager.defaultManager fileExistsAtPath:
         [plan.root.path stringByAppendingPathComponent:@"outside.dds"]], @"rejects traversal in a directive");
+    NSString *scratch;
+    @autoreleasepool {
+        FNVWabbajackInstall *temporary = [FNVWabbajackInstall openList:list error:NULL];
+        scratch = temporary.root.path;
+        NSString *locked = [scratch stringByAppendingPathComponent:@"archive/meshes/clutter"];
+        FNVEnsureDirectory(locked);
+        FNVWriteText([locked stringByAppendingPathComponent:@"asset.nif"], @"abc");
+        FNVCheck([NSFileManager.defaultManager setAttributes:@{NSFilePosixPermissions:@0555}
+                                               ofItemAtPath:locked error:NULL], @"simulate read-only archive directories");
+    }
+    FNVCheck(scratch && ![NSFileManager.defaultManager fileExistsAtPath:scratch],
+             @"clean up staging after archives with read-only directories");
+}
+
+static void FNVTestWabbajackDelta(void) {
+    NSString *dir = FNVWorkPath(@"DeltaPackage");
+    NSString *data = FNVWorkPath(@"GameData");
+    FNVEnsureDirectory(dir);
+    FNVEnsureDirectory(data);
+    NSString *original = [data stringByAppendingPathComponent:@"Game.esm"];
+    FNVWriteText(original, @"abc");
+    NSString *expected = FNVWorkPath(@"expected");
+    FNVWriteText(expected, @"abc!");
+    NSString *hash = [FNVWabbajack hashForFile:[NSURL fileURLWithPath:expected] error:NULL];
+    NSString *input = @"mQl3rfUsvEQ=";
+    NSString *order = NSUUID.UUID.UUIDString, *patch = NSUUID.UUID.UUIDString, *ini = NSUUID.UUID.UUIDString;
+    FNVWriteText([dir stringByAppendingPathComponent:order], @"+Fixed\n+BadOutput\n+Truncated\n+WrongInput\n");
+    FNVWriteText([dir stringByAppendingPathComponent:ini], @"abc");
+    // Octodiff v1 copies the three bytes of "abc" then appends a literal '!'.
+    NSData *delta = [[NSData alloc] initWithBase64EncodedString:
+        @"T0NUT0RFTFRBAQRTSEExFAAAAFZ4+2imQvPGyABMG9wh5xQghyh7Pj4+YAAAAAAAAAAAAwAAAAAAAACAAQAAAAAAAAAh" options:0];
+    [delta writeToFile:[dir stringByAppendingPathComponent:patch] atomically:YES];
+    NSString *shortPatch = NSUUID.UUID.UUIDString;
+    [[delta subdataWithRange:NSMakeRange(0, delta.length - 1)]
+        writeToFile:[dir stringByAppendingPathComponent:shortPatch] atomically:YES];
+    NSMutableArray *rows = [NSMutableArray arrayWithArray:@[
+        @{@"$type":@"InlineFile", @"To":@"profiles/Test/modlist.txt", @"SourceDataID":order},
+        @{@"$type":@"InlineFile", @"To":@"profiles/Test/FalloutCustom.ini", @"SourceDataID":ini, @"Hash":input},
+        @{@"$type":@"InlineFile", @"To":@"profiles/Test/settings.ini", @"SourceDataID":ini, @"Hash":input}]];
+    for (NSString *name in @[@"Fixed", @"BadOutput", @"Truncated", @"WrongInput"]) {
+        [rows addObject:@{@"$type":@"PatchedFromArchive", @"ArchiveHashPath":@[input],
+            @"PatchID":[name isEqual:@"Truncated"] ? shortPatch : patch,
+            @"Hash":[name isEqual:@"BadOutput"] ? input : hash, @"Size":@4,
+            @"FromHash":[name isEqual:@"WrongInput"] ? hash : input,
+            @"To":[NSString stringWithFormat:@"mods/%@/Game.esm",name]}];
+    }
+    FNVWriteJSON([dir stringByAppendingPathComponent:@"modlist"], @{
+        @"GameType":@"FalloutNewVegas", @"Directives":rows, @"Archives":@[
+            @{@"Hash":input, @"State":@{@"$type":@"GameFileSourceDownloader", @"Game":@"FalloutNewVegas",
+                                        @"GameFile":@"Data/Game.esm"}}]});
+    FNVWabbajackList *list = [FNVWabbajackList new];
+    list.localPackage = [NSURL fileURLWithPath:FNVZipItem(dir, @".", @"../Delta.wabbajack")];
+    list.gameDir = @"FalloutNV";
+    FNVWabbajackInstall *plan = [FNVWabbajackInstall openList:list error:NULL];
+    plan.gameData = [NSURL fileURLWithPath:data];
+    FNVCheck([plan prepareProfile:@"Test" entries:@[] progress:[NSProgress progressWithTotalUnitCount:1] error:NULL] &&
+             [[plan.mods valueForKey:@"name"] isEqual:@[@"Fixed"]] && plan.skipped.count == 3,
+             @"only a verified delta is staged, mismatches and truncated literals fail closed");
+    if (plan.mods.count) {
+        NSURL *out = [[plan.root URLByAppendingPathComponent:plan.mods.firstObject[@"id"]]
+                      URLByAppendingPathComponent:@"Game.esm"];
+        FNVCheck([[FNVWabbajack hashForFile:out error:NULL] isEqual:hash], @"copy and literal output matches");
+    }
+    FNVCheck([[FNVWabbajack hashForFile:[NSURL fileURLWithPath:original] error:NULL] isEqual:input],
+             @"game source is never patched in place");
+    NSURL *inis = [plan.root URLByAppendingPathComponent:@"profile/ini"];
+    FNVCheck([plan.profileINIs isEqual:@[@"falloutcustom.ini"]] && [plan stageINIsAtURL:inis error:NULL] &&
+             [[FNVWabbajack hashForFile:[inis URLByAppendingPathComponent:@"falloutcustom.ini"] error:NULL] isEqual:input],
+             @"only verified game INIs are staged for the selected profile");
+    FNVWriteText(original, @"bad");
+    FNVCheck([plan prepareProfile:@"Test" entries:@[] progress:[NSProgress progressWithTotalUnitCount:1] error:NULL] &&
+             plan.mods.count == 0, @"wrong game version prevents staging");
 }
 
 #pragma mark - main
@@ -993,6 +1112,7 @@ int main(int argc, const char *argv[]) {
         FNVTestWabbajack();
         FNVTestWabbajackDownloadEntries();
         FNVTestWabbajackProfile();
+        FNVTestWabbajackDelta();
         FNVTestCompatibilityKeywords();
         FNVTestFmeAwareCompatibility();
 

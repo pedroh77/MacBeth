@@ -62,12 +62,15 @@ def run(cmd, **kwargs):
     return subprocess.run(cmd, check=True, **kwargs)
 
 
-def build_fme_objects(work):
+def build_fme_objects(work, test_handlers=False):
     """Compiles upstream/fme/ with the extension's own runtime view (rt32.h, cpu32.h)."""
     fme_inc = work / 'fme_include'
     write_plugin_names_inc(fme_inc / 'plugin_names.inc', fme / 'plugin_names.txt')
     objects = []
     for name in FME_SOURCES:
+        source = fme / name
+        if test_handlers and name == 'fme_jip.c':
+            source = root / 'tests/fme_vnv_test.c'
         obj = work / (Path(name).stem + '.o')
         run([
             *COMPILER,
@@ -80,14 +83,14 @@ def build_fme_objects(work):
             '-I', str(host / 'fme_shim'),
             '-I', str(fme),
             '-I', str(fme_inc),
-            '-c', str(fme / name),
+            '-c', str(source),
             '-o', str(obj),
         ])
         objects.append(obj)
     return objects
 
 
-def build_and_run(work, name, defines, extra_sources, fixture):
+def build_bridge(work, name, defines, extra_sources):
     binary = work / name
     run([
         *COMPILER,
@@ -110,6 +113,11 @@ def build_and_run(work, name, defines, extra_sources, fixture):
         *LIBRARIES,
         '-o', str(binary),
     ])
+    return binary
+
+
+def build_and_run(work, name, defines, extra_sources, fixture):
+    binary = build_bridge(work, name, defines, extra_sources)
     result = subprocess.run([str(binary), str(fixture)], text=True, capture_output=True)
     print(result.stdout.strip())
     if result.returncode:
@@ -124,11 +132,11 @@ def main():
         fixture = work / 'fixture'
         fixture.mkdir()
 
-        fme_objects = build_fme_objects(work)
+        fme_objects = build_fme_objects(work, test_handlers=True)
         print(f'built {len(fme_objects)} upstream/fme objects')
 
         print('--- WITH_FME ---')
-        build_and_run(work, 'fme-compat-test', ['-DWITH_FME'], fme_objects, fixture)
+        build_and_run(work, 'fme-compat-test', ['-DWITH_FME', '-DTEST_VNV'], fme_objects, fixture)
 
         print('--- no WITH_FME (Fallout 3 / Oblivion / Skyrim / --legacy-script-ext) ---')
         build_and_run(work, 'fme-compat-test-nofme', ['-UWITH_FME'], [], fixture)

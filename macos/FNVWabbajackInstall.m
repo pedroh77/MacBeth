@@ -1,15 +1,35 @@
 #import "FNVWabbajackInstall.h"
+#include <fcntl.h>
+#include <unistd.h>
+#include <CommonCrypto/CommonDigest.h>
+#include <sys/stat.h>
+
+// Some archives restore read-only directories. Only repair private staging
+// directories, never regular files (possibly hard links) or symlink targets.
+static void RemoveScratch(NSURL *root) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (!root || [fm removeItemAtURL:root error:NULL]) return;
+    NSDirectoryEnumerator *items = [fm enumeratorAtURL:root includingPropertiesForKeys:nil
+                                               options:0 errorHandler:nil];
+    for (NSURL *item in items) {
+        struct stat info;
+        if (lstat(item.fileSystemRepresentation, &info) == 0 && S_ISDIR(info.st_mode))
+            fchmodat(AT_FDCWD, item.fileSystemRepresentation, 0700, AT_SYMLINK_NOFOLLOW);
+    }
+    [fm removeItemAtURL:root error:NULL];
+}
 
 static NSError *InstallError(NSString *text) {
     return [NSError errorWithDomain:@"FNVWabbajackInstall" code:1 userInfo:@{NSLocalizedDescriptionKey:text}];
 }
 
 static NSArray<NSString *> *PathParts(id path) {
-    if (![path isKindOfClass:NSString.class]) return nil;
+    // YUP has literal directories such as Sound/fx/amb/~casinos.
+    if (![path isKindOfClass:NSString.class] || [path hasPrefix:@"~"]) return nil;
     NSArray *parts = [[path stringByReplacingOccurrencesOfString:@"\\" withString:@"/"]
                       componentsSeparatedByString:@"/"];
     for (NSString *part in parts) {
-        if (!part.length || [part isEqual:@"."] || [part isEqual:@".."] || [part hasPrefix:@"~"] ||
+        if (!part.length || [part isEqual:@"."] || [part isEqual:@".."] ||
             [part containsString:@":"] ||
             [part rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) return nil;
     }
@@ -41,6 +61,55 @@ static NSURL *RegularFile(NSURL *folder, NSString *relative) {
     return [attrs.fileType isEqual:NSFileTypeRegular] ? file : nil;
 }
 
+// Octodiff v1. Read unaligned lengths without assuming the host byte order.
+static uint64_t ReadLength(const uint8_t *bytes) {
+    uint64_t n;
+    memcpy(&n, bytes, sizeof n);
+    return CFSwapInt64LittleToHost(n);
+}
+
+// Stream the output into the private staging area. The game and cache are read-only.
+static BOOL ApplyDelta(NSURL *file, NSURL *patch, NSURL *target, NSNumber *size, NSProgress *progress) {
+    if (!patch || ![size isKindOfClass:NSNumber.class] || size.unsignedLongLongValue > UINT32_MAX) return NO;
+    NSData *delta = [NSData dataWithContentsOfURL:patch options:NSDataReadingMappedIfSafe error:NULL];
+    const uint8_t *p = delta.bytes;
+    if (delta.length < 42 || memcmp(p, "OCTODELTA\x01\x04" "SHA1\x14\0\0\0", 19) ||
+        memcmp(p + 39, ">>>", 3)) return NO;
+    NSData *source = [NSData dataWithContentsOfURL:file options:NSDataReadingMappedIfSafe error:NULL];
+    if (!source) return NO;
+    int fd = open(target.fileSystemRepresentation, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (fd < 0) return NO;
+    NSUInteger left = size.unsignedIntegerValue, pos = 42;
+    CC_SHA1_CTX sha;
+    CC_SHA1_Init(&sha);
+    BOOL valid = YES;
+    while (valid && pos < delta.length) {
+        uint8_t op = p[pos++];
+        NSUInteger fields = op == 0x60 ? 16 : 8;
+        if ((op != 0x60 && op != 0x80) || delta.length - pos < fields) { valid = NO; break; }
+        uint64_t offset = op == 0x60 ? ReadLength(p + pos) : pos + fields;
+        pos += fields;
+        uint64_t count = ReadLength(p + pos - 8);
+        NSData *input = op == 0x60 ? source : delta;
+        if (offset > input.length || count > input.length - offset || count > left) { valid = NO; break; }
+        if (op == 0x80) pos += count;
+        left -= count;
+        while (count) {
+            if (progress.cancelled) { valid = NO; break; }
+            const uint8_t *data = (const uint8_t *)input.bytes + offset;
+            ssize_t n = write(fd, data, MIN(count, 1024 * 1024));
+            if (n < 0 && errno == EINTR) continue;
+            if (n <= 0) { valid = NO; break; }
+            CC_SHA1_Update(&sha, data, (CC_LONG)n);
+            offset += n;
+            count -= n;
+        }
+    }
+    uint8_t hash[CC_SHA1_DIGEST_LENGTH];
+    CC_SHA1_Final(hash, &sha);
+    return close(fd) == 0 && valid && left == 0 && !memcmp(hash, p + 19, sizeof hash);
+}
+
 static NSArray *ReadLines(NSURL *url) {
     if (!url) return @[];
     NSString *text = [NSString stringWithContentsOfURL:url encoding:NSUTF8StringEncoding error:NULL]
@@ -56,7 +125,11 @@ static NSArray *ReadLines(NSURL *url) {
 @interface FNVWabbajackInstall ()
 @property (nonatomic, strong) NSURL *root;
 @property (nonatomic, strong) NSArray *directives;
+@property (nonatomic, strong) NSDictionary *gameFiles;
+@property (nonatomic) BOOL falloutNV;
+@property (nonatomic, strong) NSArray *profileINIs;
 @property (nonatomic, strong) NSDictionary *profileFiles;
+@property (nonatomic, copy) NSString *selectedProfile;
 @property (nonatomic, strong) NSArray *mods;
 @property (nonatomic, strong) NSArray *plugins;
 @property (nonatomic, strong) NSArray *skipped;
@@ -65,7 +138,7 @@ static NSArray *ReadLines(NSURL *url) {
 @implementation FNVWabbajackInstall
 
 - (void)dealloc {
-    if (_root) [NSFileManager.defaultManager removeItemAtURL:_root error:NULL];
+    RemoveScratch(_root);
 }
 
 - (NSArray *)profiles {
@@ -81,6 +154,23 @@ static NSArray *ReadLines(NSURL *url) {
     }
     FNVWabbajackInstall *plan = [self new];
     plan.directives = manifest[@"Directives"];
+    plan.falloutNV = [list.gameDir isEqual:@"FalloutNV"];
+    NSMutableDictionary *gameFiles = [NSMutableDictionary dictionary];
+    NSArray *archives = manifest[@"Archives"];
+    if (![archives isKindOfClass:NSArray.class]) archives = @[];
+    for (id archive in archives) {
+        if (![archive isKindOfClass:NSDictionary.class]) continue;
+        NSDictionary *state = archive[@"State"];
+        if (![state isKindOfClass:NSDictionary.class] || ![state[@"$type"] isKindOfClass:NSString.class] ||
+            ![state[@"$type"] hasPrefix:@"GameFileSource"] || ![archive[@"Hash"] isKindOfClass:NSString.class] ||
+            ![state[@"Game"] isKindOfClass:NSString.class] ||
+            ![[FNVWabbajack gameDirForListGame:state[@"Game"]] isEqual:list.gameDir]) continue;
+        NSArray *parts = PathParts(state[@"GameFile"]);
+        if (parts.count == 2 && [parts[0] caseInsensitiveCompare:@"Data"] == NSOrderedSame &&
+            [@[@"esm",@"esp",@"bsa"] containsObject:[parts.lastObject pathExtension].lowercaseString])
+            gameFiles[archive[@"Hash"]] = parts.lastObject;
+    }
+    plan.gameFiles = gameFiles;
     NSURL *scratch = [NSURL fileURLWithPath:NSTemporaryDirectory() isDirectory:YES];
     plan.root = [scratch URLByAppendingPathComponent:NSUUID.UUID.UUIDString isDirectory:YES];
     NSURL *embedded = [plan.root URLByAppendingPathComponent:@"embedded"];
@@ -91,9 +181,19 @@ static NSArray *ReadLines(NSURL *url) {
         NSArray<NSString *> *parts = PathParts(directive[@"To"]);
         if (parts.count != 3 || ![parts.firstObject.lowercaseString isEqual:@"profiles"]) continue;
         NSString *leaf = parts.lastObject.lowercaseString;
-        if (![@[@"plugins.txt", @"modlist.txt"] containsObject:leaf]) continue;
+        BOOL ini = [@[@"fallout.ini", @"falloutcustom.ini", @"falloutprefs.ini", @"oblivion.ini",
+                      @"skyrim.ini", @"skyrimprefs.ini", @"skyrimcustom.ini"] containsObject:leaf];
+        if (!ini && ![@[@"plugins.txt", @"modlist.txt"] containsObject:leaf]) continue;
+        if (![directive[@"$type"] isEqual:@"InlineFile"]) continue;
         NSURL *file = RegularFile(embedded, directive[@"SourceDataID"]);
-        if (!file) continue;
+        // Wabbajack can trim modlist.txt after recording its pre-export hash.
+        // Use it only to select known directive names, never as a file payload.
+        if (!file || ((ini || (![leaf isEqual:@"modlist.txt"] && directive[@"Hash"])) &&
+            ![[FNVWabbajack hashForFile:file error:NULL] isEqual:directive[@"Hash"]])) {
+            if (error) *error = InstallError([NSString stringWithFormat:@"Invalid profile file: %@", leaf]);
+            return nil;
+        }
+        if (ini && ![[NSFileManager.defaultManager attributesOfItemAtPath:file.path error:NULL] fileSize]) continue;
         if (!profiles[parts[1]]) profiles[parts[1]] = [NSMutableDictionary dictionary];
         profiles[parts[1]][leaf] = file;
     }
@@ -111,6 +211,14 @@ static NSArray *ReadLines(NSURL *url) {
 // its entire mod, so a partly extracted mod never gets enabled.
 - (BOOL)prepareProfile:(NSString *)profile entries:(NSArray<NSDictionary *> *)entries
               progress:(NSProgress *)progress error:(NSError **)error {
+    self.profileINIs = @[];
+    self.mods = @[];
+    self.skipped = @[];
+    self.plugins = @[];
+    if (!self.profileFiles[profile]) {
+        if (error) *error = InstallError(@"Unknown Wabbajack profile.");
+        return NO;
+    }
     NSArray *lines = ReadLines(self.profileFiles[profile][@"modlist.txt"]);
     NSMutableOrderedSet *order = [NSMutableOrderedSet orderedSet];
     NSMutableDictionary *names = [NSMutableDictionary dictionary];
@@ -124,6 +232,23 @@ static NSArray *ReadLines(NSURL *url) {
     NSMutableDictionary *directories = [NSMutableDictionary dictionary];
     NSMutableDictionary *rejected = [NSMutableDictionary dictionary];
     NSMutableSet *populated = [NSMutableSet set];
+    // Only accept the known data companions from this mixed archive. Never
+    // enable the DLL, its debug symbols, or an incomplete runner/function pair.
+    NSSet *itrPaths = [NSSet setWithArray:@[@"nvse/plugins/scripts/ln_itr-nvse-mcm.txt",
+                                            @"nvse/user_defined_functions/itr-nvse/onmcmupdate.gek",
+                                            @"mcm/itr-nvse.json"]];
+    NSMutableSet *selectedITR = [NSMutableSet set];
+    NSDictionary *nativeServices = self.falloutNV ? @{
+        @"nvse/plugins/nvtf.dll": @"Windows DLL skipped. MacBeth handles frame timing and Havok updates when enabled.",
+        @"nvse/plugins/ui_organizer.dll": @"Windows DLL skipped. FME loads public and private menu prefabs.",
+        @"nvse/plugins/mlf.dll": @"Windows DLL skipped. MacBeth raises the open-file limit when available.",
+        @"nvse/plugins/crashlogger.dll": @"Windows DLL skipped. MacBeth logs memory faults in its own format.",
+        @"nvse/plugins/improved_console.dll": @"Windows DLL skipped. FME prints typed results for console queries."
+    } : nil;
+    NSString *itrHash = nil;
+    for (NSDictionary *entry in entries)
+        if (self.falloutNV && [entry[@"itrScripts"] boolValue] && [entry[@"compatible"] boolValue] &&
+            [entry[@"game"] isEqual:@"FalloutNV"]) itrHash = entry[@"hash"];
     for (id directive in self.directives) {
         if (![directive isKindOfClass:NSDictionary.class]) continue;
         NSArray<NSString *> *parts = PathParts(directive[@"To"]);
@@ -132,9 +257,17 @@ static NSArray *ReadLines(NSURL *url) {
         if (!names[key] || [parts[2].lowercaseString isEqual:@"meta.ini"]) continue;
         NSString *leaf = parts.lastObject.lowercaseString;
         if ([leaf hasSuffix:@".mohidden"]) continue;
+        NSString *relative = [[parts subarrayWithRange:NSMakeRange(2, parts.count - 2)] componentsJoinedByString:@"/"];
+        if (itrHash && [key isEqual:@"itr nvse"]) {
+            if (![itrPaths containsObject:relative.lowercaseString]) continue;
+            NSArray *source = directive[@"ArchiveHashPath"];
+            if (![directive[@"$type"] isEqual:@"FromArchive"] || ![source isKindOfClass:NSArray.class] ||
+                source.count != 2 || ![source.firstObject isEqual:itrHash]) continue;
+            [selectedITR addObject:relative.lowercaseString];
+        }
         if ([@[@"dll",@"asi",@"exe",@"dylib",@"so",@"bundle",@"bat",@"cmd",@"sh"] containsObject:leaf.pathExtension] ||
             [parts[2].lowercaseString isEqual:@"root"] || [parts[2].lowercaseString isEqual:@"fme"]) {
-            rejected[key] = @"native code or game-root files";
+            rejected[key] = nativeServices[relative.lowercaseString] ?: @"native code or game-root files";
             continue;
         }
         NSString *type = directive[@"$type"];
@@ -144,9 +277,10 @@ static NSArray *ReadLines(NSURL *url) {
         if ([type isEqual:@"InlineFile"]) {
             source = directive[@"SourceDataID"];
             group = @"embedded";
-        } else if ([type isEqual:@"FromArchive"] && [path isKindOfClass:NSArray.class] &&
-                   path.count == 2 && [path[0] isKindOfClass:NSString.class]) {
-            source = [PathParts(path[1]) componentsJoinedByString:@"/"];
+        } else if (([type isEqual:@"FromArchive"] || [type isEqual:@"PatchedFromArchive"]) &&
+                   [path isKindOfClass:NSArray.class] && path.count && [path[0] isKindOfClass:NSString.class] &&
+                   (self.gameFiles[path[0]] ? path.count == 1 : path.count == 2)) {
+            source = path.count == 1 ? self.gameFiles[path[0]] : [PathParts(path[1]) componentsJoinedByString:@"/"];
             group = path[0];
         }
         if (!group.length || !PathParts(source).count) {
@@ -154,42 +288,59 @@ static NSArray *ReadLines(NSURL *url) {
             continue;
         }
         if (!directories[key]) directories[key] = [@"wj-" stringByAppendingString:NSUUID.UUID.UUIDString];
-        NSString *relative = [[parts subarrayWithRange:NSMakeRange(2, parts.count - 2)] componentsJoinedByString:@"/"];
         if (!groups[group]) groups[group] = [NSMutableArray array];
         [groups[group] addObject:@{@"key":key, @"source":source, @"target":relative,
-                                   @"hash":directive[@"Hash"] ?: @""}];
+                                   @"directive":directive}];
     }
 
+    if (itrHash && names[@"itr nvse"]) {
+        names[@"itr nvse"] = @"itr nvse (scripts only)";
+        if (![selectedITR isEqualToSet:itrPaths]) rejected[@"itr nvse"] = @"incomplete itr script files";
+    }
     NSMutableDictionary *archives = [NSMutableDictionary dictionary];
     for (NSDictionary *entry in entries)
-        if ([entry[@"compatible"] boolValue]) archives[entry[@"hash"]] = entry;
+        if ([entry[@"compatible"] boolValue] && !self.gameFiles[entry[@"hash"]]) archives[entry[@"hash"]] = entry;
     NSFileManager *fm = NSFileManager.defaultManager;
     progress.totalUnitCount = groups.count;
     for (NSString *group in groups) {
         @autoreleasepool {
             if (progress.cancelled) return NO;
             BOOL embedded = [group isEqual:@"embedded"];
-            NSURL *sourceRoot = [self.root URLByAppendingPathComponent:embedded ? @"embedded" : @"archive"];
+            BOOL game = self.gameFiles[group] != nil;
+            NSURL *scratch = !embedded && !game ? [self.root URLByAppendingPathComponent:NSUUID.UUID.UUIDString] : nil;
+            NSURL *sourceRoot = game ? self.gameData : (scratch ?: [self.root URLByAppendingPathComponent:@"embedded"]);
             NSDictionary *entry = archives[group];
             NSURL *archive = entry ? [FNVWabbajack verifiedArchive:entry progress:progress] : nil;
-            BOOL available = embedded || (archive && Extract(archive, sourceRoot, NO, NULL));
+            BOOL available = embedded || (game && sourceRoot) || (scratch && archive && Extract(archive, scratch, NO, NULL));
             for (NSDictionary *record in groups[group]) {
                 if (progress.cancelled) return NO;
                 NSString *key = record[@"key"];
                 if (rejected[key]) continue;
                 NSURL *file = available ? RegularFile(sourceRoot, record[@"source"]) : nil;
-                if (!file || ![[FNVWabbajack hashForFile:file error:NULL] isEqual:record[@"hash"]]) {
-                    rejected[key] = available ? @"missing or modified file" : @"archive missing or incompatible";
+                NSDictionary *directive = record[@"directive"];
+                BOOL patched = [directive[@"$type"] isEqual:@"PatchedFromArchive"];
+                NSString *expected = directive[patched ? @"FromHash" : @"Hash"];
+                if (!file || (game && ![group isEqual:expected]) ||
+                    ![[FNVWabbajack hashForFile:file error:NULL] isEqual:expected]) {
+                    rejected[key] = game ? @"original game file missing or wrong version" :
+                        available ? @"missing or modified file" : @"archive missing or incompatible";
                     continue;
                 }
                 NSURL *folder = [self.root URLByAppendingPathComponent:directories[key]];
                 NSURL *target = [folder URLByAppendingPathComponent:record[@"target"]];
                 if (![fm createDirectoryAtURL:target.URLByDeletingLastPathComponent withIntermediateDirectories:YES
-                                    attributes:nil error:error] ||
-                    ![fm copyItemAtURL:file toURL:target error:error]) return NO;
+                                    attributes:nil error:error]) return NO;
+                if (patched) {
+                    NSURL *patch = RegularFile([self.root URLByAppendingPathComponent:@"embedded"], directive[@"PatchID"]);
+                    if (!ApplyDelta(file, patch, target, directive[@"Size"], progress) ||
+                        ![[FNVWabbajack hashForFile:target error:NULL] isEqual:directive[@"Hash"]]) {
+                        rejected[key] = [@"unsupported or invalid patch for " stringByAppendingString:record[@"target"]];
+                        continue;
+                    }
+                } else if (![fm copyItemAtURL:file toURL:target error:error]) return NO;
                 [populated addObject:key];
             }
-            if (!embedded) [fm removeItemAtURL:sourceRoot error:NULL];
+            RemoveScratch(scratch);
             progress.completedUnitCount++;
         }
     }
@@ -202,9 +353,26 @@ static NSArray *ReadLines(NSURL *url) {
             [mods addObject:@{@"name":names[key], @"id":directories[key]}];
         }
     }
+    if (progress.cancelled) return NO;
+    NSMutableArray *inis = [NSMutableArray array];
+    for (NSString *leaf in self.profileFiles[profile])
+        if ([leaf.pathExtension isEqual:@"ini"]) [inis addObject:leaf];
+    self.profileINIs = [inis sortedArrayUsingSelector:@selector(compare:)];
+    self.selectedProfile = profile;
     self.mods = mods;
     self.skipped = skipped;
     self.plugins = ReadLines(self.profileFiles[profile][@"plugins.txt"]);
+    return YES;
+}
+
+- (BOOL)stageINIsAtURL:(NSURL *)dir error:(NSError **)error {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (!self.profileINIs.count) return YES;
+    if (![fm createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:error]) return NO;
+    for (NSString *leaf in self.profileINIs) {
+        NSURL *source = self.profileFiles[self.selectedProfile][leaf];
+        if (![fm copyItemAtURL:source toURL:[dir URLByAppendingPathComponent:leaf] error:error]) return NO;
+    }
     return YES;
 }
 @end

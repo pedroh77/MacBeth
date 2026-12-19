@@ -195,6 +195,13 @@ static void on_fault(int sig, siginfo_t *si, void *uctx) {
     _exit(128 + sig);
 }
 
+int host_fault_logger_active(void) {
+    struct sigaction bus, segv;
+    return sigaction(SIGBUS, NULL, &bus) == 0 && sigaction(SIGSEGV, NULL, &segv) == 0 &&
+           (bus.sa_flags & SA_SIGINFO) && (segv.sa_flags & SA_SIGINFO) &&
+           bus.sa_sigaction == on_fault && segv.sa_sigaction == on_fault;
+}
+
 static void install_fault_handler(void) {
     struct sigaction sa;
     memset(&sa, 0, sizeof sa);

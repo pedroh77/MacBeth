@@ -663,6 +663,9 @@ static float g_tf_fmaxtime_default;
 static uint32_t g_tf_grab_scale;            // fZKeyComplexHelperScale float storage (0 = absent)
 static float g_tf_grab_scale_default = 2.0f; // vanilla grab-pull multiplier
 static int g_tf_state; // 0 = not attempted yet, 1 = active, -1 = unavailable (single attempt)
+// Script queries may run before the first Present or after discovery failed.
+int rt_fallout_tickfix_active(void) { return g_tf_state == 1; }
+
 static int g_tf_gtc_count;
 static uint32_t g_tf_gtc_min_ra, g_tf_gtc_max_ra;
 static rt_tickfix_gtc_site g_tf_gtc_sites[RT_TF_MAX_GTC_SITES];

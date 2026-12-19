@@ -658,6 +658,7 @@ static NSScrollView *WJDetails(NSTextView **output) {
 
 @interface FNVWabbajackGallery : FNVWabbajackPanel <NSTableViewDelegate, NSTableViewDataSource,
     NSCollectionViewDataSource, NSCollectionViewDelegateFlowLayout, NSSearchFieldDelegate>
+@property (nonatomic, strong) NSURL *gameData;
 @property (nonatomic, copy) NSString *gameDir;
 @property (nonatomic, copy) FNVWabbajackCommit commit;
 @property (nonatomic, strong) NSArray<FNVWabbajackList *> *catalog, *visible;
@@ -1251,6 +1252,7 @@ static NSScrollView *WJDetails(NSTextView **output) {
     [alert addButtonWithTitle:@"Prepare"];
     [alert addButtonWithTitle:@"Cancel"];
     if ([alert runModal] != NSAlertFirstButtonReturn) return;
+    plan.gameData = self.gameData;
     NSString *profile = profiles.titleOfSelectedItem;
     NSProgress *progress = [NSProgress progressWithTotalUnitCount:1];
     self.progress = progress;
@@ -1276,7 +1278,8 @@ static NSScrollView *WJDetails(NSTextView **output) {
             NSTextView *text;
             NSScrollView *scroll = WJDetails(&text);
             scroll.frame = NSMakeRect(0,0,510,240);
-            text.string = [NSString stringWithFormat:@"Ready\n%@\n\nSkipped\n%@",
+            text.string = [NSString stringWithFormat:@"Profile INIs\n%@\n\nReady\n%@\n\nSkipped\n%@",
+                [plan.profileINIs componentsJoinedByString:@"\n"],
                 [[plan.mods valueForKey:@"name"] componentsJoinedByString:@"\n"],
                 [plan.skipped componentsJoinedByString:@"\n"]];
             review.accessoryView = scroll;
@@ -1298,8 +1301,9 @@ static NSScrollView *WJDetails(NSTextView **output) {
 
 @implementation FNVWabbajackWindow
 
-+ (void)showGalleryForGame:(NSString *)gameDir commit:(FNVWabbajackCommit)commit {
++ (void)showGalleryForGame:(NSString *)gameDir gameData:(NSURL *)gameData commit:(FNVWabbajackCommit)commit {
     FNVWabbajackGallery *gallery = [FNVWabbajackGallery new];
+    gallery.gameData = gameData;
     gallery.commit = commit;
     [gallery presentForGame:gameDir];
 }

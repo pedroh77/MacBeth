@@ -493,6 +493,10 @@ static void test_profile_isolation(void) {
     char want[1400];
     snprintf(want, sizeof want, "%s/Quick.fos", savesRoot);
     check("FNV_SAVES_DIR redirects a save file", !strcmp(p, want));
+    host_path("UserDocuments/My Games/FalloutNV/__MO_Saves/Quick.fos", p, sizeof p);
+    check("Wabbajack MO2 saves share the profile directory with FME co-saves", !strcmp(p, want));
+    host_path("UserDocuments/My Games/FalloutNV/__MO_SavesBackup/Quick.fos", p, sizeof p);
+    check("only an exact MO2 directory redirects", ends_with_ci(p, "__MO_SavesBackup/Quick.fos"));
     host_path("UserDocuments\\My Games\\Fallout3\\Saves", p, sizeof p);
     check("FNV_SAVES_DIR redirects the Saves directory itself", !strcmp(p, savesRoot));
     host_path("userdocuments/my games/fallout3/saves/sub/Deep.fos", p, sizeof p);
