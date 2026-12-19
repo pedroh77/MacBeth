@@ -319,12 +319,104 @@ def install_tool(steam_root, compat_dir_override=None):
     return tdir
 
 
-def read_appinfo_entry(steam_root, target_appid):
-    """Read common/config/depots metadata for target_appid from Steam's appcache/appinfo.vdf."""
-    p = steam_root / 'appcache/appinfo.vdf'
-    if not p.is_file():
+def _parse_bvdf(data, off, strings=None):
+    def read_str(pos):
+        if strings is not None:
+            idx, = struct.unpack_from('<I', data, pos)
+            return strings[idx], pos + 4
+        end = data.index(b'\x00', pos)
+        return data[pos:end].decode('utf-8', 'replace'), end + 1
+
+    d = {}
+    while True:
+        t = data[off]
+        off += 1
+        if t == 8:
+            return d, off
+        k, off = read_str(off)
+        if t == 0:
+            v, off = _parse_bvdf(data, off, strings)
+        elif t == 1:
+            end = data.index(b'\x00', off)
+            v = data[off:end].decode('utf-8', 'replace')
+            off = end + 1
+        elif t == 2:
+            v, = struct.unpack_from('<I', data, off)
+            off += 4
+        elif t == 3:
+            v, = struct.unpack_from('<f', data, off)
+            off += 4
+        elif t == 7:
+            v, = struct.unpack_from('<Q', data, off)
+            off += 8
+        else:
+            raise ValueError(f'Unknown binary VDF type {t} at offset {off}')
+        d[k] = v
+
+
+def _appinfo_shard_index(appid, shard_count=256):
+    """MurmurHash3 finalizer used by Steam appinfo v42 (0x0756442A) to pick appinfo_XX.vdf."""
+    h = int(appid) & 0xFFFFFFFF
+    h ^= h >> 16
+    h = (h * 0x85EBCA6B) & 0xFFFFFFFF
+    h ^= h >> 13
+    h = (h * 0xC2B2AE35) & 0xFFFFFFFF
+    h ^= h >> 16
+    return h & (shard_count - 1)
+
+
+def _read_sharded_appinfo_file(shard_path, target_int):
+    if not shard_path.is_file():
         return None
-    data = p.read_bytes()
+    data = shard_path.read_bytes()
+    if len(data) < 44:
+        return None
+    (
+        magic,
+        _universe,
+        _shard_idx,
+        _shard_cnt,
+        app_count,
+        index_size,
+        string_count,
+        string_table_size,
+        data_size,
+        _index_crc,
+        _header_crc,
+    ) = struct.unpack_from('<11I', data, 0)
+    if magic != 0x0756442A:
+        return None
+    index_off = 44
+    str_off = index_off + index_size
+    data_off = str_off + string_table_size
+    if data_off + data_size > len(data):
+        return None
+
+    eo = index_off
+    for _ in range(app_count):
+        if eo + 16 > str_off:
+            break
+        appid, entry_data_off, entry_data_size, summary_size = struct.unpack_from('<4I', data, eo)
+        if appid == target_int:
+            if entry_data_size <= 20 or data_off + entry_data_off + entry_data_size > len(data):
+                return None
+            strings = []
+            spos = str_off
+            for _ in range(string_count):
+                end = data.index(b'\x00', spos)
+                strings.append(data[spos:end].decode('utf-8', 'replace'))
+                spos = end + 1
+            # Each v42 data entry starts with a 20-byte Binary SHA-1 followed by the binary VDF.
+            kv, _ = _parse_bvdf(data, data_off + entry_data_off + 20, strings)
+            return kv.get('appinfo', kv)
+        eo += 16 + summary_size
+    return None
+
+
+def _read_legacy_appinfo_file(appinfo_path, target_int):
+    if not appinfo_path.is_file():
+        return None
+    data = appinfo_path.read_bytes()
     if len(data) < 16:
         return None
     magic, _ = struct.unpack_from('<II', data, 0)
@@ -341,41 +433,6 @@ def read_appinfo_entry(steam_root, target_appid):
             strings.append(data[spos:end].decode('utf-8', 'replace'))
             spos = end + 1
 
-    def read_str(off):
-        if strings is not None:
-            idx, = struct.unpack_from('<I', data, off)
-            return strings[idx], off + 4
-        end = data.index(b'\x00', off)
-        return data[off:end].decode('utf-8', 'replace'), end + 1
-
-    def parse_bvdf(off):
-        d = {}
-        while True:
-            t = data[off]
-            off += 1
-            if t == 8:
-                return d, off
-            k, off = read_str(off)
-            if t == 0:
-                v, off = parse_bvdf(off)
-            elif t == 1:
-                end = data.index(b'\x00', off)
-                v = data[off:end].decode('utf-8', 'replace')
-                off = end + 1
-            elif t == 2:
-                v, = struct.unpack_from('<I', data, off)
-                off += 4
-            elif t == 3:
-                v, = struct.unpack_from('<f', data, off)
-                off += 4
-            elif t == 7:
-                v, = struct.unpack_from('<Q', data, off)
-                off += 8
-            else:
-                raise ValueError(f'Unknown binary VDF type {t} at offset {off}')
-            d[k] = v
-
-    target_int = int(target_appid)
     hdr_len = 4 + 4 + 4 + 4 + 8 + 20 + 4 + (20 if magic >= 0x07564428 else 0)
     while pos < len(data) - 4:
         appid, = struct.unpack_from('<I', data, pos)
@@ -384,10 +441,29 @@ def read_appinfo_entry(steam_root, target_appid):
         size, = struct.unpack_from('<I', data, pos + 4)
         entry_end = pos + 8 + size
         if appid == target_int:
-            kv, _ = parse_bvdf(pos + hdr_len)
+            kv, _ = _parse_bvdf(data, pos + hdr_len, strings)
             return kv.get('appinfo', kv)
         pos = entry_end
     return None
+
+
+def read_appinfo_entry(steam_root, target_appid):
+    """Read common/config/depots metadata for target_appid from Steam's appcache/appinfo/ (v42+) or appinfo.vdf."""
+    target_int = int(target_appid)
+    shard_dir = steam_root / 'appcache/appinfo'
+    if shard_dir.is_dir():
+        expected = shard_dir / f'appinfo_{_appinfo_shard_index(target_int):02x}.vdf'
+        res = _read_sharded_appinfo_file(expected, target_int)
+        if res is not None:
+            return res
+        for cand in sorted(shard_dir.glob('appinfo_*.vdf')):
+            if cand == expected:
+                continue
+            res = _read_sharded_appinfo_file(cand, target_int)
+            if res is not None:
+                return res
+
+    return _read_legacy_appinfo_file(steam_root / 'appcache/appinfo.vdf', target_int)
 
 
 def create_stub_manifest(steam_root, game_key, appid, language='english', force=False):
@@ -403,7 +479,8 @@ def create_stub_manifest(steam_root, game_key, appid, language='english', force=
     appinfo = read_appinfo_entry(steam_root, appid)
     if not appinfo:
         raise RuntimeError(
-            f"Could not find AppID {appid} in {steam_root / 'appcache/appinfo.vdf'}. "
+            f"Could not find AppID {appid} in {steam_root / 'appcache/appinfo/'} or "
+            f"{steam_root / 'appcache/appinfo.vdf'}. "
             "Open Steam once while logged into an account that owns the game first."
         )
 
