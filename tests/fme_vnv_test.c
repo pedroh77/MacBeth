@@ -573,6 +573,337 @@ static void test_vnv_phase1(void) {
     fx = old_fx;
 }
 
+static int auxmap_has_key(Arr *a, const char *key) {
+    for (uint32_t i = 0; i < a->n; i++)
+        if (a->el[i].v.type == V_STR && a->el[i].v.s && !strcmp(a->el[i].v.s, key)) return 1;
+    return 0;
+}
+
+static void test_vnv_phase2a(void) {
+    const char *names[] = {
+        "ReleaseButton", "IsHostilesNearby", "IsAiming", "IsBlockingOrAiming", "GetSleepWaitMenuState",
+        "GetJohnnyPatch", "GetStringSetting", "IsBaseForm", "SetGlobalVariable", "SetValueAlt", "ClickMenuTile",
+        "SetScriptDisabled", "GetStringUIDimensions", "ListAddArray", "RunScriptSnippet", "GFFM",
+        "AuxStringMapArrayGetSize", "AuxStringMapGetSize",
+        "AuxStringMapArrayGetValueType", "AuxStringMapGetType",
+        "AuxStringMapArrayGetFloat", "AuxStringMapGetFlt",
+        "AuxStringMapArrayGetRef", "AuxStringMapGetRef",
+        "AuxStringMapArrayGetString", "AuxStringMapGetStr",
+        "AuxStringMapArrayGetKeys", "AuxStringMapGetKeys",
+        "AuxStringMapArrayGetAsArray", "AuxStringMapGetAsArr",
+        "AuxStringMapArraySetFromArray", "AuxStringMapSetFromArr",
+        "AuxStringMapArraySetFloat", "AuxStringMapSetFlt",
+        "AuxStringMapArraySetRef", "AuxStringMapSetRef",
+        "AuxStringMapArraySetString", "AuxStringMapSetStr",
+        "AuxStringMapArrayEraseKey", "AuxStringMapEraseKey",
+        "AuxStringMapArrayDestroy", "AuxStringMapDestroy",
+    };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) assert(fme_plugin_has(names[i]));
+    extern const char *fme_str_get(uint32_t id);
+    FMECall c = {.this_obj = 0x30000};
+    double r;
+    memset(args_fixture, 0, sizeof args_fixture);
+
+    wrs32(0x011da920u, 0);
+    c_get_sleep_wait_menu_state(&c, &r);
+    assert(r == 0);
+    uint32_t menu = fixture_alloc(0x50);
+    wrs32(0x011da920u, menu);
+    wrs8(menu + 0x45, 0);
+    c_get_sleep_wait_menu_state(&c, &r);
+    assert(r == 1);
+    wrs8(menu + 0x45, 1);
+    c_get_sleep_wait_menu_state(&c, &r);
+    assert(r == 2);
+    wrs32(0x011da920u, 0);
+    assert(!rds32(0x011da920u));
+
+    args_fixture[0].u = 1;
+    c_get_johnny_patch(&c, &r);
+    assert(r == 1);
+    args_fixture[0].u = 8;
+    c_get_johnny_patch(&c, &r);
+    assert(r == 1);
+    args_fixture[0].u = 99;
+    c_get_johnny_patch(&c, &r);
+    assert(r == 0);
+
+    uint32_t form = fixture_alloc(0x40);
+    wrs8(form + 4, 40);
+    args_fixture[0].type = FME_PARAM_OBJECT_REF;
+    args_fixture[0].u = form;
+    c_is_base_form(&c, &r);
+    assert(r == 1);
+    wrs8(form + 4, 58);
+    c_is_base_form(&c, &r);
+    assert(r == 0);
+    wrs8(form + 4, 59);
+    c_is_base_form(&c, &r);
+    assert(r == 0);
+    wrs8(form + 4, 60);
+    c_is_base_form(&c, &r);
+    assert(r == 0);
+
+    memset(args_fixture, 0, sizeof args_fixture);
+    wrs8(form + 4, 6);
+    wrsf(form + 0x24, 0);
+    args_fixture[0].u = form;
+    args_fixture[1].f = 42.5f;
+    c_set_global_variable(&c, &r);
+    assert(rdsf(form + 0x24) == 42.5f);
+
+    uint32_t ow = fixture_alloc(16), oh = fixture_alloc(16), ol = fixture_alloc(16);
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, "abcd");
+    args_fixture[1].u = 0;
+    args_fixture[2].f = 50.0f;
+    args_fixture[3].u = ow;
+    args_fixture[4].u = oh;
+    args_fixture[5].u = ol;
+    c_get_string_ui_dimensions(&c, &r);
+    assert(r == 1);
+    assert(fabs(rdsd(ow + 8) - 20.0) < 1e-9);
+    assert(fabs(rdsd(oh + 8) - 10.0) < 1e-9);
+    assert(fabs(rdsd(ol + 8) - 4.0) < 1e-9);
+
+    const char *map = "Phase2AMap";
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map);
+    strcpy(args_fixture[1].s, "fKey");
+    args_fixture[2].f = 6.5f;
+    args_fixture[3].type = FME_PARAM_ABSENT;
+    c_auxsmap_setflt(&c, &r);
+    assert(r == 1);
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map);
+    strcpy(args_fixture[1].s, "FKEY");
+    args_fixture[2].type = FME_PARAM_ABSENT;
+    c_auxsmap_getflt(&c, &r);
+    assert(r == 6.5);
+    c_auxsmap_type(&c, &r);
+    assert(r == AUX_FLOAT);
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map);
+    args_fixture[1].type = FME_PARAM_ABSENT;
+    c_auxsmap_size(&c, &r);
+    assert(r == 1);
+
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map);
+    strcpy(args_fixture[1].s, "sKey");
+    strcpy(args_fixture[2].s, "hello");
+    args_fixture[3].type = FME_PARAM_ABSENT;
+    c_auxsmap_setstr(&c, &r);
+    assert(r == 1);
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map);
+    strcpy(args_fixture[1].s, "sKey");
+    strcpy(args_fixture[2].s, "bye");
+    args_fixture[3].type = FME_PARAM_ABSENT;
+    c_auxsmap_setstr(&c, &r);
+    assert(r == 1);
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map);
+    strcpy(args_fixture[1].s, "sKey");
+    args_fixture[2].type = FME_PARAM_ABSENT;
+    c_auxsmap_getstr(&c, &r);
+    assert(strcmp(fme_str_get((uint32_t)r), "bye") == 0);
+    c_auxsmap_type(&c, &r);
+    assert(r == AUX_STR);
+
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map);
+    strcpy(args_fixture[1].s, "rKey");
+    wrs32(form + 12, 0x00abcdefu);
+    args_fixture[2].u = form;
+    args_fixture[3].type = FME_PARAM_ABSENT;
+    c_auxsmap_setref(&c, &r);
+    assert(r == 1);
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map);
+    strcpy(args_fixture[1].s, "rKey");
+    args_fixture[2].type = FME_PARAM_ABSENT;
+    c_auxsmap_getref(&c, &r);
+    uint32_t ref_id;
+    memcpy(&ref_id, &r, 4);
+    assert(ref_id == 0x00abcdefu);
+    c_auxsmap_type(&c, &r);
+    assert(r == AUX_REF);
+
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map);
+    args_fixture[1].type = FME_PARAM_ABSENT;
+    c_auxsmap_size(&c, &r);
+    assert(r == 3);
+
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map);
+    strcpy(args_fixture[1].s, "missing");
+    args_fixture[2].type = FME_PARAM_ABSENT;
+    c_auxsmap_type(&c, &r);
+    assert(r == 0);
+    c_auxsmap_getflt(&c, &r);
+    assert(r == 0);
+
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map);
+    strcpy(args_fixture[1].s, "FKEY");
+    args_fixture[2].type = FME_PARAM_ABSENT;
+    c_auxsmap_erase(&c, &r);
+    assert(r == 1);
+    c_auxsmap_erase(&c, &r);
+    assert(r == 0);
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map);
+    args_fixture[1].type = FME_PARAM_ABSENT;
+    c_auxsmap_size(&c, &r);
+    assert(r == 2);
+
+    c_auxsmap_keys(&c, &r);
+    uint32_t key_arr_id = (uint32_t)r;
+    Arr *key_arr = fme_arr(key_arr_id);
+    assert(key_arr && key_arr->kind == ARR_ARRAY && key_arr->n == 2);
+    assert(auxmap_has_key(key_arr, "sKey") && auxmap_has_key(key_arr, "rKey"));
+    fme_arr_destroy(key_arr_id);
+
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map);
+    args_fixture[1].type = FME_PARAM_ABSENT;
+    c_auxsmap_asarr(&c, &r);
+    uint32_t as_arr_id = (uint32_t)r;
+    Arr *as_arr = fme_arr(as_arr_id);
+    assert(as_arr && as_arr->kind == ARR_STRINGMAP && as_arr->n == 2);
+    Val k = {.type = V_STR, .s = "sKey"};
+    Val *v = fme_arr_get(as_arr_id, &k);
+    assert(v && v->type == V_STR && !strcmp(v->s, "bye"));
+    k.s = "rKey";
+    v = fme_arr_get(as_arr_id, &k);
+    assert(v && v->type == V_FORM && v->form == 0x00abcdefu);
+    fme_arr_destroy(as_arr_id);
+
+    uint32_t src = fme_arr_new(ARR_STRINGMAP, 0xff);
+    k = (Val){.type = V_STR, .s = "num"};
+    Val sv = {.type = V_NUM, .n = 12.5};
+    fme_arr_set(src, &k, &sv);
+    k = (Val){.type = V_STR, .s = "ref"};
+    sv = (Val){.type = V_FORM, .form = 0x12345678u};
+    fme_arr_set(src, &k, &sv);
+    k = (Val){.type = V_STR, .s = "str"};
+    sv = (Val){.type = V_STR, .s = "world"};
+    fme_arr_set(src, &k, &sv);
+    const char *map2 = "Phase2AFromArr";
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map2);
+    args_fixture[1].u = src;
+    args_fixture[2].type = FME_PARAM_ABSENT;
+    c_auxsmap_fromarr(&c, &r);
+    assert(r == 1);
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map2);
+    args_fixture[1].type = FME_PARAM_ABSENT;
+    c_auxsmap_size(&c, &r);
+    assert(r == 3);
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map2);
+    strcpy(args_fixture[1].s, "num");
+    args_fixture[2].type = FME_PARAM_ABSENT;
+    c_auxsmap_getflt(&c, &r);
+    assert(r == 12.5);
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map2);
+    strcpy(args_fixture[1].s, "ref");
+    args_fixture[2].type = FME_PARAM_ABSENT;
+    c_auxsmap_getref(&c, &r);
+    memcpy(&ref_id, &r, 4);
+    assert(ref_id == 0x12345678u);
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map2);
+    strcpy(args_fixture[1].s, "str");
+    args_fixture[2].type = FME_PARAM_ABSENT;
+    c_auxsmap_getstr(&c, &r);
+    assert(strcmp(fme_str_get((uint32_t)r), "world") == 0);
+    fme_arr_destroy(src);
+
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map);
+    args_fixture[1].type = FME_PARAM_ABSENT;
+    c_auxsmap_destroy(&c, &r);
+    assert(r == 2);
+    c_auxsmap_size(&c, &r);
+    assert(r == 0);
+    memset(args_fixture, 0, sizeof args_fixture);
+    strcpy(args_fixture[0].s, map2);
+    args_fixture[1].type = FME_PARAM_ABSENT;
+    c_auxsmap_destroy(&c, &r);
+    assert(r == 3);
+    assert(naux_smap == 0);
+    wrs32(0x011da920u, 0);
+    memset(args_fixture, 0, sizeof args_fixture);
+}
+
+static void test_vnv_phase2b(void) {
+    const char *names[] = {
+        "GetBaseActorValueAlt", "GetLevelUpMenuPoints", "GetEquippedItemRefs", "GetEquippedWeaponRef",
+        "GetCalculatedEquippedWeight", "GetCalculatedItemValue", "GetArmorEffectiveDT", "GetArmorEffectiveDR",
+        "GetAddictionEffect", "GetAddictionChance", "GetIngestibleFlag",
+    };
+    for (size_t i = 0; i < sizeof names / sizeof names[0]; i++) assert(fme_plugin_has(names[i]));
+
+    FMECall c = {0};
+    double r;
+    memset(args_fixture, 0, sizeof args_fixture);
+
+    wrs32(0x011d9fdcu, 0);
+    c_get_level_up_menu_points(&c, &r);
+    assert(r == 0);
+    uint32_t menu = fixture_alloc(0x60);
+    wrs32(0x011d9fdcu, menu);
+    wrs32(menu + 0x54, 15);
+    wrs32(menu + 0x5c, 4);
+    wrs32(menu + 0x58, 1);
+    args_fixture[0].u = 0;
+    c_get_level_up_menu_points(&c, &r);
+    assert(r == 11);
+    args_fixture[0].u = 1;
+    c_get_level_up_menu_points(&c, &r);
+    assert(r == 1);
+
+    uint32_t item = fixture_alloc(0x100), spell = fixture_alloc(0x20);
+    wrs8(item + 4, 47);
+    wrs32(item + 0xbc, 0x04);
+    wrs32(item + 0xc0, spell);
+    wrs32(spell + 0xc, 0x000abcde);
+    wrsf(item + 0xc4, 0.25f);
+    memset(args_fixture, 0, sizeof args_fixture);
+    args_fixture[0].u = item;
+    args_fixture[1].u = 0x04;
+    c_get_addiction_effect(&c, &r);
+    uint32_t id;
+    memcpy(&id, &r, 4);
+    assert(id == 0x000abcde);
+    c_get_addiction_chance(&c, &r);
+    assert(fabs(r - 0.25) < 1e-6);
+    c_get_ingestible_flag(&c, &r);
+    assert(r == 1);
+    args_fixture[1].u = 0x02;
+    c_get_ingestible_flag(&c, &r);
+    assert(r == 0);
+
+    uint32_t armor = fixture_alloc(0x180);
+    wrs8(armor + 4, 24);
+    wrsf(armor + 0x17c, 12.0f);
+    wrs16(armor + 0x178, 1500);
+    c.this_obj = armor;
+    c_get_armor_effective_dt(&c, &r);
+    assert(fabs(r - 12.0) < 1e-6);
+    c_get_armor_effective_dr(&c, &r);
+    assert(fabs(r - 15.0) < 1e-6);
+
+    wrs32(0x011d9fdcu, 0);
+    c.this_obj = 0;
+    memset(args_fixture, 0, sizeof args_fixture);
+}
+
 void test_vnv_handlers(void) {
     test_vnv_phase1();
     test_render_fixes();
@@ -892,5 +1223,7 @@ void test_vnv_handlers(void) {
     c_crosshair_event(&c, &r);
     assert(!nvhandlers[CROSSHAIR]);
     vnv_reset();
+    test_vnv_phase2a();
+    test_vnv_phase2b();
     fx = old;
 }

@@ -170,3 +170,24 @@ One earlier replay entered VATS mode 2 and reached menus 1056 and 1059. The fina
 The guest-memory tests check weather colors, material parameters, DoF call ordering, viewmodel translation restoration, save chunk boundaries, timer selection, VATS refresh requests, light flags and hit attribution. These checks do not measure lighting parity, long-term save growth or differences in frame times with the Windows plugins.
 
 Engine Optimizations, Depth Resolve, shader loading, viewmodel shading, climate, terrain and LOD still need dedicated work.
+
+## Extended Phase 1 & Phase 2 validation, 2026-12-20
+
+Phase 1 and Phase 2 closed the remaining script-runner, UIO 2.30, Wabbajack staging, and extender command gaps for Viva New Vegas Extended:
+
+* **Wabbajack staging (`macos/FNVWabbajackInstall.m`, `macos/FNVWabbajack.m`)**: added nested archive extraction (`ArchiveHashPath` up to 5 segments) and allowed `The Mod Configuration Menu` data files on `FalloutNV` while skipping only `NVSE/Plugins/MCM.dll` (and `.pdb`).
+* **FME Phase 1 (`upstream/fme/fme_expr.c`, `fme_jip.c`)**: added the `gx_` exit-game script-runner prefix, `SaveCachedIniFile` / `SaveCachedIni` with `../` path resolution and parent directory creation, `ini_loaded` capacity bumped to 128, automatic sorted merging of `Data/NVSE/Plugins/Tweaks/INIs/*.ini` over `nvse_stewie_tweaks.ini`, and UIO 2.30 manifest parsing (`;`, boolean conditions, `#..\ySI\ySI.xml`, `prefab::Menu::Elem`, and recursive `@Prefabs/...` injection).
+* **FME Phase 2 (`upstream/fme/`)**:
+  * **Enhanced Movement**: `ReleaseButton`, `IsHostilesNearby`, `IsAiming`, `IsBlockingOrAiming`.
+  * **SleepWaitHardcoreNeeds**: `GetSleepWaitMenuState` (`SleepWaitMenu` `0x011da920 + 0x45`).
+  * **MCMExtender**: full `AuxStringMapArray*` family (13 commands + short aliases, `AUX_STR = 4` aligned with `fme_cosave.c`), `GetJohnnyPatch`, `GetStringSetting`, `IsBaseForm`, `SetGlobalVariable`, `SetValueAlt`, `ClickMenuTile`, `SetScriptDisabled`, `GetStringUIDimensions`, `ListAddArray`, `RunScriptSnippet`, optional 2nd arg on `GetCursorPos`, and alias `GFFM` -> `GetFormFromMod`.
+  * **PipBoyUITweaks & UII**: `GetBaseActorValueAlt`, `GetLevelUpMenuPoints`, `GetEquippedItemRefs`, `GetEquippedWeaponRef`, `GetCalculatedEquippedWeight`, `GetCalculatedItemValue`, `GetArmorEffectiveDT`, `GetArmorEffectiveDR`, `GetAddictionEffect`, `GetAddictionChance`, `GetIngestibleFlag`, and alias `GetGS` -> `GetNumericGameSetting`.
+  * **Compiler/EDID**: added `TESForm::GetFormByEditorID` fallback in `fme_compile.c`, built-in `FalloutNV.exe` EDIDs (`BobbyPin` -> `0x0A`, `UMON` -> `0x14F`), and `if eval` routing for short `if`/`elseif` conditions with parenthesized NVSE arguments in `fme_script.c`.
+
+In the isolated 103-mod / 43-plugin headless Extended run (95 s, 3,806 frames):
+
+* All 26 startup/load scripts and all dynamic `.gek` scripts (`MCMExtender`, `PipBoyUITweaks`, `SleepWaitHardcoreNeeds`, `UII`) compiled with zero errors.
+* `fme_missing.tsv` was empty (0 missing commands across all 43 plugins).
+* `MCM Extender: Loaded 8 mod menus.` (`HUDMainMenu/_MCMExt+Version = 1.63`), 209 UIO 2.30 prefabs loaded and injected across 7 menus, and `Tweaks/INIs/*.ini` overrides returned `225`, `1`, `1`.
+* `VNVExtPhase2.fme` co-save round-trip (114 strings, 2,685 arrays) restored caps `25 -> 15 -> 25` with `HUDMainMenu/visible = 1` and clean exit (`0`).
+* The earlier `health 200 -> 100` change after reload matches `AguaFria.ini` (`iHealthEnduranceBonus = 10`) applying on `postloadgame`.
