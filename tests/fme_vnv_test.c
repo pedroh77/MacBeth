@@ -333,7 +333,248 @@ static void test_native_fixes(void) {
     fme_kill_source = 0;
 }
 
+static void rm_rf(const char *path) {
+    char cmd[1024];
+    snprintf(cmd, sizeof cmd, "rm -rf '%s'", path);
+    system(cmd);
+}
+static void write_text_file(const char *path, const char *text) {
+    FILE *f = fopen(path, "wb");
+    assert(f);
+    fputs(text, f);
+    fclose(f);
+}
+static void mkdir_p(const char *path) {
+    char cmd[1024];
+    snprintf(cmd, sizeof cmd, "mkdir -p '%s'", path);
+    system(cmd);
+}
+
+static void test_vnv_phase1(void) {
+    const FMEInterface *old_fx = fx;
+    FMEInterface api = {.log = fixture_log};
+    fx = &api;
+    extern char vfs_test_root[1024];
+    const char *td = getenv("TMPDIR");
+    if (!td || !td[0]) td = "/tmp";
+    char tmp[512];
+    snprintf(tmp, sizeof tmp, "%s/fmevnvXXXXXX", td);
+    assert(mkdtemp(tmp));
+    snprintf(vfs_test_root, sizeof vfs_test_root, "%s", tmp);
+    char old_rt[1024];
+    snprintf(old_rt, sizeof old_rt, "%s", rt_game_dir);
+    snprintf(rt_game_dir, sizeof rt_game_dir, "%s", tmp);
+
+    /* 1. SaveCachedIniFile */
+    assert(fme_plugin_has("SaveCachedIniFile"));
+    assert(fme_plugin_has("SaveCachedIni"));
+    IniVal *v = ini_find("../NVSE/Plugins/test_save.ini", "Sec", "Key", 1);
+    snprintf(v->val, 256, "%s", "hello");
+    assert(fme_save_ini("../NVSE/Plugins/test_save.ini") == 1);
+    {
+        char p[1500];
+        snprintf(p, sizeof p, "%s/Data/NVSE/Plugins/test_save.ini", tmp);
+        FILE *f = fopen(p, "rb");
+        assert(f);
+        fclose(f);
+    }
+    fme_clear_ini("../NVSE/Plugins/test_save.ini");
+    ini_load("../NVSE/Plugins/test_save.ini");
+    {
+        IniVal *r = ini_find("../NVSE/Plugins/test_save.ini", "Sec", "Key", 0);
+        assert(r && !strcmp(r->val, "hello"));
+    }
+    fme_clear_ini("../NVSE/Plugins/test_save.ini");
+
+    /* 2. Stewie Tweaks override loading */
+    mkdir_p(tmp); /* base */
+    {
+        char d[1500], p[1500];
+        snprintf(d, sizeof d, "%s/Data/NVSE/Plugins/Tweaks/INIs", tmp);
+        mkdir_p(d);
+        snprintf(p, sizeof p, "%s/Data/NVSE/Plugins/nvse_stewie_tweaks.ini", tmp);
+        write_text_file(p, "[Tweaks]\nFoo=1\nBar=base\n");
+        snprintf(p, sizeof p, "%s/a.ini", d);
+        write_text_file(p, "[Tweaks]\nBar=a\nBaz=a\n");
+        snprintf(p, sizeof p, "%s/z.ini", d);
+        write_text_file(p, "[Tweaks]\nBar=z\n");
+    }
+    stewie_overrides_loaded = 0;
+    fme_clear_ini(stewie_path);
+    ini_load_stewie();
+    {
+        IniVal *foo = ini_find(stewie_path, "Tweaks", "Foo", 0);
+        IniVal *bar = ini_find(stewie_path, "Tweaks", "Bar", 0);
+        IniVal *baz = ini_find(stewie_path, "Tweaks", "Baz", 0);
+        assert(foo && !strcmp(foo->val, "1"));
+        assert(bar && !strcmp(bar->val, "z")); /* z.ini wins over a.ini and base */
+        assert(baz && !strcmp(baz->val, "a"));
+    }
+    /* also verify fme_tweak_value path */
+    fme_clear_ini(stewie_path);
+    stewie_overrides_loaded = 0;
+    {
+        char key[64];
+        snprintf(key, sizeof key, "Bar:Tweaks");
+        double dv = fme_tweak_value(key);
+        assert(dv == 0.0); /* "z" is not a number but we care override happened; use numeric check below */
+    }
+    fme_clear_ini(stewie_path);
+    /* numeric override check */
+    {
+        char d[1500], p[1500];
+        snprintf(d, sizeof d, "%s/Data/NVSE/Plugins/Tweaks/INIs", tmp);
+        snprintf(p, sizeof p, "%s/Data/NVSE/Plugins/nvse_stewie_tweaks.ini", tmp);
+        write_text_file(p, "[Tweaks]\nNum=1\n");
+        snprintf(p, sizeof p, "%s/a.ini", d);
+        write_text_file(p, "[Tweaks]\nNum=2\n");
+        snprintf(p, sizeof p, "%s/z.ini", d);
+        write_text_file(p, "[Tweaks]\nNum=3\n");
+        stewie_overrides_loaded = 0;
+        fme_clear_ini(stewie_path);
+        char key[64];
+        snprintf(key, sizeof key, "Num:Tweaks");
+        double dv = fme_tweak_value(key);
+        assert(dv == 3.0);
+    }
+    fme_clear_ini(stewie_path);
+    stewie_overrides_loaded = 0;
+
+    /* 3. UIO conditions / injection / expansion */
+    /* setup fake plugin list with no plugins so plugin checks are false */
+    {
+        uint32_t dh = fixture_alloc(0x400);
+        memset(gp(dh), 0, 0x400);
+        wrs32(0x011c3f2cu, dh);
+        wrs32(dh + 0x218, 1);
+        wrs32(dh + 0x21c, 0);
+    }
+    /* condition eval */
+    assert(uio_cond_eval("true") == 1);
+    assert(uio_cond_eval("false") == 0);
+    assert(uio_cond_eval("!darnui") == 1);
+    assert(uio_cond_eval("vui+ || darn") == 0);
+    assert(uio_cond_eval("true && false") == 0);
+    assert(uio_cond_eval("true && true") == 1);
+    assert(uio_cond_eval("false || true") == 1);
+    /* #file exists */
+    {
+        char d[1500], p[1500];
+        snprintf(d, sizeof d, "%s/Data/Menus/ySI", tmp);
+        mkdir_p(d);
+        /* absent */
+        assert(uio_cond_eval("#..\\ySI\\ySI.xml") == 0);
+        snprintf(p, sizeof p, "%s/ySI.xml", d);
+        write_text_file(p, "<rect />\n");
+        assert(uio_cond_eval("#..\\ySI\\ySI.xml") == 1);
+    }
+
+    /* prefabs_read parsing: comments, ::Menu::Elem targeting, condition */
+    {
+        char d[1500], p[1500];
+        snprintf(d, sizeof d, "%s/Data/uio/public", tmp);
+        mkdir_p(d);
+        snprintf(p, sizeof p, "%s/test.txt", d);
+        write_text_file(p,
+            "; comment line\n"
+            "MyPrefab.xml::SleepWaitMenu::SWM_MainRect\n"
+            "true\n"
+            "Other.xml::SomeMenu\n"
+            "false\n");
+        nprefabs = -1;
+        free(prefabs); prefabs = NULL; prefab_capacity = 0;
+        prefabs_read();
+        assert(nprefabs >= 1);
+        int found = 0;
+        for (int i = 0; i < nprefabs; i++) {
+            if (!strcasecmp(prefabs[i].menu, "SleepWaitMenu") && !strcasecmp(prefabs[i].prefab, "MyPrefab.xml")) {
+                found = 1;
+                assert(!strcmp(prefabs[i].elem, "SWM_MainRect"));
+            }
+            assert(strcasecmp(prefabs[i].prefab, "Other.xml") != 0);
+        }
+        assert(found);
+    }
+
+    /* xml injection into named element, ignoring comments and nested rects */
+    {
+        const char *xml =
+            "<menu>\n"
+            "<!-- <rect name=\"SWM_MainRect\"> fake </rect> -->\n"
+            "<rect name=\"SWM_MainRect\">\n"
+            "  <rect name=\"inner\"></rect>\n"
+            "</rect>\n"
+            "</menu>\n";
+        size_t out_len = 0;
+        char *out = fme_xml_inject_into(xml, strlen(xml), "SWM_MainRect", "<image name=\"injected\" />", strlen("<image name=\"injected\" />"), &out_len);
+        assert(out);
+        const char *pos = strstr(out, "<image name=\"injected\" />");
+        assert(pos);
+        /* should be before the closing of SWM_MainRect (the real one), after inner */
+        const char *inner_close = strstr(out, "<rect name=\"inner\"></rect>");
+        assert(inner_close);
+        assert(pos > inner_close);
+        /* and before final </menu> */
+        const char *menu_close = strstr(out, "</menu>");
+        assert(pos < menu_close);
+        /* ensure only one injection */
+        assert(strstr(pos + 1, "<image name=\"injected\" />") == NULL);
+        free(out);
+    }
+
+    /* @Prefabs/... expansion into includes */
+    {
+        /* create prefab target and a parent include */
+        char d[1500], p[1500];
+        snprintf(d, sizeof d, "%s/Data/menus/prefabs/MCM", tmp);
+        mkdir_p(d);
+        snprintf(p, sizeof p, "%s/OptionRect.xml", d);
+        write_text_file(p, "<rect name=\"OptionRect\"><rect name=\"title\"></rect></rect>\n");
+        snprintf(p, sizeof p, "%s/TitleAddon.xml", d);
+        write_text_file(p, "<text name=\"added\">ok</text>\n");
+
+        /* reset prefabs and add an @prefab rule */
+        nprefabs = -1;
+        free(prefabs); prefabs = NULL; prefab_capacity = 0;
+        /* manually add rule: @Prefabs/MCM/OptionRect.xml::title */
+        prefabs = (Prefab *)calloc(1, sizeof(Prefab));
+        prefab_capacity = 1;
+        nprefabs = 1;
+        snprintf(prefabs[0].prefab, sizeof prefabs[0].prefab, "MCM/TitleAddon.xml");
+        snprintf(prefabs[0].menu, sizeof prefabs[0].menu, "@Prefabs/MCM/OptionRect.xml");
+        snprintf(prefabs[0].elem, sizeof prefabs[0].elem, "title");
+
+        const char *xml = "<menu name=\"StartMenu\"><include src=\"MCM\\OptionRect.xml\"/></menu>";
+        size_t out_len = 0; int applied = 0;
+        char *out = fme_xml_expand_at(NULL, xml, strlen(xml), NULL, 0, &out_len, &applied);
+        assert(out);
+        assert(applied);
+        assert(strstr(out, "<text name=\"added\">ok</text>") != NULL);
+        /* injected inside title */
+        const char *added = strstr(out, "<text name=\"added\">ok</text>");
+        const char *title = strstr(out, "<rect name=\"title\">");
+        const char *title_close = strstr(out, "</rect></rect>"); /* inner title closes then outer */
+        assert(title && added && title_close);
+        assert(added > title && added < title_close);
+        free(out);
+    }
+
+    /* cleanup */
+    wrs32(0x011c3f2cu, 0);
+    nprefabs = -1;
+    free(prefabs); prefabs = NULL; prefab_capacity = 0;
+    fme_clear_ini("../NVSE/Plugins/test_save.ini");
+    fme_clear_ini(stewie_path);
+    stewie_overrides_loaded = 0;
+    assert(!nini && !nloaded);
+    snprintf(rt_game_dir, sizeof rt_game_dir, "%s", old_rt);
+    vfs_test_root[0] = 0;
+    rm_rf(tmp);
+    fx = old_fx;
+}
+
 void test_vnv_handlers(void) {
+    test_vnv_phase1();
     test_render_fixes();
     test_native_fixes();
     test_alpha_fixes();

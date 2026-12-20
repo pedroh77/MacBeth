@@ -1,6 +1,7 @@
 #import "FNVWabbajack.h"
 #import "FNVNexusClient.h"
 #include <libkern/OSByteOrder.h>
+#include <stdlib.h>
 #include <zlib.h>
 #import <ImageIO/ImageIO.h>
 
@@ -323,6 +324,13 @@ static NSURL *WJCacheDestination(NSDictionary *entry) {
     NSString *game = [FNVWabbajack gameDirForListGame:WJString(entry[@"game"])];
     NSString *name = WJString(entry[@"file"]);
     if (!game || !WJSafeFilename(name)) return nil;
+    const char *override = getenv("MACBETH_WABBAJACK_CACHE_DIR");
+    if (override && override[0]) {
+        NSString *base = [NSString stringWithUTF8String:override];
+        [NSFileManager.defaultManager createDirectoryAtPath:base withIntermediateDirectories:YES
+                                                 attributes:nil error:NULL];
+        return [NSURL fileURLWithPath:[base stringByAppendingPathComponent:name]];
+    }
     return [[FNVNexusClient downloadsDirectoryForGameDir:game] URLByAppendingPathComponent:name];
 }
 

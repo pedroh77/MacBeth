@@ -274,6 +274,11 @@ static NSArray *ReadLines(NSURL *url) {
                 source.count != 2 || ![source.firstObject isEqual:itrHash]) continue;
             [selectedITR addObject:relative.lowercaseString];
         }
+        if (self.falloutNV && [key isEqual:@"the mod configuration menu"] &&
+            ([relative.lowercaseString isEqual:@"nvse/plugins/mcm.dll"] ||
+             [relative.lowercaseString isEqual:@"nvse/plugins/mcm.pdb"])) {
+            continue;
+        }
         if ([@[@"dll",@"asi",@"exe",@"dylib",@"so",@"bundle",@"bat",@"cmd",@"sh"] containsObject:leaf.pathExtension] ||
             [parts[2].lowercaseString isEqual:@"root"] || [parts[2].lowercaseString isEqual:@"fme"]) {
             rejected[key] = nativeServices[relative.lowercaseString] ?: @"native code or game-root files";
@@ -283,14 +288,31 @@ static NSArray *ReadLines(NSURL *url) {
         NSArray *path = directive[@"ArchiveHashPath"];
         NSString *source = nil;
         NSString *group = nil;
+        NSArray<NSString *> *nested = @[];
         if ([type isEqual:@"InlineFile"]) {
             source = directive[@"SourceDataID"];
             group = @"embedded";
         } else if (([type isEqual:@"FromArchive"] || [type isEqual:@"PatchedFromArchive"]) &&
                    [path isKindOfClass:NSArray.class] && path.count && [path[0] isKindOfClass:NSString.class] &&
-                   (self.gameFiles[path[0]] ? path.count == 1 : path.count == 2)) {
-            source = path.count == 1 ? self.gameFiles[path[0]] : [PathParts(path[1]) componentsJoinedByString:@"/"];
-            group = path[0];
+                   (self.gameFiles[path[0]] ? path.count == 1 :
+                    (path.count >= 2 && path.count <= 5))) {
+            if (self.gameFiles[path[0]]) {
+                source = self.gameFiles[path[0]];
+                group = path[0];
+            } else {
+                NSMutableArray<NSString *> *validated = [NSMutableArray array];
+                BOOL valid = YES;
+                for (NSUInteger i = 1; i < path.count; i++) {
+                    NSArray<NSString *> *segments = PathParts(path[i]);
+                    if (!segments.count) { valid = NO; break; }
+                    [validated addObject:[segments componentsJoinedByString:@"/"]];
+                }
+                if (valid) {
+                    source = validated.lastObject;
+                    nested = [validated subarrayWithRange:NSMakeRange(0, validated.count - 1)];
+                    group = path[0];
+                }
+            }
         }
         if (!group.length || !PathParts(source).count) {
             rejected[key] = @"unsupported patch or nested archive";
@@ -299,7 +321,7 @@ static NSArray *ReadLines(NSURL *url) {
         if (!directories[key]) directories[key] = [@"wj-" stringByAppendingString:NSUUID.UUID.UUIDString];
         if (!groups[group]) groups[group] = [NSMutableArray array];
         [groups[group] addObject:@{@"key":key, @"source":source, @"target":relative,
-                                   @"directive":directive}];
+                                   @"nested":nested, @"directive":directive}];
     }
 
     if (itrHash && names[@"itr nvse"]) {
@@ -321,11 +343,41 @@ static NSArray *ReadLines(NSURL *url) {
             NSDictionary *entry = archives[group];
             NSURL *archive = entry ? [FNVWabbajack verifiedArchive:entry progress:progress] : nil;
             BOOL available = embedded || (game && sourceRoot) || (scratch && archive && Extract(archive, scratch, NO, NULL));
+            NSMutableDictionary<NSString *, id> *nestedRoots = [NSMutableDictionary dictionary];
+            NSMutableArray<NSURL *> *nestedScratches = [NSMutableArray array];
             for (NSDictionary *record in groups[group]) {
                 if (progress.cancelled) return NO;
                 NSString *key = record[@"key"];
                 if (rejected[key]) continue;
-                NSURL *file = available ? RegularFile(sourceRoot, record[@"source"]) : nil;
+                NSURL *curRoot = available ? sourceRoot : nil;
+                NSArray<NSString *> *nested = record[@"nested"];
+                if (nested.count && curRoot != nil) {
+                    NSMutableString *cacheKey = [NSMutableString string];
+                    for (NSString *nestPath in nested) {
+                        if (cacheKey.length) [cacheKey appendString:@"\n"];
+                        [cacheKey appendString:nestPath];
+                        id cached = nestedRoots[cacheKey];
+                        if (cached == NSNull.null) { curRoot = nil; break; }
+                        if ([cached isKindOfClass:NSURL.class]) { curRoot = cached; continue; }
+                        NSURL *inner = RegularFile(curRoot, nestPath);
+                        if (!inner) {
+                            nestedRoots[cacheKey] = NSNull.null;
+                            curRoot = nil;
+                            break;
+                        }
+                        NSURL *subScratch = [self.root URLByAppendingPathComponent:NSUUID.UUID.UUIDString];
+                        [nestedScratches addObject:subScratch];
+                        if (Extract(inner, subScratch, NO, NULL)) {
+                            nestedRoots[cacheKey] = subScratch;
+                            curRoot = subScratch;
+                        } else {
+                            nestedRoots[cacheKey] = NSNull.null;
+                            curRoot = nil;
+                            break;
+                        }
+                    }
+                }
+                NSURL *file = curRoot ? RegularFile(curRoot, record[@"source"]) : nil;
                 NSDictionary *directive = record[@"directive"];
                 BOOL patched = [directive[@"$type"] isEqual:@"PatchedFromArchive"];
                 NSString *expected = directive[patched ? @"FromHash" : @"Hash"];
@@ -349,6 +401,7 @@ static NSArray *ReadLines(NSURL *url) {
                 } else if (![fm copyItemAtURL:file toURL:target error:error]) return NO;
                 [populated addObject:key];
             }
+            for (NSURL *nestedScratch in nestedScratches) RemoveScratch(nestedScratch);
             RemoveScratch(scratch);
             progress.completedUnitCount++;
         }

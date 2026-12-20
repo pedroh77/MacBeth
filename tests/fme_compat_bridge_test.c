@@ -11,6 +11,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <dirent.h>
 #include <unistd.h>
 #include <stddef.h>
 #include "FNVGuestMemory.h"
@@ -82,11 +83,60 @@ int gheap_reserve_fixed(uint32_t lo, uint32_t hi) {
 int host_vm_reserve_fixed(uint32_t lo, uint32_t hi) { return gheap_reserve_fixed(lo, hi); }
 const char *host_game_dir(void) { return "/tmp/fme-compat-bridge-fixture"; }
 void host_path(const char *win, char *out, size_t n) { snprintf(out, n, "%s", win); }
-void host_vfs_resolve_read(const char *rel, char *out, size_t n) { snprintf(out, n, "READ:%s", rel); }
+char vfs_test_root[1024];
+static void vfs_test_mkdirs(const char *path) {
+    char dir[1500];
+    snprintf(dir, sizeof dir, "%s", path);
+    char *slash = strrchr(dir, '/');
+    if (!slash) return;
+    *slash = 0;
+    size_t off = strlen(vfs_test_root) + 1; /* only create below the test root */
+    if (off >= strlen(dir)) return;
+    for (char *q = dir + off; *q; q++) {
+        if (*q == '/') {
+            char c = *q;
+            *q = 0;
+            mkdir(dir, 0755);
+            *q = c;
+        }
+    }
+    mkdir(dir, 0755);
+}
+void host_vfs_resolve_read(const char *rel, char *out, size_t n) {
+    if (vfs_test_root[0]) {
+        snprintf(out, n, "%s/Data/%s", vfs_test_root, rel);
+        return;
+    }
+    snprintf(out, n, "READ:%s", rel);
+}
 void host_vfs_resolve_write(const char *rel, char *out, size_t n, int copy) {
+    if (vfs_test_root[0]) {
+        (void)copy;
+        snprintf(out, n, "%s/Data/%s", vfs_test_root, rel);
+        vfs_test_mkdirs(out);
+        return;
+    }
     snprintf(out, n, "WRITE%s:%s", copy ? "+COPY" : "", rel);
 }
 void host_vfs_list_dir(const char *rel, void (*cb)(const char *, int, void *), void *ctx) {
+    if (vfs_test_root[0]) {
+        char dir[1500];
+        if (rel && rel[0]) snprintf(dir, sizeof dir, "%s/Data/%s", vfs_test_root, rel);
+        else snprintf(dir, sizeof dir, "%s/Data", vfs_test_root);
+        DIR *d = opendir(dir);
+        if (!d) return;
+        struct dirent *de;
+        while ((de = readdir(d))) {
+            if (!strcmp(de->d_name, ".") || !strcmp(de->d_name, "..")) continue;
+            char full[1700];
+            snprintf(full, sizeof full, "%s/%s", dir, de->d_name);
+            struct stat st;
+            int is_dir = (stat(full, &st) == 0 && S_ISDIR(st.st_mode));
+            cb(de->d_name, is_dir, ctx);
+        }
+        closedir(d);
+        return;
+    }
     (void)rel;
     (void)cb;
     (void)ctx;

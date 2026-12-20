@@ -7,6 +7,7 @@
 
 #import <Foundation/Foundation.h>
 #include <string.h>
+#include <stdlib.h>
 
 #import "FNVFomodInstaller.h"
 #import "FNVModlistIO.h"
@@ -72,13 +73,13 @@ static void FNVWriteJSON(NSString *path, id json) {
     FNVWriteData(path, data);
 }
 
-// Packs `sourceLeaf` (a file or directory inside `directory`) into a zip via /usr/bin/bsdtar.
-static NSString *FNVZipItem(NSString *directory, NSString *sourceLeaf, NSString *zipName) {
+// Packs `sourceLeaves` (files or directories inside `directory`) into a zip via /usr/bin/bsdtar.
+static NSString *FNVZipItems(NSString *directory, NSArray<NSString *> *sourceLeaves, NSString *zipName) {
     NSString *zipPath = [directory stringByAppendingPathComponent:zipName];
     [NSFileManager.defaultManager removeItemAtPath:zipPath error:NULL];
     NSTask *task = [[NSTask alloc] init];
     task.executableURL = [NSURL fileURLWithPath:@"/usr/bin/bsdtar"];
-    task.arguments = @[@"-cf", zipPath, @"-C", directory, sourceLeaf];
+    task.arguments = [@[@"-cf", zipPath, @"-C", directory] arrayByAddingObjectsFromArray:sourceLeaves];
     NSError *error = nil;
     if (![task launchAndReturnError:&error]) {
         fprintf(stderr, "bsdtar launch failed: %s\n",
@@ -91,6 +92,11 @@ static NSString *FNVZipItem(NSString *directory, NSString *sourceLeaf, NSString 
         exit(2);
     }
     return zipPath;
+}
+
+// Packs `sourceLeaf` (a file or directory inside `directory`) into a zip via /usr/bin/bsdtar.
+static NSString *FNVZipItem(NSString *directory, NSString *sourceLeaf, NSString *zipName) {
+    return FNVZipItems(directory, @[sourceLeaf], zipName);
 }
 
 #pragma mark - Test 1: export -> parse round-trip
@@ -1100,6 +1106,179 @@ static void FNVTestWabbajackDelta(void) {
              plan.mods.count == 0, @"wrong game version prevents staging");
 }
 
+static void FNVTestWabbajackNestedMCM(void) {
+    NSString *dir = FNVWorkPath(@"NestedMCMPackage");
+    NSString *cacheDir = FNVWorkPath(@"NestedMCMCache");
+    FNVEnsureDirectory(dir);
+    FNVEnsureDirectory(cacheDir);
+    setenv("MACBETH_WABBAJACK_CACHE_DIR", cacheDir.UTF8String, 1);
+
+    // Build the inner archive contents.
+    NSString *innerBuild = [dir stringByAppendingPathComponent:@"innerBuild"];
+    FNVEnsureDirectory([innerBuild stringByAppendingPathComponent:@"Config"]);
+    FNVEnsureDirectory([innerBuild stringByAppendingPathComponent:@"NVSE/Plugins"]);
+    NSString *espPath = [innerBuild stringByAppendingPathComponent:@"The Mod Configuration Menu.esp"];
+    NSString *iniPath = [innerBuild stringByAppendingPathComponent:@"Config/MCM.ini"];
+    NSString *dllPath = [innerBuild stringByAppendingPathComponent:@"NVSE/Plugins/MCM.dll"];
+    NSString *extraPath = [innerBuild stringByAppendingPathComponent:@"NVSE/Plugins/extra.dll"];
+    FNVWriteText(espPath, @"esp-data");
+    FNVWriteText(iniPath, @"[MCM]\n");
+    FNVWriteText(dllPath, @"MZ-dll");
+    FNVWriteText(extraPath, @"MZ-extra");
+
+    NSString *espHash = [FNVWabbajack hashForFile:[NSURL fileURLWithPath:espPath] error:NULL];
+    NSString *iniHash = [FNVWabbajack hashForFile:[NSURL fileURLWithPath:iniPath] error:NULL];
+    FNVCheck(espHash.length && iniHash.length, @"nested MCM fixture hashes computed");
+
+    // Inner zip named "The Mod Configuration Menu.fomod" containing the mod files.
+    NSString *innerZip = FNVZipItems(innerBuild,
+        @[@"The Mod Configuration Menu.esp", @"Config", @"NVSE"],
+        @"The Mod Configuration Menu.fomod");
+
+    // Outer zip named "MCM-outer.zip" containing the inner fomod.
+    NSString *outerBuild = [dir stringByAppendingPathComponent:@"outerBuild"];
+    FNVEnsureDirectory(outerBuild);
+    [NSFileManager.defaultManager copyItemAtPath:innerZip
+                                          toPath:[outerBuild stringByAppendingPathComponent:@"The Mod Configuration Menu.fomod"]
+                                           error:NULL];
+    NSString *outerZip = FNVZipItem(outerBuild, @".", @"MCM-outer.zip");
+    NSString *cachedOuter = [cacheDir stringByAppendingPathComponent:@"MCM-outer.zip"];
+    [NSFileManager.defaultManager removeItemAtPath:cachedOuter error:NULL];
+    [NSFileManager.defaultManager copyItemAtPath:outerZip toPath:cachedOuter error:NULL];
+
+    NSString *outerHash = [FNVWabbajack hashForFile:[NSURL fileURLWithPath:cachedOuter] error:NULL];
+    NSNumber *outerSize = [[NSFileManager.defaultManager attributesOfItemAtPath:cachedOuter error:NULL]
+                           objectForKey:NSFileSize];
+    FNVCheck(outerHash.length && outerSize.longLongValue > 0, @"double-packed outer archive hash/size computed");
+
+    NSDictionary *archiveEntry = @{@"game": @"FalloutNV", @"compatible": @YES,
+                                   @"hash": outerHash ?: @"",
+                                   @"size": outerSize ?: @0,
+                                   @"file": @"MCM-outer.zip"};
+
+    NSString *fomodName = @"The Mod Configuration Menu.fomod";
+    NSString *(^makePackage)(NSString *, NSString *, NSArray *) = ^NSString *(NSString *name,
+                                                                              NSString *modlistText,
+                                                                              NSArray *directives) {
+        NSString *pkg = [dir stringByAppendingPathComponent:name];
+        FNVEnsureDirectory(pkg);
+        NSString *order = NSUUID.UUID.UUIDString;
+        FNVWriteText([pkg stringByAppendingPathComponent:order], modlistText);
+        NSMutableArray *rows = [NSMutableArray arrayWithObject:
+            @{@"$type": @"InlineFile", @"To": @"profiles/Test/modlist.txt", @"SourceDataID": order}];
+        [rows addObjectsFromArray:directives];
+        FNVWriteJSON([pkg stringByAppendingPathComponent:@"modlist"], @{
+            @"Name": @"Nested MCM Test",
+            @"Author": @"Tester",
+            @"Version": @"1.0",
+            @"GameType": @"FalloutNewVegas",
+            @"Archives": @[@{@"Name": @"MCM-outer.zip", @"Hash": outerHash ?: @"",
+                             @"Size": outerSize ?: @0,
+                             @"State": @{@"$type": @"HttpDownloader+State,Http"}}],
+            @"Directives": rows,
+        });
+        return FNVZipItem(pkg, @".", [@"../" stringByAppendingString:[name stringByAppendingString:@".wabbajack"]]);
+    };
+    FNVWabbajackList *(^makeList)(NSString *) = ^FNVWabbajackList *(NSString *packagePath) {
+        FNVWabbajackList *list = [FNVWabbajackList new];
+        list.localPackage = [NSURL fileURLWithPath:packagePath];
+        list.gameDir = @"FalloutNV";
+        return list;
+    };
+
+    // Main package: MCM should stage, BadNest traversal must be rejected, BadMCM listed.
+    NSArray *mainDirectives = @[
+        @{@"$type": @"FromArchive",
+          @"To": @"mods/The Mod Configuration Menu/The Mod Configuration Menu.esp",
+          @"ArchiveHashPath": @[outerHash ?: @"", fomodName, @"The Mod Configuration Menu.esp"],
+          @"Hash": espHash ?: @""},
+        @{@"$type": @"FromArchive",
+          @"To": @"mods/The Mod Configuration Menu/Config/MCM.ini",
+          @"ArchiveHashPath": @[outerHash ?: @"", fomodName, @"Config/MCM.ini"],
+          @"Hash": iniHash ?: @""},
+        @{@"$type": @"FromArchive",
+          @"To": @"mods/The Mod Configuration Menu/NVSE/Plugins/MCM.dll",
+          @"ArchiveHashPath": @[outerHash ?: @"", fomodName, @"NVSE/Plugins/MCM.dll"]},
+        @{@"$type": @"FromArchive",
+          @"To": @"mods/BadMCM/NVSE/Plugins/extra.dll",
+          @"ArchiveHashPath": @[outerHash ?: @"", fomodName, @"NVSE/Plugins/extra.dll"]},
+        @{@"$type": @"FromArchive",
+          @"To": @"mods/BadNest/The Mod Configuration Menu.esp",
+          @"ArchiveHashPath": @[outerHash ?: @"", @"../evil.fomod", @"The Mod Configuration Menu.esp"],
+          @"Hash": espHash ?: @""},
+    ];
+    NSString *mainPackage = makePackage(@"main",
+        @"+The Mod Configuration Menu\n+BadMCM\n+BadNest\n", mainDirectives);
+    FNVWabbajackInstall *plan = [FNVWabbajackInstall openList:makeList(mainPackage) error:NULL];
+    FNVCheck(plan != nil, @"nested MCM package opens");
+    if (plan) {
+        NSProgress *progress = [NSProgress progressWithTotalUnitCount:1];
+        BOOL ok = [plan prepareProfile:@"Test" entries:@[archiveEntry] progress:progress error:NULL];
+        FNVCheck(ok, @"nested MCM profile prepares");
+        NSArray *modNames = [plan.mods valueForKey:@"name"];
+        FNVCheck([modNames containsObject:@"The Mod Configuration Menu"],
+                 @"The Mod Configuration Menu is staged in plan.mods");
+        BOOL mcmSkipped = NO;
+        BOOL badNestSkipped = NO;
+        for (NSString *line in plan.skipped) {
+            if ([line hasPrefix:@"The Mod Configuration Menu —"]) mcmSkipped = YES;
+            if ([line hasPrefix:@"BadNest —"]) badNestSkipped = YES;
+        }
+        FNVCheck(!mcmSkipped, @"The Mod Configuration Menu is not in plan.skipped");
+        FNVCheck(badNestSkipped, @"BadNest is in plan.skipped");
+
+        NSDictionary *staged = nil;
+        for (NSDictionary *mod in plan.mods)
+            if ([mod[@"name"] isEqual:@"The Mod Configuration Menu"]) staged = mod;
+        NSURL *modRoot = staged ? [plan.root URLByAppendingPathComponent:staged[@"id"]] : nil;
+        NSFileManager *fm = NSFileManager.defaultManager;
+        FNVCheck(modRoot && [fm fileExistsAtPath:
+            [modRoot URLByAppendingPathComponent:@"The Mod Configuration Menu.esp"].path],
+            @"nested The Mod Configuration Menu.esp is staged");
+        FNVCheck(modRoot && [fm fileExistsAtPath:
+            [modRoot URLByAppendingPathComponent:@"Config/MCM.ini"].path],
+            @"nested Config/MCM.ini is staged");
+        FNVCheck(modRoot && ![fm fileExistsAtPath:
+            [modRoot URLByAppendingPathComponent:@"NVSE/Plugins/MCM.dll"].path],
+            @"MCM.dll is not copied into the staged mod directory");
+    }
+
+    // Second check: The Mod Configuration Menu containing extra.dll is rejected.
+    NSArray *badDirectives = @[
+        @{@"$type": @"FromArchive",
+          @"To": @"mods/The Mod Configuration Menu/The Mod Configuration Menu.esp",
+          @"ArchiveHashPath": @[outerHash ?: @"", fomodName, @"The Mod Configuration Menu.esp"],
+          @"Hash": espHash ?: @""},
+        @{@"$type": @"FromArchive",
+          @"To": @"mods/The Mod Configuration Menu/Config/MCM.ini",
+          @"ArchiveHashPath": @[outerHash ?: @"", fomodName, @"Config/MCM.ini"],
+          @"Hash": iniHash ?: @""},
+        @{@"$type": @"FromArchive",
+          @"To": @"mods/The Mod Configuration Menu/NVSE/Plugins/MCM.dll",
+          @"ArchiveHashPath": @[outerHash ?: @"", fomodName, @"NVSE/Plugins/MCM.dll"]},
+        @{@"$type": @"FromArchive",
+          @"To": @"mods/The Mod Configuration Menu/NVSE/Plugins/extra.dll",
+          @"ArchiveHashPath": @[outerHash ?: @"", fomodName, @"NVSE/Plugins/extra.dll"]},
+    ];
+    NSString *badPackage = makePackage(@"unknown-dll",
+        @"+The Mod Configuration Menu\n", badDirectives);
+    FNVWabbajackInstall *badPlan = [FNVWabbajackInstall openList:makeList(badPackage) error:NULL];
+    if (badPlan) {
+        BOOL ok = [badPlan prepareProfile:@"Test" entries:@[archiveEntry]
+                                 progress:[NSProgress progressWithTotalUnitCount:1] error:NULL];
+        NSArray *badNames = [badPlan.mods valueForKey:@"name"];
+        BOOL badSkipped = NO;
+        for (NSString *line in badPlan.skipped)
+            if ([line hasPrefix:@"The Mod Configuration Menu —"]) badSkipped = YES;
+        FNVCheck(ok && ![badNames containsObject:@"The Mod Configuration Menu"] && badSkipped,
+                 @"The Mod Configuration Menu with an unknown DLL is rejected");
+    } else {
+        FNVCheck(NO, @"unknown DLL package opens");
+    }
+
+    unsetenv("MACBETH_WABBAJACK_CACHE_DIR");
+}
+
 #pragma mark - main
 
 int main(int argc, const char *argv[]) {
@@ -1121,6 +1300,7 @@ int main(int argc, const char *argv[]) {
         FNVTestWabbajackDownloadEntries();
         FNVTestWabbajackProfile();
         FNVTestWabbajackDelta();
+        FNVTestWabbajackNestedMCM();
         FNVTestCompatibilityKeywords();
         FNVTestFmeAwareCompatibility();
 
