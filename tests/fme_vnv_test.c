@@ -559,6 +559,79 @@ static void test_vnv_phase1(void) {
         free(out);
     }
 
+    /* Fragment prefab (VUI+/settings.xml shape, no trailing newline) with empty elem */
+    {
+        const char *frag =
+            "<!-- comment -->\n"
+            "<_VUI+DialogMaxHeight> 230 </_VUI+DialogMaxHeight>\n"
+            "<_VUI+VWratio> 1 </_VUI+VWratio>\n"
+            "<include src=\"VUI+\\fonts.xml\" />";
+        const char *payload = "<_VUI+VWratio> 0 </_VUI+VWratio>";
+        size_t out_len = 0;
+        char *out = fme_xml_inject_into(frag, strlen(frag), "", payload, strlen(payload), &out_len);
+        assert(out);
+        assert(strstr(out, "<_VUI+DialogMaxHeight> 230 </_VUI+DialogMaxHeight>") != NULL);
+        const char *orig_vw = strstr(out, "<_VUI+VWratio> 1 </_VUI+VWratio>");
+        const char *new_vw = strstr(out, "\n<_VUI+VWratio> 0 </_VUI+VWratio>\n");
+        assert(orig_vw && new_vw && new_vw > orig_vw);
+        free(out);
+
+        char d[1500], p[1500];
+        snprintf(d, sizeof d, "%s/Data/menus/prefabs/VUI+", tmp);
+        mkdir_p(d);
+        snprintf(p, sizeof p, "%s/settings.xml", d);
+        write_text_file(p, frag);
+        snprintf(p, sizeof p, "%s/fonts.xml", d);
+        write_text_file(p, "<_VUI+DialogFont> 7 </_VUI+DialogFont>\n");
+        snprintf(d, sizeof d, "%s/Data/menus/prefabs/Test", tmp);
+        mkdir_p(d);
+        snprintf(p, sizeof p, "%s/VUI+VW.xml", d);
+        write_text_file(p, payload);
+
+        nprefabs = 1;
+        memset(&prefabs[0], 0, sizeof prefabs[0]);
+        snprintf(prefabs[0].prefab, sizeof prefabs[0].prefab, "Test/VUI+VW.xml");
+        snprintf(prefabs[0].menu, sizeof prefabs[0].menu, "@Prefabs/VUI+/settings.xml");
+        prefabs[0].elem[0] = 0;
+
+        const char *menu_xml = "<menu name=\"HUDMainMenu\"><include src=\"VUI+\\settings.xml\"/></menu>";
+        int applied = 0;
+        out = fme_xml_expand_at(NULL, menu_xml, strlen(menu_xml), NULL, 0, &out_len, &applied);
+        assert(out && applied);
+        assert(strstr(out, "<_VUI+DialogMaxHeight> 230 </_VUI+DialogMaxHeight>") != NULL);
+        orig_vw = strstr(out, "<_VUI+VWratio> 1 </_VUI+VWratio>");
+        const char *font = strstr(out, "<_VUI+DialogFont> 7 </_VUI+DialogFont>");
+        new_vw = strstr(out, "\n<_VUI+VWratio> 0 </_VUI+VWratio>\n");
+        assert(orig_vw && font && new_vw && new_vw > orig_vw && new_vw > font);
+        free(out);
+    }
+
+    /* Single-root named container prefab with empty elem: inject inside root */
+    {
+        const char *xml = "<rect name=\"Box\"><width>10</width></rect>\n";
+        const char *payload = "<height>20</height>";
+        size_t out_len = 0;
+        char *out = fme_xml_inject_into(xml, strlen(xml), "", payload, strlen(payload), &out_len);
+        assert(out);
+        const char *ins = strstr(out, "<height>20</height>");
+        const char *close = strstr(out, "</rect>");
+        assert(ins && close && ins < close);
+        free(out);
+    }
+
+    /* Multiple sibling named containers with empty elem: append after last */
+    {
+        const char *xml = "<rect name=\"A\"></rect>\n<rect name=\"B\"></rect>\n";
+        const char *payload = "<_extra>1</_extra>";
+        size_t out_len = 0;
+        char *out = fme_xml_inject_into(xml, strlen(xml), "", payload, strlen(payload), &out_len);
+        assert(out);
+        const char *last_rect = strstr(out, "<rect name=\"B\"></rect>");
+        const char *ins = strstr(out, "<_extra>1</_extra>");
+        assert(last_rect && ins && ins > last_rect);
+        free(out);
+    }
+
     /* cleanup */
     wrs32(0x011c3f2cu, 0);
     nprefabs = -1;
