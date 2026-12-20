@@ -191,3 +191,20 @@ In the isolated 103-mod / 43-plugin headless Extended run (95 s, 3,806 frames):
 * `MCM Extender: Loaded 8 mod menus.` (`HUDMainMenu/_MCMExt+Version = 1.63`), 209 UIO 2.30 prefabs loaded and injected across 7 menus, and `Tweaks/INIs/*.ini` overrides returned `225`, `1`, `1`.
 * `VNVExtPhase2.fme` co-save round-trip (114 strings, 2,685 arrays) restored caps `25 -> 15 -> 25` with `HUDMainMenu/visible = 1` and clean exit (`0`).
 * The earlier `health 200 -> 100` change after reload matches `AguaFria.ini` (`iHealthEnduranceBonus = 10`) applying on `postloadgame`.
+
+## Interactive gameplay fixes (Base & Extended), 2026-12-20
+
+Interactive testing of Viva New Vegas Base reported no obvious bugs. Testing of Viva New Vegas Extended uncovered and resolved five runtime/engine issues:
+
+* **Save/load freeze, stuck movement, and dark windows (`upstream/fme/fme_jip.c`, `fme_expr.c`, `fme_arrays.h`, `fme_nvse_arrays.c`)**:
+  * `vnv_reset()` now preserves session-persistent JIP LN / non-flush-on-load JohnnyGuitar event handlers, descriptions, timer/click handlers, and `InsertNode` definitions across loads while still clearing transient state (`ntimers`, `controls_down`, `nlater`, `emittance_weather`, `npending`, `cells`, and `nodes[i].applied`).
+  * Added `fme_delayed_clear()` on LoadGame/NewGame and transition-based `array_var` refcounting (`fme_arr_retain`/`fme_arr_release`, pinned co-save arrays, `free_hint` reuse) to stop per-frame array leaks.
+* **Main-menu `MenuMode 4` (`upstream/fme/fme.c`)**: implemented JIP LN's `MenuMode 4` check (`StartMenu` `0x011daac0` non-null and `!(flags & 1)` at `+0x1a8`) on block table `0x0118e318` and `FME_TABLE` `MenuMode` (`0x1024`).
+* **Long `if eval` expressions (`tools/script_ext_patches.py`)**: added `_FNV_140525_EVAL_BUFFER_FIXES` expanding vanilla `ScriptRunner::EvalExpression` (`0x00593db0`) frame from `0x34c` to `0x2400` (`exprCopy` at `[EBP-0x1400]`, `tokenBuf` 4096 B at `[EBP-0x2400]`), fixing `UPNVSEPQuestSCRIPT` aborting at line 54.
+* **Lambda variable aliasing (`upstream/fme/fme_script.c`)**: seeded `s2 + 0x24` (`varCount`) and `s2 + 0x28` (`type/flags`) from `parent_cd` before `FNV_COMPILE` in `fme_compile_lambda()`, fixing duplicate variable IDs that aliased `aForE` onto `sMessage` in `gr_MCMExtender.txt` (eliminating the false `Requirements Checker` `SMSpineBreaker` popup), plus a NULL guard in `build_edids()`.
+* **Flat brown terrain LOD in Goodsprings (`tools/script_ext_patches.py`)**: added `_FNV_140525_LOD_LANDSCAPE_FIXES` at `L_b68b19:` in `BSShaderPPLightingProperty::CheckSpecular` (`0x00b68b10`) to skip specular setup and clear `SF1_SPECULAR` when `SF2_LOD_LANDSCAPE` (`+0x24 & 0x2`) is set. Matches *LOD Fixes and Improvements* v1.3.0+ for DXT5 terrain LOD normal maps (`VNV Pre-Generated Terrain LOD`), preventing unclipped `level4` LOD meshes from rendering over loaded cells.
+
+Verification:
+
+* Unit tests (`tests/script_ext_patch_test.py`, `tests/fme_vnv_test.c` including `test_vnv_load_persistence_and_arrays()`, and `python3 tools/build.py host-check --game fnv`) pass.
+* Headless Goodsprings verification with all 103 mods / 43 plugins (including `VNV Pre-Generated Terrain LOD`) confirmed ground `flat_ratio` dropped from `0.561` to `0.004`, and interactive testing confirmed exterior textures, save/load, movement, and Doc Mitchell's window lighting all work cleanly.

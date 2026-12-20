@@ -904,6 +904,208 @@ static void test_vnv_phase2b(void) {
     memset(args_fixture, 0, sizeof args_fixture);
 }
 
+extern int fme_is_main_menu(void);
+
+static void test_vnv_load_persistence_and_arrays(void) {
+    FMECall c = {0};
+    double r;
+    memset(args_fixture, 0, sizeof args_fixture);
+
+    uint32_t ctrl_script = fixture_alloc(16), stop_keep = fixture_alloc(16), stop_flush = fixture_alloc(16);
+    uint32_t timer_owner = fixture_alloc(16), desc_form = fixture_alloc(0x80), desc = fixture_alloc(16);
+    wrs8(ctrl_script + 4, 0x11);
+    wrs32(ctrl_script + 12, 0x0a000001);
+    wrs8(stop_keep + 4, 0x11);
+    wrs32(stop_keep + 12, 0x0a000002);
+    wrs8(stop_flush + 4, 0x11);
+    wrs32(stop_flush + 12, 0x0a000003);
+    wrs8(timer_owner + 4, 0x11);
+    wrs32(timer_owner + 12, 0x0a000004);
+    wrs8(desc_form + 4, 49);
+    wrs8(desc_form + 0x7c, 1);
+    wrs32(desc_form + 0x6c, desc);
+
+    // JIP CONTROL_DOWN handler survives LoadGame/NewGame.
+    args_fixture[0].u = ctrl_script;
+    args_fixture[1].u = 1;
+    args_fixture[2].type = FME_PARAM_ABSENT;
+    c_control_down(&c, &r);
+    assert(r == 1 && nvhandlers[CONTROL_DOWN] == 1);
+
+    // JohnnyGuitar STOP handler with flags=0 persists; flags=1 (eFlag_FlushOnLoad) flushes.
+    memset(args_fixture, 0, sizeof args_fixture);
+    args_fixture[0].u = 1;
+    args_fixture[1].u = stop_keep;
+    args_fixture[2].u = 0;
+    args_fixture[3].u = 0;
+    c_stop_quest(&c, &r);
+    assert(r == 1);
+    memset(args_fixture, 0, sizeof args_fixture);
+    args_fixture[0].u = 1;
+    args_fixture[1].u = stop_flush;
+    args_fixture[2].u = 1;
+    args_fixture[3].u = 0;
+    c_stop_quest(&c, &r);
+    assert(r == 1 && nvhandlers[STOP] == 2);
+
+    // SetFormDescription is a session-level form edit.
+    memset(args_fixture, 0, sizeof args_fixture);
+    args_fixture[0].u = desc_form;
+    args_fixture[1].type = FME_PARAM_STRING;
+    strcpy(args_fixture[1].s, "persistent text");
+    for (int i = 2; i < 22; i++) args_fixture[i].type = FME_PARAM_ABSENT;
+    c_set_description(&c, &r);
+    assert(r == 1);
+    assert(fme_description_text(desc) &&
+           !strcmp((const char *)gp(fme_description_text(desc)), "persistent text"));
+
+    // Timer handlers persist; active timers do not.
+    memset(args_fixture, 0, sizeof args_fixture);
+    args_fixture[0].u = 1;
+    args_fixture[1].u = timer_owner;
+    args_fixture[2].type = FME_PARAM_STRING;
+    strcpy(args_fixture[2].s, "TestLoadTimer");
+    args_fixture[3].u = timer_owner;
+    c_timer_handler(&c, &r);
+    assert(r == 1 && ntimer_handlers == 1);
+    memset(args_fixture, 0, sizeof args_fixture);
+    args_fixture[0].type = FME_PARAM_STRING;
+    strcpy(args_fixture[0].s, "TestLoadTimer");
+    args_fixture[1].type = FME_PARAM_FLOAT;
+    args_fixture[1].f = 5;
+    args_fixture[2].u = 7;
+    args_fixture[3].u = timer_owner;
+    c_timer_start(&c, &r);
+    assert(r == 1 && ntimers == 1);
+
+    // InsertNode entry survives, but its applied flag resets for freshly loaded models.
+    memset(&nodes[0], 0, sizeof nodes[0]);
+    nodes[0].id = 0x0a000005;
+    snprintf(nodes[0].name, sizeof nodes[0].name, "LoadNode");
+    nodes[0].applied = 0x1234;
+    nnodes = 1;
+
+    vqueue(CONTROL_DOWN, 0, 0, -1, 1, vnum(0), vnum(0), vnum(0));
+    assert(npending == 1);
+    controls_down = 1;
+    nlater = 1;
+    emittance_weather = 0x1234;
+
+    vnv_reset();
+
+    assert(nvhandlers[CONTROL_DOWN] == 1);
+    assert(atomic_load(&listeners) & (1u << CONTROL_DOWN));
+    assert(nvhandlers[STOP] == 1);
+    assert(vh[STOP][0].script == FORM_ID(stop_keep));
+    assert(atomic_load(&listeners) & (1u << STOP));
+    assert(fme_description_text(desc) &&
+           !strcmp((const char *)gp(fme_description_text(desc)), "persistent text"));
+    assert(ntimer_handlers == 1);
+    assert(npending == 0 && ntimers == 0 && controls_down == 0);
+    assert(nnodes == 1 && nodes[0].applied == 0);
+    assert(nlater == 0 && emittance_weather == 0);
+
+    // Clean up the test registrations.
+    memset(args_fixture, 0, sizeof args_fixture);
+    args_fixture[0].u = ctrl_script;
+    args_fixture[1].u = 0;
+    args_fixture[2].type = FME_PARAM_ABSENT;
+    c_control_down(&c, &r);
+    assert(nvhandlers[CONTROL_DOWN] == 0 && !(atomic_load(&listeners) & (1u << CONTROL_DOWN)));
+    memset(args_fixture, 0, sizeof args_fixture);
+    args_fixture[0].u = 0;
+    args_fixture[1].u = stop_keep;
+    args_fixture[2].u = 0;
+    args_fixture[3].u = 0;
+    c_stop_quest(&c, &r);
+    assert(nvhandlers[STOP] == 0 && !(atomic_load(&listeners) & (1u << STOP)));
+    memset(args_fixture, 0, sizeof args_fixture);
+    args_fixture[0].u = 0;
+    args_fixture[1].u = timer_owner;
+    args_fixture[2].type = FME_PARAM_STRING;
+    strcpy(args_fixture[2].s, "TestLoadTimer");
+    args_fixture[3].u = timer_owner;
+    c_timer_handler(&c, &r);
+    assert(ntimer_handlers == 0);
+    memset(args_fixture, 0, sizeof args_fixture);
+    args_fixture[0].u = desc_form;
+    args_fixture[1].type = FME_PARAM_STRING;
+    args_fixture[1].s[0] = 0;
+    for (int i = 2; i < 22; i++) args_fixture[i].type = FME_PARAM_ABSENT;
+    c_set_description(&c, &r);
+    assert(!fme_description_text(desc));
+    nnodes = 0;
+
+    // Transition-based reference counting for nested arrays.
+    uint32_t parent = fme_arr_new(ARR_ARRAY, 0xff), child = fme_arr_new(ARR_ARRAY, 0xff);
+    assert(parent && child && fme_arr(parent)->refs == 0 && fme_arr(child)->refs == 0);
+    fme_arr_retain(child);
+    assert(fme_arr(child)->refs == 1);
+    Val cv = {.type = V_ARR, .arr = child};
+    Val key = {.type = V_NUM, .n = 0};
+    assert(fme_arr_set(parent, &key, &cv));
+    assert(fme_arr(child)->refs == 2);
+    Val nv = {.type = V_NUM, .n = 5};
+    assert(fme_arr_set(parent, &key, &nv));
+    assert(fme_arr(child)->refs == 1);
+    fme_arr_push(parent, &cv);
+    assert(fme_arr(child)->refs == 2);
+    Val key1 = {.type = V_NUM, .n = 1};
+    assert(fme_arr_erase(parent, &key1));
+    assert(fme_arr(child)->refs == 1);
+    fme_arr_release(child);
+    assert(!fme_arr(child));
+    fme_arr_destroy(parent);
+    assert(!fme_arr(parent));
+
+    // Self-assignment never frees a live array.
+    uint32_t self = fme_arr_new(ARR_ARRAY, 0xff);
+    fme_arr_retain(self);
+    Val selfv = {.type = V_ARR, .arr = self};
+    Val sk = {.type = V_NUM, .n = 0};
+    assert(fme_arr_set(self, &sk, &selfv));
+    assert(fme_arr(self)->refs == 2);
+    assert(fme_arr_set(self, &sk, &selfv));
+    assert(fme_arr(self) && fme_arr(self)->refs == 2);
+    assert(fme_arr_erase(self, &sk));
+    assert(fme_arr(self) && fme_arr(self)->refs == 1);
+    fme_arr_release(self);
+    assert(!fme_arr(self));
+
+    // Destroyed slots are reused O(1) from free_hint.
+    uint32_t a = fme_arr_new(ARR_ARRAY, 0xff), b = fme_arr_new(ARR_ARRAY, 0xff);
+    assert(a && b && a != b);
+    fme_arr_destroy(a);
+    uint32_t reused = fme_arr_new(ARR_ARRAY, 0xff);
+    assert(reused == a);
+    fme_arr_destroy(b);
+    fme_arr_destroy(reused);
+
+    // Co-save loaded arrays are pinned at refs = -1 and never released by refcount.
+    uint32_t fme_arr_count(void);
+    Arr *fme_arr_put(uint32_t id, int kind, uint8_t mod);
+    uint32_t pinned_id = fme_arr_count() + 1;
+    Arr *pinned = fme_arr_put(pinned_id, ARR_ARRAY, 0xff);
+    assert(pinned && pinned->refs == -1);
+    fme_arr_retain(pinned_id);
+    fme_arr_release(pinned_id);
+    assert(fme_arr(pinned_id) == pinned);
+    fme_arr_destroy(pinned_id);
+    assert(!fme_arr(pinned_id));
+
+    // MenuMode 4 is JIP's title-screen test: Loading, Start and HUDMain must all be visible.
+    uint32_t visibility = 0x011f308fu;
+    for (uint32_t state = 0; state < 8; state++) {
+        wrs8(visibility + 0x3ecu, state & 1u);          // HUDMain
+        wrs8(visibility + 0x3efu, (state >> 1) & 1u);   // Loading
+        wrs8(visibility + 0x3f5u, (state >> 2) & 1u);   // Start
+        assert(fme_is_main_menu() == (state == 7));
+    }
+    wrs8(visibility + 0x3ecu, 0);
+    wrs8(visibility + 0x3efu, 0);
+    wrs8(visibility + 0x3f5u, 0);
+}
+
 void test_vnv_handlers(void) {
     test_vnv_phase1();
     test_render_fixes();
@@ -1225,5 +1427,6 @@ void test_vnv_handlers(void) {
     vnv_reset();
     test_vnv_phase2a();
     test_vnv_phase2b();
+    test_vnv_load_persistence_and_arrays();
     fx = old;
 }

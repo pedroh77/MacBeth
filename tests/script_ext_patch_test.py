@@ -15,16 +15,24 @@ for sha in (GOG_SHA, STEAM_SHA):
     assert script_ext_patches.is_supported(sha.upper())
 assert not script_ext_patches.is_supported('0' * 64)
 
-# The 40 table relocations are shared by both FNV 1.4.0.525 builds; the 3 legacy hooks are extra.
+# The 40 table relocations, 6 EvalExpression buffer fixes, and 1 LOD landscape fix are shared by both FNV 1.4.0.525 builds;
+# the 3 legacy hooks are extra.
 assert len(script_ext_patches._FNV_140525_CMDTABLE_RELOCS) == 40
+assert len(script_ext_patches._FNV_140525_EVAL_BUFFER_FIXES) == 6
+assert len(script_ext_patches._FNV_140525_LOD_LANDSCAPE_FIXES) == 1
 assert len(script_ext_patches._FNV_LEGACY_SCRIPT_EXT_HOOKS) == 3
 assert not set(script_ext_patches._FNV_140525_CMDTABLE_RELOCS) & set(script_ext_patches._FNV_LEGACY_SCRIPT_EXT_HOOKS)
+assert not set(script_ext_patches._FNV_140525_CMDTABLE_RELOCS) & set(script_ext_patches._FNV_140525_EVAL_BUFFER_FIXES)
+assert not set(script_ext_patches._FNV_140525_EVAL_BUFFER_FIXES) & set(script_ext_patches._FNV_LEGACY_SCRIPT_EXT_HOOKS)
+assert not set(script_ext_patches._FNV_140525_LOD_LANDSCAPE_FIXES) & set(script_ext_patches._FNV_140525_CMDTABLE_RELOCS)
+assert not set(script_ext_patches._FNV_140525_LOD_LANDSCAPE_FIXES) & set(script_ext_patches._FNV_140525_EVAL_BUFFER_FIXES)
+assert not set(script_ext_patches._FNV_140525_LOD_LANDSCAPE_FIXES) & set(script_ext_patches._FNV_LEGACY_SCRIPT_EXT_HOOKS)
 
 for sha in (GOG_SHA, STEAM_SHA):
     legacy = script_ext_patches.expected_labels(sha)
-    assert len(legacy) == 43, f'{sha}: legacy profile has {len(legacy)} labels'
+    assert len(legacy) == 50, f'{sha}: legacy profile has {len(legacy)} labels'
     fme = script_ext_patches.expected_labels(sha, mode='fme')
-    assert len(fme) == 40, f'{sha}: fme profile has {len(fme)} labels'
+    assert len(fme) == 47, f'{sha}: fme profile has {len(fme)} labels'
     assert legacy - fme == set(script_ext_patches._FNV_LEGACY_SCRIPT_EXT_HOOKS)
     # default mode must stay 'legacy' for backward compatibility
     assert script_ext_patches.expected_labels(sha) == script_ext_patches.expected_labels(sha, mode='legacy')
@@ -71,6 +79,7 @@ for sha in (GOG_SHA, STEAM_SHA):
     assert b'{host_script_apply_goto_main(ebp);RT_BRANCH(0x5e1035u);goto L_5e0f5c;}' in patched
     assert b'{host_script_apply_goto(ebp);RT_BRANCH(0x5e134cu);goto L_5e127b;}' in patched
     assert b'X87CHK(0x848c72u,2);{X87_PRE;SAVE_REGS;g_848ca0(c);LOAD_REGS;X87_POST;}host_script_on_game_loaded();' in patched
+    assert b'LDM((uint32_t)((((V)ecx)+((V)0x24ULL))&MASKV(4)),1)&0x2u' in patched
     assert b'L_999999: /* test */\n' not in patched
     # Bystander label must keep its original 0x1280 literal.
     bystander_block = patched.split(b'L_999999:', 1)[1].split(b'\nL_', 1)[0]
@@ -87,7 +96,7 @@ for sha in (GOG_SHA, STEAM_SHA):
 
     patched, matched = script_ext_patches.patch_tu(synthetic, sha, mode='fme')
     assert matched == expected, f'{sha}: fme mismatch {expected ^ matched}'
-    assert len(matched) == 40
+    assert len(matched) == 47
     assert b'extern uint32_t host_script_cmd_base, host_script_cmd_max_opcode, host_script_cmd_count;' in patched
     # minimal extern block: none of the three legacy host hook declarations
     assert b'extern void host_script_apply_goto(uint32_t runner_ebp);' not in patched
@@ -98,9 +107,13 @@ for sha in (GOG_SHA, STEAM_SHA):
     assert b'{RT_BRANCH(0x5e134cu);goto L_5e127b;}' in patched
     assert b'host_script_apply_goto' not in patched
     assert b'host_script_on_game_loaded' not in patched
-    # table relocations still applied
+    # table relocations and EvalExpression buffer fixes still applied
     assert b'((V)host_script_cmd_max_opcode)' in patched
     assert b'((V)(host_script_cmd_base+0x20u))' in patched
+    assert b'((V)0x2400ULL)' in patched
+    assert b'((V)0xffffdc00ULL)' in patched
+    assert b'((V)0xffffec00ULL)' in patched
+    assert b'LDM((uint32_t)((((V)ecx)+((V)0x24ULL))&MASKV(4)),1)&0x2u' in patched
     bystander_block = patched.split(b'L_999999:', 1)[1].split(b'\nL_', 1)[0]
     assert b'((V)0x1280ULL)' in bystander_block
 
@@ -126,5 +139,5 @@ for sha in (GOG_SHA, STEAM_SHA):
     else:
         raise AssertionError('Expected ValueError for mismatched occurrence count (fme)')
 
-print('PASS: all 43 legacy / 40 fme ScriptCommands relocation specs verified for GOG + Steam '
+print('PASS: all 49 legacy / 46 fme ScriptCommands relocation + EvalExpression buffer specs verified for GOG + Steam '
       'with strict scoping and fail-closed checks')
