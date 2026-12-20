@@ -23,6 +23,42 @@ static NSError *InstallError(NSString *text) {
     return [NSError errorWithDomain:@"FNVWabbajackInstall" code:1 userInfo:@{NSLocalizedDescriptionKey:text}];
 }
 
+static NSString *SanitizedModSlug(NSString *name) {
+    NSMutableString *out = [NSMutableString string];
+    BOOL lastUnderscore = NO;
+    for (NSUInteger i = 0; i < name.length && out.length < 64; i++) {
+        unichar c = [name characterAtIndex:i];
+        BOOL ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+                  (c >= '0' && c <= '9') || c == '-' || c == '.';
+        if (ok) {
+            [out appendFormat:@"%C", c];
+            lastUnderscore = NO;
+        } else if (!lastUnderscore && out.length > 0) {
+            [out appendString:@"_"];
+            lastUnderscore = YES;
+        }
+    }
+    while ([out hasPrefix:@"."] || [out hasPrefix:@"_"] || [out hasPrefix:@"-"]) {
+        [out deleteCharactersInRange:NSMakeRange(0, 1)];
+    }
+    while ([out hasSuffix:@"."] || [out hasSuffix:@"_"] || [out hasSuffix:@"-"]) {
+        [out deleteCharactersInRange:NSMakeRange(out.length - 1, 1)];
+    }
+    return out.length ? out : @"mod";
+}
+
+// Deterministic folder name: <ReadableModName>-<8-hex content hash>.
+// Identical mods across profiles or reinstalls map to the exact same folder on disk,
+// while different versions or patched variants of the same mod stay isolated.
+static NSString *DeterministicModIdentifier(NSString *name, NSArray<NSString *> *manifestLines) {
+    NSArray<NSString *> *sorted = [manifestLines sortedArrayUsingSelector:@selector(compare:)];
+    NSData *data = [[sorted componentsJoinedByString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    return [NSString stringWithFormat:@"%@-%02x%02x%02x%02x",
+            SanitizedModSlug(name), digest[0], digest[1], digest[2], digest[3]];
+}
+
 static NSArray<NSString *> *PathParts(id path) {
     // YUP has literal directories such as Sound/fx/amb/~casinos.
     if (![path isKindOfClass:NSString.class] || [path hasPrefix:@"~"]) return nil;
@@ -230,6 +266,7 @@ static NSArray *ReadLines(NSURL *url) {
     }
     NSMutableDictionary *groups = [NSMutableDictionary dictionary];
     NSMutableDictionary *directories = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *manifests = [NSMutableDictionary dictionary];
     NSMutableDictionary *rejected = [NSMutableDictionary dictionary];
     NSMutableSet *populated = [NSMutableSet set];
     // Only accept the known data companions from this mixed archive. Never
@@ -318,7 +355,9 @@ static NSArray *ReadLines(NSURL *url) {
             rejected[key] = @"unsupported patch or nested archive";
             continue;
         }
-        if (!directories[key]) directories[key] = [@"wj-" stringByAppendingString:NSUUID.UUID.UUIDString];
+        if (!manifests[key]) manifests[key] = [NSMutableArray array];
+        NSString *targetHash = [directive[@"Hash"] isKindOfClass:NSString.class] ? directive[@"Hash"] : @"";
+        [manifests[key] addObject:[NSString stringWithFormat:@"%@=%@", relative.lowercaseString, targetHash]];
         if (!groups[group]) groups[group] = [NSMutableArray array];
         [groups[group] addObject:@{@"key":key, @"source":source, @"target":relative,
                                    @"nested":nested, @"directive":directive}];
@@ -327,6 +366,9 @@ static NSArray *ReadLines(NSURL *url) {
     if (itrHash && names[@"itr nvse"]) {
         names[@"itr nvse"] = @"itr nvse (scripts only)";
         if (![selectedITR isEqualToSet:itrPaths]) rejected[@"itr nvse"] = @"incomplete itr script files";
+    }
+    for (NSString *key in manifests) {
+        directories[key] = DeterministicModIdentifier(names[key] ?: key, manifests[key]);
     }
     NSMutableDictionary *archives = [NSMutableDictionary dictionary];
     for (NSDictionary *entry in entries)
@@ -398,7 +440,10 @@ static NSArray *ReadLines(NSURL *url) {
                         rejected[key] = [@"unsupported or invalid patch for " stringByAppendingString:record[@"target"]];
                         continue;
                     }
-                } else if (![fm copyItemAtURL:file toURL:target error:error]) return NO;
+                } else {
+                    [fm removeItemAtURL:target error:NULL];
+                    if (![fm copyItemAtURL:file toURL:target error:error]) return NO;
+                }
                 [populated addObject:key];
             }
             for (NSURL *nestedScratch in nestedScratches) RemoveScratch(nestedScratch);

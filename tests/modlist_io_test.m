@@ -1026,10 +1026,16 @@ static void FNVTestWabbajackProfile(void) {
     FNVCheck([skipped containsString:@"logs memory faults"], @"review describes native coverage for skipped DLLs");
     for (NSString *feature in @[@"weapon HUD timer", @"VATS targets", @"muzzle flash light", @"sky colors", @"depth of field", @"ActorCause lists", @"viewmodel position", @"system zlib", @"alpha blending"])
         FNVCheck([skipped containsString:feature], [@"review describes " stringByAppendingString:feature]);
-    NSURL *low = [plan.root URLByAppendingPathComponent:plan.mods.firstObject[@"id"]];
+    NSString *lowId = plan.mods.firstObject[@"id"];
+    FNVCheck([lowId hasPrefix:@"Low-"], @"Wabbajack mod folder ID starts with a readable mod name");
+    NSURL *low = [plan.root URLByAppendingPathComponent:lowId];
     FNVCheck([NSFileManager.defaultManager fileExistsAtPath:
               [low URLByAppendingPathComponent:@"Sound/fx/amb/~casinos/sample.wav"].path],
              @"literal tilde in nested YUP paths is preserved");
+    FNVWabbajackInstall *repeatPlan = [FNVWabbajackInstall openList:list error:NULL];
+    FNVCheck([repeatPlan prepareProfile:@"Test" entries:@[itr] progress:[NSProgress progressWithTotalUnitCount:1] error:NULL] &&
+             [[repeatPlan.mods valueForKey:@"id"] isEqual:[plan.mods valueForKey:@"id"]],
+             @"identical Wabbajack mods produce deterministic folder IDs for cross-profile reuse");
     FNVCheck(plan && ![NSFileManager.defaultManager fileExistsAtPath:
         [plan.root.path stringByAppendingPathComponent:@"outside.dds"]], @"rejects traversal in a directive");
     NSString *scratch;

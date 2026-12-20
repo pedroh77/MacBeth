@@ -4434,16 +4434,23 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
     FNVWritePluginNamesToFile(pluginPath, plugins);
     if (!FNVFileExists(pluginPath)) return NO;
 
-    // All identifiers belong to this installation. Publish its profile last, and undo only
-    // the directories we moved if a disk error or concurrent profile creation intervenes.
+    // Reuse any already-installed mod folder with the exact same deterministic identifier
+    // (same mod name + identical verified file hashes) instead of duplicating it on disk.
+    // Publish the profile last, and undo only newly moved directories if an error intervenes.
     NSMutableArray *moved = [NSMutableArray array];
+    BOOL moveOk = YES;
     for (NSDictionary *record in plan.mods) {
-        NSString *destination = [self.modsDir stringByAppendingPathComponent:record[@"id"]];
-        NSString *source = [plan.root.path stringByAppendingPathComponent:record[@"id"]];
-        if (![fm moveItemAtPath:source toPath:destination error:error]) break;
+        NSString *modId = record[@"id"];
+        NSString *destination = [self.modsDir stringByAppendingPathComponent:modId];
+        if (FNVIsDirectory(destination)) continue;
+        NSString *source = [plan.root.path stringByAppendingPathComponent:modId];
+        if (![fm moveItemAtPath:source toPath:destination error:error]) {
+            moveOk = NO;
+            break;
+        }
         [moved addObject:destination];
     }
-    if (moved.count == mods.count &&
+    if (moveOk &&
         [fm moveItemAtPath:staged toPath:FNVProfileDir(self.storageRoot,profile) error:error]) return YES;
     for (NSString *path in moved) [fm removeItemAtPath:path error:NULL];
     return NO;
