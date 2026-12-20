@@ -2319,24 +2319,36 @@ TRANS_WORK="$CACHE_ROOT/translate-$SHORT_SHA"
 GEN_DIR="$TRANS_WORK/generated"
 mkdir -p "$TRANS_WORK"
 
-# Ensure the FNV-Mac-Extension git submodule is populated when building Fallout: New Vegas
-# with FME enabled, so plain `git clone ... && ./quick-install.sh` (without --recurse-submodules)
-# keeps working out of the box.
-if [ "$GAME_ID" = fnv ] && [ "$LEGACY_SCRIPT_EXT" = no ] && [ ! -f "$SCRIPT_DIR/upstream/fme/fme.c" ]; then
-	if [ -e "$SCRIPT_DIR/.git" ]; then
-		if ! run_logged_task "Initializing FNV-Mac-Extension submodule (upstream/fme)" "$TMP/submodule.log" \
-			git -C "$SCRIPT_DIR" submodule update --init --depth 1 upstream/fme; then
-			run_logged_task "Initializing FNV-Mac-Extension submodule (full fetch)" "$TMP/submodule.log" \
-				git -C "$SCRIPT_DIR" submodule update --init upstream/fme \
-				|| die "Failed to initialize the FNV-Mac-Extension submodule (upstream/fme)." \
-					"Run: git -C \"$SCRIPT_DIR\" submodule update --init upstream/fme" \
-					"Or pass --legacy-script-ext to build without FNV-Mac-Extension."
+# Ensure the FNV-Mac-Extension git submodule is populated and matches the commit
+# pinned by this checkout when building Fallout: New Vegas with FME enabled, so
+# plain `git clone` / `git pull` (without --recurse-submodules) keeps working.
+if [ "$GAME_ID" = fnv ] && [ "$LEGACY_SCRIPT_EXT" = no ]; then
+	FME_NEEDS_SUBMODULE_SYNC=no
+	if [ ! -f "$SCRIPT_DIR/upstream/fme/fme.c" ]; then
+		FME_NEEDS_SUBMODULE_SYNC=yes
+	elif [ -e "$SCRIPT_DIR/.git" ]; then
+		case "$(git -C "$SCRIPT_DIR" submodule status -- upstream/fme 2>/dev/null || true)" in
+			-*|+*) FME_NEEDS_SUBMODULE_SYNC=yes ;;
+		esac
+	fi
+	if [ "$FME_NEEDS_SUBMODULE_SYNC" = yes ]; then
+		if [ -e "$SCRIPT_DIR/.git" ]; then
+			FME_SUBMODULE_LABEL="Initializing FNV-Mac-Extension submodule (upstream/fme)"
+			[ -f "$SCRIPT_DIR/upstream/fme/fme.c" ] && FME_SUBMODULE_LABEL="Updating FNV-Mac-Extension submodule (upstream/fme)"
+			if ! run_logged_task "$FME_SUBMODULE_LABEL" "$TMP/submodule.log" \
+				git -C "$SCRIPT_DIR" submodule update --init --depth 1 upstream/fme; then
+				run_logged_task "Updating FNV-Mac-Extension submodule (full fetch)" "$TMP/submodule.log" \
+					git -C "$SCRIPT_DIR" submodule update --init upstream/fme \
+					|| die "Failed to update the FNV-Mac-Extension submodule (upstream/fme)." \
+						"Run: git -C \"$SCRIPT_DIR\" submodule update --init upstream/fme" \
+						"Or pass --legacy-script-ext to build without FNV-Mac-Extension."
+			fi
+		else
+			die "FNV-Mac-Extension sources (upstream/fme) are missing." \
+				"GitHub ZIP downloads do not include git submodules. Clone via git instead:" \
+				"  git clone --recurse-submodules https://github.com/pedroh77/MacBeth.git" \
+				"Or pass --legacy-script-ext to build without FNV-Mac-Extension."
 		fi
-	else
-		die "FNV-Mac-Extension sources (upstream/fme) are missing." \
-			"GitHub ZIP downloads do not include git submodules. Clone via git instead:" \
-			"  git clone --recurse-submodules https://github.com/pedroh77/MacBeth.git" \
-			"Or pass --legacy-script-ext to build without FNV-Mac-Extension."
 	fi
 fi
 
