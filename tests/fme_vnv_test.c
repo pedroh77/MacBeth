@@ -1179,6 +1179,102 @@ static void test_vnv_load_persistence_and_arrays(void) {
     wrs8(visibility + 0x3f5u, 0);
 }
 
+static void test_knvse_blend_lockpick_and_single_time(void) {
+    extern void fme_knvse_blend_attach(uint32_t b, uint32_t interp, uint32_t seq);
+    extern int fme_knvse_blend_detach(uint32_t b, uint32_t idx);
+    extern void fme_knvse_blend_update(uint32_t b);
+    extern void fme_knvse_blend_smooth(uint32_t b, float time);
+    extern void fme_knvse_seq_destroy(uint32_t seq);
+
+    // Test 1: Plain NiControllerSequence (0x01096584, e.g. LockInterface01.NIF)
+    // must not be kept fading or smoothed by bBlendSmoothing.
+    uint32_t b1 = fixture_alloc(0x40), items1 = fixture_alloc(0x40);
+    uint32_t seq_fwd = fixture_alloc(0x80), seq_bwd = fixture_alloc(0x80);
+    uint32_t arr_fwd = fixture_alloc(0x20), arr_bwd = fixture_alloc(0x20);
+    uint32_t interp1 = fixture_alloc(0x20), interp2 = fixture_alloc(0x20);
+    wrs32(b1, 0x0109750cu);
+    wrs8(b1 + 0xd, 2);
+    wrs8(b1 + 0xe, 1);
+    wrs8(b1 + 0xf, 0);
+    wrs32(b1 + 0x14, items1);
+    wrs32(seq_fwd, 0x01096584u);
+    wrs32(seq_fwd + 0x10, 1);
+    wrs32(seq_fwd + 0x14, arr_fwd);
+    wrs32(arr_fwd, interp1);
+    wrs32(seq_bwd, 0x01096584u);
+    wrs32(seq_bwd + 0x10, 1);
+    wrs32(seq_bwd + 0x14, arr_bwd);
+    wrs32(arr_bwd, interp2);
+
+    uint32_t it0 = items1, it1 = items1 + 0x18u;
+    wrs32(it0, interp1);
+    wrsf(it0 + 4, 1.0f);
+    wrsf(it0 + 8, 1.0f);
+    wrs8(it0 + 0xc, 0);
+    fme_knvse_blend_attach(b1, interp1, seq_fwd);
+    fme_knvse_blend_update(b1);
+    assert(fme_knvse_blend_detach(b1, 0) == 0);
+
+    wrs8(b1 + 0xe, 2);
+    wrs32(it1, interp2);
+    wrsf(it1 + 4, 1.0f);
+    wrsf(it1 + 8, 0.7f);
+    wrs8(it1 + 0xc, 0);
+    wrsf(it0 + 8, 0.3f);
+    fme_knvse_blend_attach(b1, interp2, seq_bwd);
+    fme_knvse_blend_smooth(b1, 0.0f);
+    assert(fabsf(rdsf(it0 + 8) - 0.3f) < 1e-6f);
+    assert(fabsf(rdsf(it1 + 8) - 0.7f) < 1e-6f);
+    fme_knvse_seq_destroy(seq_fwd);
+    fme_knvse_seq_destroy(seq_bwd);
+
+    // Test 2: Actor BSAnimGroupSequence (0x0101de3c) syncs m_fSingleTime on detach
+    // and decays a fading item even when time stays constant at 0.0f.
+    uint32_t b2 = fixture_alloc(0x40), items2 = fixture_alloc(0x40);
+    uint32_t aseq1 = fixture_alloc(0x80), aseq2 = fixture_alloc(0x80);
+    uint32_t aarr1 = fixture_alloc(0x20), aarr2 = fixture_alloc(0x20);
+    uint32_t ainterp1 = fixture_alloc(0x20), ainterp2 = fixture_alloc(0x20);
+    wrs32(b2, 0x0109750cu);
+    wrs8(b2 + 0xd, 2);
+    wrs8(b2 + 0xe, 1);
+    wrs8(b2 + 0xf, 0);
+    wrs32(b2 + 0x14, items2);
+    wrsf(b2 + 0x20, 1.333f);
+    wrs32(aseq1, 0x0101de3cu);
+    wrs32(aseq1 + 0x10, 1);
+    wrs32(aseq1 + 0x14, aarr1);
+    wrs32(aarr1, ainterp1);
+    wrs32(aseq2, 0x0101de3cu);
+    wrs32(aseq2 + 0x10, 1);
+    wrs32(aseq2 + 0x14, aarr2);
+    wrs32(aarr2, ainterp2);
+
+    uint32_t ait0 = items2, ait1 = items2 + 0x18u;
+    wrs32(ait0, ainterp1);
+    wrsf(ait0 + 4, 1.0f);
+    wrsf(ait0 + 8, 1.0f);
+    wrs8(ait0 + 0xc, 0);
+    wrsf(ait0 + 0x14, 0.2f);
+    fme_knvse_blend_attach(b2, ainterp1, aseq1);
+    fme_knvse_blend_update(b2);
+    assert(fme_knvse_blend_detach(b2, 0) == 1);
+    assert(rds8(ait0 + 0xc) == 0x80u);
+    assert(fabsf(rdsf(ait0 + 0x14) - 1.333f) < 1e-6f);
+
+    wrs8(b2 + 0xe, 2);
+    wrs32(ait1, ainterp2);
+    wrsf(ait1 + 4, 1.0f);
+    wrs8(ait1 + 0xc, 0);
+    fme_knvse_blend_attach(b2, ainterp2, aseq2);
+    for (int i = 0; i < 60; i++) {
+        wrsf(ait0 + 8, 0.0f);
+        wrsf(ait1 + 8, 1.0f);
+        fme_knvse_blend_smooth(b2, 0.0f);
+    }
+    assert(rdsf(ait0 + 8) < 0.01f);
+    fme_knvse_seq_destroy(aseq1);
+    fme_knvse_seq_destroy(aseq2);
+}
 void test_vnv_handlers(void) {
     test_vnv_phase1();
     test_render_fixes();
@@ -1501,5 +1597,6 @@ void test_vnv_handlers(void) {
     test_vnv_phase2a();
     test_vnv_phase2b();
     test_vnv_load_persistence_and_arrays();
+    test_knvse_blend_lockpick_and_single_time();
     fx = old;
 }
