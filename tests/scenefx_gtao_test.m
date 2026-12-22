@@ -16,6 +16,8 @@
 #include "scene_camera.h"
 
 static MacBethSunState g_test_sun;
+static int reverse_z;
+int fme_render_depth_reversed(void) { return reverse_z; }
 
 int macbeth_scene_sun_get(MacBethSunState *out) {
     if (!out) return 0;
@@ -234,6 +236,23 @@ int main(void) {
         ginfo.height = GH;
         FNVSceneFXConfig gcfg;
         memset(&gcfg, 0, sizeof gcfg);
+        // The depth debug view marks the sky cyan and encodes distance in RGB.
+        // The same geometry must produce the same image under either projection.
+        gcfg.debug_mode = 2;
+        fnv_graphics_set_scene_fx(&gcfg);
+        fnv_scene_fx_reset();
+        run_gtao_4k(dev, queue, gdepth, GW, GH, &ginfo, gout);
+        assert(gout[0] > 240 && gout[1] > 240 && gout[2] < 10);
+        size_t ground = (size_t)(GH * 3u / 4u) * GW * 4u;
+        assert(gout[ground + 2] > 50 && gout[ground + 2] < 230);
+        reverse_z = 1;
+        for (size_t i = 0; i < (size_t)GW * GH; ++i) depth[i] = 1.0f - gdepth[i];
+        run_gtao_4k(dev, queue, depth, GW, GH, &ginfo, out);
+        for (size_t i = 0; i < (size_t)GW * GH * 4; ++i)
+            assert(abs((int)out[i] - (int)gout[i]) <= 1);
+        reverse_z = 0;
+        puts("PASS: SceneFX depth and sky mask match with Reverse-Z");
+
         gcfg.godrays = 1;
         gcfg.debug_mode = 3; // Phase 3 debug buffer: god rays + contact shadows directly
         fnv_graphics_set_scene_fx(&gcfg);

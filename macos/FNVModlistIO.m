@@ -330,6 +330,81 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
     return json;
 }
 
+#pragma mark - FalloutNV mixed-mod data companion rules
+
+NSArray<NSString *> *FNVWabbajackPathParts(id path) {
+    // YUP has literal directories such as Sound/fx/amb/~casinos.
+    if (![path isKindOfClass:NSString.class] || [path hasPrefix:@"~"]) return nil;
+    NSArray *parts = [[path stringByReplacingOccurrencesOfString:@"\\" withString:@"/"]
+                      componentsSeparatedByString:@"/"];
+    for (NSString *part in parts) {
+        if (!part.length || [part isEqual:@"."] || [part isEqual:@".."] ||
+            [part containsString:@":"] ||
+            [part rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) return nil;
+    }
+    return parts;
+}
+
+// Single source of truth for the known Viva New Vegas mixed mods. All paths are relative to
+// mods/<folder>/ and lowercase; matching is case-insensitive with either slash style.
+static NSDictionary<NSString *, NSArray<NSString *> *> *FNVMLDataCompanionExactPaths(void) {
+    static NSDictionary<NSString *, NSArray<NSString *> *> *rules;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        rules = @{
+            @"johnnyguitar nvse": @[@"nvse/plugins/johnnyguitar.ini"],
+            @"knvse": @[@"nvse/plugins/knvse.ini"],
+            @"hnvse": @[@"nvse/plugins/hnvse.ini"],
+            @"improved console": @[@"nvse/plugins/improved_console.ini"],
+            @"fallout alpha rendering tweaks": @[@"nvse/plugins/fart.ini"],
+            @"high res local maps": @[@"nvse/plugins/highreslocalmaps.ini"],
+            @"moonlightnvse": @[@"nvse/plugins/moonlightnvse.ini"],
+            @"diamovenvse patched": @[@"nvse/plugins/diamovenvse.ini"],
+            @"cloud upgrade": @[@"nvse/plugins/cloudupgrade.ini"],
+            @"jip ln nvse plugin": @[@"nvse/plugins/textinput/texteditmenu.xml"],
+            @"engine optimizations": @[@"nvse/plugins/tweaks/menuconfig/inlinevanillafunctions.json"],
+            @"better caravan": @[
+                @"nvse/plugins/bettercaravan.ini",
+                @"menus/prefabs/lstewieal/caravancardhelpdescription.xml"
+            ],
+            @"cell offset generator - nvse": @[@"menus/prefabs/offsetgen/progressmeter.xml"],
+            @"third person aim fix nvse": @[@"config/thirdpersonaimfix.ini"],
+            @"uio - user interface organizer": @[@"uio/settings.ini", @"uio/supported.txt"],
+            @"stewie tweaks": @[
+                @"nvse/plugins/tweaks/menuconfig/alltweaks.json",
+                @"nvse/plugins/stewie tweaks readme.txt"
+            ],
+        };
+    });
+    return rules;
+}
+
+static NSSet<NSString *> *FNVMLDataCompanionShaderFolders(void) {
+    static NSSet<NSString *> *folders;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        folders = [NSSet setWithArray:@[
+            @"depth resolve - nvse", @"lod flicker fix - nvse",
+            @"vanilla plus terrain", @"vanilla plus particles"
+        ]];
+    });
+    return folders;
+}
+
+static BOOL FNVMLDataCompanion(NSString *folder, NSString *relative) {
+    if ([FNVMLDataCompanionExactPaths()[folder] containsObject:relative]) return YES;
+    NSString *ext = relative.pathExtension;
+    if ([folder isEqual:@"stewie tweaks"]) {
+        if ([relative hasPrefix:@"menus/"] && [ext isEqual:@"xml"]) return YES;
+        if ([relative hasPrefix:@"textures/"] && [ext isEqual:@"dds"]) return YES;
+        return [relative.stringByDeletingLastPathComponent isEqual:@"textures/fonts"] &&
+               ([ext isEqual:@"tex"] || [ext isEqual:@"fnt"]);
+    }
+    return [FNVMLDataCompanionShaderFolders() containsObject:folder] &&
+           [relative.stringByDeletingLastPathComponent isEqual:@"shaders/loose"] &&
+           ([ext isEqual:@"vso"] || [ext isEqual:@"pso"]);
+}
+
 #pragma mark - IO
 
 @interface FNVModlistIO (FNVModlistPrivate)
@@ -344,6 +419,33 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
 @end
 
 @implementation FNVModlistIO
+
+// Index the selected destinations before inspecting archive hashes or staging a
+// profile. A DLL may follow its data files or come from another archive.
++ (NSDictionary<NSString *, NSSet<NSString *> *> *)falloutNVDataFilesForDirectives:(NSArray *)directives {
+    NSMutableSet *dllFolders = [NSMutableSet set];
+    NSMutableDictionary<NSString *, NSMutableSet<NSString *> *> *files = [NSMutableDictionary dictionary];
+    for (id raw in directives) {
+        NSArray<NSString *> *parts = FNVWabbajackPathParts(FNVMLDictionary(raw)[@"To"]);
+        if (parts.count < 3 || ![parts[0].lowercaseString isEqual:@"mods"]) continue;
+        NSString *folder = parts[1].lowercaseString;
+        if (!FNVMLDataCompanionExactPaths()[folder] && ![FNVMLDataCompanionShaderFolders() containsObject:folder])
+            continue;
+        if ([parts.lastObject.pathExtension.lowercaseString isEqual:@"dll"]) {
+            [dllFolders addObject:folder];
+            continue;
+        }
+        NSString *relative = [[parts subarrayWithRange:NSMakeRange(2, parts.count - 2)]
+                              componentsJoinedByString:@"/"].lowercaseString;
+        if (!FNVMLDataCompanion(folder, relative)) continue;
+        if (!files[folder]) files[folder] = [NSMutableSet set];
+        [files[folder] addObject:relative];
+    }
+    NSMutableDictionary *mixed = [NSMutableDictionary dictionary];
+    for (NSString *folder in dllFolders)
+        if (files[folder]) mixed[folder] = files[folder];
+    return mixed;
+}
 
 #pragma mark SHA-256
 
@@ -660,9 +762,13 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
     NSMutableSet *settings = [NSMutableSet set], *other = [NSMutableSet set];
     NSMutableSet *deltaSources = [NSMutableSet set];
     NSMutableSet *itrSources = [NSMutableSet set];
+    NSMutableSet<NSString *> *dataOnlySources = [NSMutableSet set];
+    NSArray *directives = FNVMLArray(FNVMLValueIgnoringCase(json, @"Directives")) ?: @[];
+    NSDictionary<NSString *, NSSet<NSString *> *> *mixed = [gameDir isEqual:@"FalloutNV"] ?
+        [self falloutNVDataFilesForDirectives:directives] : nil;
     NSInteger patchDirectives = 0;
 
-    for (id rawDirective in FNVMLArray(FNVMLValueIgnoringCase(json, @"Directives")) ?: @[]) {
+    for (id rawDirective in directives) {
         NSDictionary *directive = FNVMLDictionary(rawDirective);
         if (!directive) continue;
         NSString *type = FNVMLString(FNVMLValueIgnoringCase(directive, @"$type"), @"");
@@ -678,6 +784,14 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
             BOOL config = [to.lowercaseString hasPrefix:@"mods/"] &&
                 [@[@"ini", @"json", @"toml", @"cfg"] containsObject:to.pathExtension.lowercaseString];
             [(config ? settings : other) addObject:hash];
+        }
+        if (mixed.count && hash.length && ([type isEqual:@"FromArchive"] || [type isEqual:@"PatchedFromArchive"])) {
+            NSArray<NSString *> *parts = [to.lowercaseString componentsSeparatedByString:@"/"];
+            if (parts.count >= 3 && [parts[0] isEqual:@"mods"] && mixed[parts[1]]) {
+                NSString *relative = [[parts subarrayWithRange:NSMakeRange(2, parts.count - 2)]
+                                      componentsJoinedByString:@"/"];
+                if ([mixed[parts[1]] containsObject:relative]) [dataOnlySources addObject:hash];
+            }
         }
         if (![type containsString:@"PatchedFromArchive"]) continue;
         patchDirectives++;
@@ -714,6 +828,7 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
         item.wabbajackHash = FNVMLString(FNVMLValueIgnoringCase(archive, @"Hash"), @"");
         item.settingsOnly = [settings containsObject:item.wabbajackHash] && ![other containsObject:item.wabbajackHash];
         item.itrScripts = [itrSources containsObject:item.wabbajackHash];
+        item.dataOnly = [dataOnlySources containsObject:item.wabbajackHash];
         item.hasBinaryPatch = [deltaSources containsObject:item.wabbajackHash];
         id size = FNVMLValueIgnoringCase(archive, @"Size");
         item.archiveSize = [size isKindOfClass:NSNumber.class] ? [size longLongValue] : -1;
@@ -765,7 +880,10 @@ static id FNVMLJSONObjectAtPath(NSString *path, NSError **outError) {
                                                       archiveName:item.archiveName
                                                            reason:&reason];
         item.compatReason = reason ?: @"";
-        if (item.settingsOnly) {
+        if (item.dataOnly && item.compatibility != FNVModCompatWarningPatchOrTool) {
+            item.compatibility = FNVModCompatCompatible;
+            item.compatReason = @"Imports selected data files. Windows DLLs are skipped and some features may be unavailable.";
+        } else if (item.settingsOnly) {
             item.compatibility = FNVModCompatCompatible;
             item.compatReason = @"Only configuration files are selected. Related native features may differ.";
         }

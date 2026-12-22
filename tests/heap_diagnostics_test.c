@@ -51,6 +51,26 @@ int main(int argc,char **argv){
         uint32_t huge=gmalloc_uninit(9<<20);assert(huge);memset(MEM+huge,0x5a,9<<20);gfree(huge);
         uint32_t huge2=gmalloc_uninit(9<<20);assert(huge2==huge);assert(MEM[huge2]=='Z');gfree(huge2);
         puts("PASS: gmalloc_uninit leaves recycled bytes alone, gmalloc still zeroes");return 0;
+    }else if(!strcmp(argv[1],"foreign-free")){
+        // Production allocator: pointers below the gheap range (game FormHeap) or unaligned must be
+        // ignored by free/size/realloc instead of being linked onto a freelist.
+        P32(0x0307096c,0x5a5a5a5au);
+        P32(0x03070974,0x40cd83f0u);
+        P32(0x03070978,1u);
+        gfree(0x03070984u);
+        gfree(0x03070980u);
+        gfree(0x40000008u);
+        assert(gsize(0x03070984u)==0);
+        uint32_t moved=grealloc(0x03070984u,16);
+        assert(moved>=HEAP_LO+HDR);
+        assert(G32(0x03070974)==0x40cd83f0u);
+        for(int i=0;i<16;i++){
+            uint32_t p=gmalloc(8);
+            assert(p>=HEAP_LO+HDR);
+            assert(G32(0x03070974)==0x40cd83f0u);
+        }
+        assert(G32(0x03070978)==1u);
+        puts("PASS: production allocator ignores foreign and unaligned frees");return 0;
     }else return 2;
     fputs("Expected heap corruption was not stopped\n",stderr);return 1;
 }

@@ -155,15 +155,110 @@ def verify(log):
     print('Health', health, 'item counts', ammo)
 
 
+def render(extended):
+    """Replay a disposable Goodsprings save, then enter the saloon."""
+    # Base can queue DLC messages several seconds after a new game.
+    dismiss = ['@t ClickMenuButton "MessageMenu/MM_Button"', '@wait 35']
+    return [
+        '@keydown 57', '@wait 5', '@keyup 57', '@wait 90', 'load GPStart', '@wait 100',
+        *(dismiss * (0 if extended else 32)),
+        '@t GetActiveMenuMode', 'player.getav health', 'player.getpos x', 'player.getpos y',
+        'player.getpos z', 'player.getangle z', 'player.getangle x', '@wait 120', '@shot',
+        '@wait 100', 'player.setangle z 180', '@wait 120', '@shot',
+        '@wait 100', 'player.setangle z 270', '@wait 100', '@shot',
+        '@wait 100', 'player.moveto 0010618E', '@wait 150',
+        # Some COC markers face the wall. Use the open floor near Sunny's
+        # starting position and verify the player remains inside the room.
+        'player.getpos z', 'player.setpos x -195', 'player.setpos y -460',
+        'player.setpos z 3462', 'player.setangle z 270', 'player.setangle x 0',
+        '@wait 160', 'player.getpos z', '@shot',
+        '@wait 260', '@t GetActiveMenuMode',
+    ]
+
+
+def verify_render(log, extended, reverse_z):
+    """Check the replay and shader trace. Inspect the recorded frames separately."""
+    # A headless launch can mount all mod folders while still using a vanilla
+    # plugins.txt. Verify both the VFS order and the files actually read by FME.
+    profile = 'Viva New Vegas Extended' if extended else 'Viva New Vegas'
+    count = 43 if extended else 22
+    active = re.findall(r'\[modmgr\] game=FalloutNV profile=(.*?) mods=\d+ plugins=(\d+)', log)
+    scanned = re.findall(r'source scripts: \d+ editor IDs from (\d+) plugins', log)
+    if active != [(profile, str(count))] or str(count) not in scanned:
+        raise SystemExit(f'Expected {profile} with {count} plugins. Active {active}, scanned {scanned}')
+    for marker in ('autorun: load GPStart -> ran', 'GetActorValue: Health >>',
+                   'autorun: player.setangle z 180 -> ran', 'autorun: player.setangle z 270 -> ran',
+                   'autorun: player.moveto 0010618E -> ran'):
+        if marker not in log:
+            raise SystemExit(f'Missing render replay step {marker}')
+    menus = re.findall(r'T GetActiveMenuMode = (\d+)', log)
+    if log.count('autorun: screenshot requested') < 4 or len(menus) < 2 or menus[0] != '0':
+        raise SystemExit('Incomplete render replay or blocked exterior')
+    if menus[-1] != '0':
+        raise SystemExit(f'Interior interrupted by menu {menus[-1]}. Inspect the recording.')
+    interior = log.split('autorun: player.moveto 0010618E -> ran')[-1]
+    heights = re.findall(r'GetPos: Z >> ([-.0-9]+)', interior)
+    if not heights or not 3450 <= float(heights[-1]) <= 3500:
+        raise SystemExit('Missing or out-of-room saloon position. Inspect the transition.')
+    phase3 = re.search(
+        r'native phase3: shader loader (\d+), LODFlickerFix (\d+), '
+        r'unsafe shaders (\d+), local map res (\d+)', log)
+    if not phase3:
+        raise SystemExit('Missing native phase3 render configuration line')
+    loader, lod, unsafe, maps = (int(x) for x in phase3.groups())
+    scene_depth = re.findall(r'\[scene-fx\] frame=.*?reverse_z=(\d+)', log)
+    if set(scene_depth) != {str(int(reverse_z))}:
+        raise SystemExit(f'SceneFX and the game disagree on depth convention {scene_depth}')
+    if loader != 1:
+        raise SystemExit(f'Expected shader loader 1, saw {loader}')
+    if lod != int(reverse_z):
+        raise SystemExit(f'Expected LODFlickerFix {int(reverse_z)}, saw {lod}')
+    if unsafe != 0:
+        raise SystemExit(f'Expected unsafe shaders 0, saw {unsafe}')
+    expected_maps = 512 if extended else 0
+    if maps != expected_maps:
+        raise SystemExit(f'Expected local map res {expected_maps}, saw {maps}')
+    loaded = sorted({name.lower() for name in re.findall(
+        r'shader loader: loaded Data/Shaders/Loose/([^\s/]+)\s+\(\d+ bytes\)', log, re.I)})
+    gdecal = [name for name in loaded if name.startswith('gdecal')]
+    hdr = [name for name in loaded if name.startswith('ishdrblendinshader')]
+    if gdecal != ['gdecal.pso', 'gdecal.vso']:
+        raise SystemExit(f'Incomplete GDECAL override {gdecal}')
+    if extended and set(hdr) != {f'ishdrblendinshader{variant}.{stage}'
+                                 for variant in ('', 'cin', 'cinam') for stage in ('vso', 'pso')}:
+        raise SystemExit(f'Incomplete Extended HDR blend overrides {hdr}')
+    for name in loaded:
+        stem = name.rsplit('.', 1)[0]
+        if stem == 'isdof':
+            raise SystemExit(f'ISDOF loose shader should be deferred: {name}')
+        if name.startswith('nolight') and name.endswith('soft.pso'):
+            raise SystemExit(f'Dependent NOLIGHT*SOFT.pso loaded: {name}')
+    if not extended and hdr:
+        raise SystemExit(f'HDR blend override loaded in Base: {hdr}')
+    non_standalone = [name for name in loaded
+                      if not (name.startswith('gdecal') or name.startswith('ishdrblendinshader'))]
+    if not reverse_z and non_standalone:
+        raise SystemExit(f'Non-standalone shaders loaded without Reverse-Z: {non_standalone[:5]}')
+    if reverse_z and not non_standalone:
+        raise SystemExit('No non-standalone shaders loaded with Reverse-Z')
+    print('Loaded loose shaders', len(loaded))
+    print('GDECAL shaders', gdecal)
+    print('ISHDRBLENDINSHADER shaders', hdr)
+    print('Non-standalone shaders', len(non_standalone))
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('prepare', 'verify', 'verify-roundtrip', 'verify-vats'))
+    parser.add_argument('mode', choices=('prepare', 'verify', 'verify-roundtrip', 'verify-vats', 'verify-render'))
     parser.add_argument('path', type=Path)
+    parser.add_argument('--extended', action='store_true', help='check the Extended profile')
+    parser.add_argument('--reverse-z', action='store_true', help='check the Reverse-Z policy')
     args = parser.parse_args()
     if args.mode == 'prepare':
         args.path.mkdir(parents=True, exist_ok=True)
         for name, lines in [('setup', setup()), ('exercise', exercise()), ('roundtrip', roundtrip()),
-                            ('vats', vats())]:
+                            ('vats', vats()), ('render-base', render(False)),
+                            ('render-extended', render(True))]:
             (args.path / name).write_text('\n'.join(lines))
         (args.path / 'inputs').write_text(INPUTS)
         (args.path / 'vats-inputs').write_text(VATS_INPUTS)
@@ -171,5 +266,7 @@ if __name__ == '__main__':
         verify_vats(args.path.read_text(errors='replace'))
     elif args.mode == 'verify-roundtrip':
         verify_roundtrip(args.path.read_text(errors='replace'))
+    elif args.mode == 'verify-render':
+        verify_render(args.path.read_text(errors='replace'), args.extended, args.reverse_z)
     else:
         verify(args.path.read_text(errors='replace'))

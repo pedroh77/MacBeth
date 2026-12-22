@@ -977,6 +977,41 @@ static void FNVTestWabbajackDownloadEntries(void) {
              @"settings-only archives and verifiable patch sources are eligible for download");
 }
 
+static void FNVTestWabbajackMixedInspectionQueue(void) {
+    NSString *ini = @"mQl3rfUsvEQ=", *dll = @"AQIDBAUGBwg=", *patch = @"AgMEBQYHCAk=";
+    NSMutableArray *archives = [NSMutableArray array];
+    for (NSString *hash in @[ini, dll, patch]) {
+        [archives addObject:@{@"Name":[NSString stringWithFormat:@"JohnnyGuitar NVSE-%lu.zip",
+                                       (unsigned long)archives.count],
+                              @"Hash":hash, @"Size":@42, @"State":@{@"$type":@"HttpDownloader"}}];
+    }
+    // The DLL can be listed last and sourced from a different archive.
+    NSArray *directives = @[
+        @{@"$type":@"FromArchive", @"To":@"mods\\JohnnyGuitar NVSE\\NVSE\\Plugins\\JohnnyGuitar.ini",
+          @"ArchiveHashPath":@[ini, @"config.ini"]},
+        @{@"$type":@"FromArchive", @"To":@"mods/JOHNNYGUITAR NVSE/NVSE/Plugins/other.ini",
+          @"ArchiveHashPath":@[dll, @"other.ini"]},
+        @{@"$type":@"PatchedFromArchive", @"To":@"mods/hNVSE/NVSE/Plugins/hNVSE.ini",
+          @"ArchiveHashPath":@[patch, @"source.ini"]},
+        @{@"$type":@"FromArchive", @"To":@"mods/hNVSE/NVSE/Plugins/hNVSE.dll",
+          @"ArchiveHashPath":@[dll, @"hNVSE.dll"]},
+        @{@"$type":@"FromArchive", @"To":@"mods/johnnyguitar nvse/NVSE/Plugins/JohnnyGuitar.dll",
+          @"ArchiveHashPath":@[dll, @"JohnnyGuitar.dll"]}
+    ];
+    NSDictionary *manifest = @{@"Archives":archives, @"Directives":directives};
+    FNVExternalModlistReport *report = [FNVModlistIO inspectWabbajackJSON:manifest
+                                                                gameDir:@"FalloutNV" downloadsDir:nil];
+    NSArray *queue = [FNVWabbajack queueEntriesForReport:report gameDir:@"FalloutNV" compatibleOnly:YES];
+    FNVCheck([[queue valueForKey:@"hash"] isEqual:@[ini]] &&
+             [queue.firstObject[@"support"] isEqual:@"Data only"],
+             @"only the selected companion source is eligible, excluding DLLs and unverified patches");
+    FNVExternalModlistReport *other = [FNVModlistIO inspectWabbajackJSON:manifest
+                                                               gameDir:@"Skyrim" downloadsDir:nil];
+    FNVCheck(![[other.items valueForKey:@"dataOnly"] containsObject:@YES],
+             @"other games keep the usual archive rules");
+}
+
+
 static void FNVTestWabbajackProfile(void) {
     NSString *dir = FNVWorkPath(@"ProfilePackage");
     FNVEnsureDirectory(dir);
@@ -1050,6 +1085,145 @@ static void FNVTestWabbajackProfile(void) {
     }
     FNVCheck(scratch && ![NSFileManager.defaultManager fileExistsAtPath:scratch],
              @"clean up staging after archives with read-only directories");
+}
+
+static void FNVTestWabbajackMixedStaging(void) {
+    NSString *dir = FNVWorkPath(@"MixedProfilePackage");
+    FNVEnsureDirectory(dir);
+    NSString *order = @"00000000-0000-0000-0000-000000000011";
+    NSString *payload = @"00000000-0000-0000-0000-000000000012";
+    NSString *badPayload = @"00000000-0000-0000-0000-000000000013";
+    NSString *missingPayload = @"00000000-0000-0000-0000-000000000099";
+    NSString *validHash = @"mQl3rfUsvEQ=";
+    NSArray<NSString *> *profileOrder = @[
+        @"JohnnyGuitar NVSE", @"Improved Console", @"Better Caravan", @"Stewie Tweaks",
+        @"Depth Resolve - NVSE", @"Engine Optimizations", @"MoonlightNVSE",
+        @"UIO - User Interface Organizer", @"Unknown Mixed Mod"
+    ];
+    FNVWriteText([dir stringByAppendingPathComponent:order],
+                 [@"+" stringByAppendingString:
+                  [profileOrder componentsJoinedByString:@"\r\n+"]]);
+    FNVWriteText([dir stringByAppendingPathComponent:payload], @"abc");
+    FNVWriteText([dir stringByAppendingPathComponent:badPayload], @"bad");
+
+    NSMutableArray *directives = [NSMutableArray arrayWithObject:
+        @{@"$type": @"InlineFile", @"To": @"profiles\\Test\\modlist.txt", @"SourceDataID": order}];
+    void (^add)(NSString *, NSString *, NSString *) = ^(NSString *to, NSString *source, NSString *hash) {
+        [directives addObject:@{@"$type": @"InlineFile", @"To": to,
+                                @"SourceDataID": source, @"Hash": hash}];
+    };
+    // JohnnyGuitar NVSE: case/slash variations; DLL, PDB, scripts and unrelated files are omitted.
+    add(@"mods/johnnyguitar nvse/NVSE\\Plugins\\JohnnyGuitar.ini", payload, validHash);
+    add(@"mods/JohnnyGuitar NVSE/NVSE/Plugins/JohnnyGuitar.dll", payload, validHash);
+    add(@"mods/JohnnyGuitar NVSE/NVSE/Plugins/JohnnyGuitar.pdb", payload, validHash);
+    add(@"mods/JohnnyGuitar NVSE/Scripts/foo.txt", payload, validHash);
+    add(@"mods/JohnnyGuitar NVSE/NVSE/Plugins/Extra.ini", payload, validHash);
+    // Improved Console: mixed data companion with nativeServices coverage.
+    add(@"mods/Improved Console/NVSE/Plugins/improved_console.ini", payload, validHash);
+    add(@"mods/Improved Console/NVSE/Plugins/improved_console.dll", payload, validHash);
+    // Better Caravan: first selected file succeeds, second fails hash -> whole mod rejected.
+    add(@"mods/Better Caravan/NVSE/Plugins/BetterCaravan.ini", payload, validHash);
+    add(@"mods/Better Caravan/menus/prefabs/lStewieAl/CaravanCardHelpDescription.xml", badPayload, validHash);
+    add(@"mods/Better Caravan/NVSE/Plugins/BetterCaravan.dll", payload, validHash);
+    // Stewie Tweaks: all allowed patterns, plus excluded paths.
+    add(@"mods/STEWIE TWEAKS/menus/foo.xml", payload, validHash);
+    add(@"mods/STEWIE TWEAKS/menus/sub/bar.xml", payload, validHash);
+    add(@"mods/STEWIE TWEAKS/textures/foo.dds", payload, validHash);
+    add(@"mods/STEWIE TWEAKS/textures/sub/bar.dds", payload, validHash);
+    add(@"mods/STEWIE TWEAKS/textures/fonts/font.tex", payload, validHash);
+    add(@"mods/STEWIE TWEAKS/textures/fonts/font.fnt", payload, validHash);
+    add(@"mods/STEWIE TWEAKS/NVSE/plugins/Tweaks/MenuConfig/AllTweaks.json", payload, validHash);
+    add(@"mods/STEWIE TWEAKS/NVSE/plugins/Stewie Tweaks Readme.txt", payload, validHash);
+    add(@"mods/STEWIE TWEAKS/menus/notes.txt", payload, validHash);
+    add(@"mods/STEWIE TWEAKS/textures/foo.png", payload, validHash);
+    add(@"mods/STEWIE TWEAKS/textures/fonts/sub/font.tex", payload, validHash);
+    add(@"mods/STEWIE TWEAKS/NVSE/Plugins/Stewie Tweaks.dll", payload, validHash);
+    // Depth Resolve - NVSE: compiled shader companions only.
+    add(@"mods/Depth Resolve - NVSE/Shaders/Loose/depth.vso", payload, validHash);
+    add(@"mods/Depth Resolve - NVSE/Shaders/Loose/depth.pso", payload, validHash);
+    add(@"mods/Depth Resolve - NVSE/Shaders/Loose/sub/nested.vso", payload, validHash);
+    add(@"mods/Depth Resolve - NVSE/NVSE/Plugins/DepthResolve.dll", payload, validHash);
+    // Engine Optimizations: nested JSON companion.
+    add(@"mods/engine optimizations/NVSE/Plugins/Tweaks/MenuConfig/InlineVanillaFunctions.json",
+        payload, validHash);
+    add(@"mods/Engine Optimizations/NVSE/Plugins/EngineOptimizations.dll", payload, validHash);
+    // MoonlightNVSE: selected file is absent from the embedded payload -> rejected.
+    add(@"mods/MoonlightNVSE/NVSE/Plugins/MoonlightNVSE.ini", missingPayload, validHash);
+    add(@"mods/MoonlightNVSE/NVSE/Plugins/MoonlightNVSE.dll", payload, validHash);
+    // UIO with only its DLL stays a skipped DLL-only mod with native coverage explanation.
+    add(@"mods/UIO - User Interface Organizer/NVSE/Plugins/ui_organizer.dll", payload, validHash);
+    // Unknown folders retain the original whole-mod rejection.
+    add(@"mods/Unknown Mixed Mod/NVSE/Plugins/JohnnyGuitar.ini", payload, validHash);
+    add(@"mods/Unknown Mixed Mod/NVSE/Plugins/Unknown.dll", payload, validHash);
+
+    FNVWriteJSON([dir stringByAppendingPathComponent:@"modlist"], @{
+        @"Name": @"Mixed Staging Fixture", @"GameType": @"FalloutNewVegas",
+        @"Archives": @[], @"Directives": directives});
+    NSString *packagePath = FNVZipItem(dir, @".", @"../MixedProfile.wabbajack");
+    FNVWabbajackList *list = [FNVWabbajackList new];
+    list.localPackage = [NSURL fileURLWithPath:packagePath];
+    list.gameDir = @"FalloutNV";
+    FNVWabbajackInstall *plan = [FNVWabbajackInstall openList:list error:NULL];
+    FNVCheck(plan != nil, @"mixed profile package opens");
+    if (!plan) return;
+    BOOL prepared = [plan prepareProfile:@"Test" entries:@[] progress:[NSProgress progressWithTotalUnitCount:1]
+                                  error:NULL];
+    NSArray *orderExpected = @[@"Engine Optimizations", @"Depth Resolve - NVSE", @"Stewie Tweaks",
+                               @"Improved Console", @"JohnnyGuitar NVSE"];
+    FNVCheck(prepared && [[plan.mods valueForKey:@"name"] isEqual:orderExpected] && plan.skipped.count == 4,
+             @"mixed mods preserve reverse MO2 priority and exclude incomplete or unsupported mods");
+    NSString *skipped = [plan.skipped componentsJoinedByString:@"\n"];
+    FNVCheck([skipped containsString:@"Better Caravan — missing or modified file"] &&
+             [skipped containsString:@"MoonlightNVSE — missing or modified file"],
+             @"missing files and hash mismatches each reject the entire affected mod");
+    FNVCheck([skipped containsString:@"menu prefabs"] &&
+             [skipped containsString:@"Unknown Mixed Mod — native code or game-root files"],
+             @"DLL-only and unknown mods keep the original skip reasons");
+
+    NSDictionary *expected = @{
+        @"Engine Optimizations": @[@"NVSE/Plugins/Tweaks/MenuConfig/InlineVanillaFunctions.json"],
+        @"Depth Resolve - NVSE": @[@"Shaders/Loose/depth.vso", @"Shaders/Loose/depth.pso"],
+        @"Stewie Tweaks": @[@"menus/foo.xml", @"menus/sub/bar.xml", @"textures/foo.dds",
+                            @"textures/sub/bar.dds", @"textures/fonts/font.tex", @"textures/fonts/font.fnt",
+                            @"NVSE/plugins/Tweaks/MenuConfig/AllTweaks.json", @"NVSE/plugins/Stewie Tweaks Readme.txt"],
+        @"Improved Console": @[@"NVSE/Plugins/improved_console.ini"],
+        @"JohnnyGuitar NVSE": @[@"NVSE/Plugins/JohnnyGuitar.ini"]
+    };
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSDictionary *record in plan.mods) {
+        NSString *name = record[@"name"];
+        NSString *folder = [plan.root.path stringByAppendingPathComponent:record[@"id"]];
+        NSMutableSet *files = [NSMutableSet set];
+        for (NSString *path in [fm enumeratorAtPath:folder]) {
+            BOOL directory = NO;
+            if ([fm fileExistsAtPath:[folder stringByAppendingPathComponent:path] isDirectory:&directory] && !directory)
+                [files addObject:path];
+        }
+        FNVCheck([record[@"dataOnly"] boolValue] && [files isEqual:[NSSet setWithArray:expected[name]]],
+                 [NSString stringWithFormat:@"%@ stages exactly the selected data files", name]);
+        if ([name isEqual:@"Improved Console"])
+            FNVCheck([record[@"nativeNote"] containsString:@"typed results"], @"review explains native coverage");
+        if ([name isEqual:@"Depth Resolve - NVSE"])
+            FNVCheck([record[@"nativeNote"] containsString:@"original depth of field shaders"],
+                     @"review distinguishes imported shaders from active overrides");
+    }
+
+    FNVWabbajackInstall *repeat = [FNVWabbajackInstall openList:list error:NULL];
+    BOOL repeatOK = repeat &&
+        [repeat prepareProfile:@"Test" entries:@[] progress:[NSProgress progressWithTotalUnitCount:1] error:NULL] &&
+        [[repeat.mods valueForKey:@"id"] isEqual:[plan.mods valueForKey:@"id"]];
+    FNVCheck(repeatOK, @"mixed companion staging keeps deterministic folder IDs");
+
+    FNVWabbajackList *otherGame = [FNVWabbajackList new];
+    otherGame.localPackage = [NSURL fileURLWithPath:packagePath];
+    otherGame.gameDir = @"Skyrim";
+    FNVWabbajackInstall *otherPlan = [FNVWabbajackInstall openList:otherGame error:NULL];
+    BOOL otherPrepared = otherPlan &&
+        [otherPlan prepareProfile:@"Test" entries:@[] progress:[NSProgress progressWithTotalUnitCount:1] error:NULL];
+    FNVCheck(otherPrepared && otherPlan.mods.count == 0 &&
+             [[otherPlan.skipped componentsJoinedByString:@"\n"]
+              containsString:@"JohnnyGuitar NVSE — native code or game-root files"],
+             @"mixed companion selection is isolated from other games");
 }
 
 static void FNVTestWabbajackDelta(void) {
@@ -1304,7 +1478,9 @@ int main(int argc, const char *argv[]) {
         FNVTestNexusCollection();
         FNVTestWabbajack();
         FNVTestWabbajackDownloadEntries();
+        FNVTestWabbajackMixedInspectionQueue();
         FNVTestWabbajackProfile();
+        FNVTestWabbajackMixedStaging();
         FNVTestWabbajackDelta();
         FNVTestWabbajackNestedMCM();
         FNVTestCompatibilityKeywords();

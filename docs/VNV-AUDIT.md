@@ -208,3 +208,154 @@ Verification:
 
 * Unit tests (`tests/script_ext_patch_test.py`, `tests/fme_vnv_test.c` including `test_vnv_load_persistence_and_arrays()`, and `python3 tools/build.py host-check --game fnv`) pass.
 * Headless Goodsprings verification with all 103 mods / 43 plugins (including `VNV Pre-Generated Terrain LOD`) confirmed ground `flat_ratio` dropped from `0.561` to `0.004`, and interactive testing confirmed exterior textures, save/load, movement, and Doc Mitchell's window lighting all work cleanly.
+
+## Addendum, 2026-12-22 — coverage of the full Wabbajack package
+
+At MacBeth `679a6c8` and FME `5e89f0e`, the remaining work centers on native behavior and the data shipped alongside DLLs. After the December 20 tests, `b33f24e` fixed DialogMenu collapse during UIO fragment injection, `bd1a27c` added deterministic folder IDs and install reuse, and `437b379` fixed kNVSE blend smoothing during lockpicking. The findings below come from a fresh package scan and a comparison with the installed Extended profile. Gameplay evidence comes from the earlier runs.
+
+### Package 11.8.26 and the installed profile
+
+`uv run tools/vnv_audit.py` verified all 153 sources. Both plugin orders satisfy their declared masters. The local Extended profile matches all 43 target plugin names, hashes and load positions. The Base installation counts come from the isolated run above. Only Extended had a local VNV profile at this check.
+
+| Measure | Base | Extended, including Base features |
+| --- | ---: | ---: |
+| Enabled mod entries in the package | 64 | 143 |
+| Entries staged, including data-only imports | 32 | 103 |
+| Entire entries omitted due to native code | 31 | 39 |
+| Empty Cell Offsets entry | 1 | 1 |
+| Mixed entries imported selectively | 1 (itr) | 2 (itr and MCM) |
+| Package ESP/ESM scan, including game and DLC | 18 Vanilla + 4 Ready | 25 Vanilla + 18 Ready |
+| Mods with Windows DLLs | 32 | 41 |
+| DLLs with some corresponding behavior identified | 21 | 22 |
+| DLLs with no dedicated equivalent identified | 11 | 19 |
+
+The last two rows are a source review by mod. One implemented behavior qualifies for the first group. The counts measure neither feature parity nor engineering effort. The scanner checks extender calls in compiled plugins. It cannot detect omitted DLL behavior, inactive settings or missing rendering assets.
+
+### Native coverage by mod
+
+* **Nine targeted fixes** are listed in the native runtime table above, including Alpha Fixes and zlib Update. Each covers the behavior described there.
+* **Five host services** cover parts of NVTF, Mod Limit Fix, Crash Logger, Improved Console and UIO. The utility checker can detect those services.
+* **Seven more Base mods** have partial equivalents. FME implements commands and runtime behavior for JIP LN, JohnnyGuitar, ShowOff and kNVSE, selected Stewie switches, and itr message quick-close. The landscape specular fix covers one part of LOD Fixes and Improvements.
+* **Extended adds MCM** through the imported ESP, UI and configuration files plus FME commands. The earlier run loaded eight mod menus. Per-menu editing and persistence still need validation.
+* **Eleven Base mods need dedicated review or implementation.** Engine and utilities include hNVSE, Engine Optimizations, Console Paste and Cell Offset Generator. Rendering and gameplay include Shader Loader, Depth Resolve, LOD Flicker Fix, Vanilla Plus Terrain, Climate Control, Viewmodel Shading Fix and Third Person Aim Fix.
+* **Eight further Extended mods need dedicated review or implementation.** They are High Res Local Maps, High Resolution Screens (HDPipboy), Better Caravan, Vanilla Plus Particles, MoonlightNVSE, High Resolution Water Fog, DiaMoveNVSE Patched and Cloud Upgrade.
+
+### Data and settings missed by a plugin scan
+
+`macos/FNVWabbajackInstall.m` rejects an entire mod when it encounters native code or game-root files, with specific data import rules for itr and MCM. The `nativeServices` descriptions explain selected replacements in the review. The installer can still omit other files from those mods.
+
+For a data comparison, resolve each visible `mods/` directive by case-insensitive relative path in MO2 priority order. Exclude `meta.ini`, hidden files, DLLs and PDBs. Compare the winning package hashes with the same paths in enabled local mod folders, including the itr scripts-only folder. This measures the mod layers before game files and overwrite.
+
+* Extended had **13,174 matching paths, 362 absent and zero differing hashes**. The missing files include 284 compiled shaders (219 LOD Flicker Fix, 33 Vanilla Plus Terrain, 30 Vanilla Plus Particles and 2 Depth Resolve), 62 Stewie files and 16 other files. Base would omit 355 winning companion files under the same rules, including 274 compiled shaders. Shader counts account for overlapping paths.
+* After applying the package's sorted `Tweaks/INIs` overrides, Stewie's `[Tweaks]` section has **103 Base and 175 Extended** distinct Boolean keys set to 1. `fme_load_native_fixes()` consumes ten of those directly. Other code paths may reproduce behavior independently. Some switches control related features. Review them by effect before estimating the work.
+* Both profiles enable **18** Boolean keys in itr's `[Tweaks]`. `fme_reload_itr()` handles `bMessageBoxQuickClose`. Check `bVATSProjectileFix` separately from VATS target refresh, input switching and cancellation.
+* The package supplies `NVSE/Plugins/jip_nvse.ini` under `[GamePatches]` with nine Boolean options enabled. `opt_patches_init()` reads `jip_ln_nvse.ini` under `[Patches]`. Also inspect `c_get_johnny_patch()`, which reports fixed patch IDs. Verify the actual effects as well as query results.
+
+### Remaining work in priority order
+
+1. **Track the full package in the installer and audit.** Show which files were imported, which behaviors the host provides, and which are partial or missing. Preserve compatible data from mixed archives with explicit per-mod rules, hash checks and original priority. Review `__Files Requiring Manual Install` and `__Vanilla BSAs Patcher` separately, including `nvse_config.ini` and `Fallout - Misc.vcdiff`. Determine which outputs the Mac runtime needs. Cell Offsets has no files in this manifest.
+2. **Verify active settings and gameplay.** Resolve the JIP mismatch, then audit the enabled Stewie, itr, JohnnyGuitar, ShowOff and NVTF options against implementation and tests. Prioritize combat, movement, saves, camera and menus. Exercise Third Person Aim Fix and the outstanding engine utilities. Replay `vats` with `vats-inputs` from the replay generator and run `python3 tests/vnv_gameplay.py verify-vats /path/to/fnv.log`. A diagnostic run reached targeting, dismissed the tutorial and returned to play. Repeat on the current build with a controller connected, then test a queued attack and projectile impact.
+3. **Restore the rendering path.** Verify loading and precedence of loose shaders, including Blood Decal Flashing Fix and Vanilla Plus Tonemapper already staged as data. Validate depth, distant terrain, viewmodel shading, particles, water, clouds and lighting against matched scenes. Check transitions and frame times alongside screenshots.
+4. **Validate both lists end to end.** Install each profile afresh through the manager, rerun the package and gameplay checks, and exercise MCM persistence, ISControl sight alignment, Enhanced Movement, Bad Touch, CC rain, dialogue, quests, Caravan and repeated save/load cycles. Record results per feature and retest TTW for regressions in shared hooks.
+
+### Phase 3 selective imports, 2026-12-22
+
+The counts above describe the installation before selective imports. The Wabbajack installer now selects known data paths from 14 additional mixed mods in Base and 20 in Extended. The gallery uses **Load Package…** for the VNV compatible-only selection because the public archive report lacks destination paths. **Data only** identifies selected files from mixed mods. The review preserves MO2 names and priority and explains native coverage where available.
+
+| Mixed mods in 11.8.26 | Base | Extended |
+| --- | ---: | ---: |
+| Previously imported (itr and, for Extended, MCM) | 1 | 2 |
+| Newly imported mods | 14 | 20 |
+| New files across individual mod folders | 359 | 395 |
+| Additional winning paths after overrides | 355 | 362 |
+| Total verified files from mixed mods, including previous imports | 362 | 421 |
+
+The isolated check inspected the full package to build the compatible download queue, then staged the original mixed-mod directives with the cached archives for each profile. All selected paths and hashes matched, including both sources for Stewie Tweaks. Shared mods kept identical folder IDs. Removing the second Stewie source excluded that mod and preserved the other 21 mixed imports in Extended. The test covered staging through the installer API. Fresh profile creation, in-game shader loading and the runtime behavior of the omitted DLLs still need separate validation.
+
+### Phase 3 runtime configs and loose shader loading, 2026-12-22
+
+> [!NOTE]
+> These changes supersede the earlier `jip_ln_nvse.ini` / fixed-`GetJohnnyPatch` / missing-shader-loader findings in the addendum above (those paragraphs are preserved as the pre-Phase-3 baseline). All changes below are currently uncommitted in `MacBeth` and `upstream/fme` pending a full app rebuild and in-game check.
+
+FME now consumes the native plugin configurations and loose shaders staged by Phase 3 across both Viva New Vegas Base and Extended:
+
+* **JIP LN & JohnnyGuitar configs (`upstream/fme/fme_jip.c`)**:
+  * `opt_patches_init()` now reads `Data/NVSE/Plugins/jip_nvse.ini` (`[GamePatches]` and `[Patches]`) on top of the legacy `jip_ln_nvse.ini` fallback, adds the remaining standard keys (`bSneakBoundingBoxFix`, `bLoadScreenFix`, `bNPCWeaponMods`, `uWMChance*`, `bEnableNVACAlerts`), and aliases `bEnableBigGunsSkill` ↔ `bEnableBigGuns` and `bQttSelectShortKeys` ↔ `bQttSelect`.
+  * `GetJohnnyPatch` follows the VNV JohnnyGuitar command table. IDs 1 and 2 return 1 and 0. IDs 3–8 read `[MAIN]` in `JohnnyGuitar.ini` in this order — `bFixFleeing`, `bFixItemStackCount`, `bFixNPCShootingAngle`, `bNoMuzzleFlashCooldown`, `bReset3rdPersonCamera`, `bJIPFixes`. Profiles without this file retain the previous FME defaults. These queries report preferences. Each corresponding engine fix needs its own implementation check.
+* **Recovered native plugin configs (`upstream/fme/fme_jip.c`, `hooks.txt`, `fme_nvse_strings.c`)**:
+  * **HighResLocalMaps (`Data/NVSE/Plugins/HighResLocalMaps.ini`)**: maps `[Main] iResScale` (`0 → 256`, `1 → 512`, `2 → 1024`) and applies it at startup via hooks `0xb6cfeb` and `0xb6d01c` (overridable via `MacBethVNV.ini` `[Fixes] HighResLocalMaps`), reporting version `12` in `fme_plugin_version()` / `IsDLLLoaded`.
+  * **Alpha Fixes (`Data/NVSE/Plugins/FART.ini`)**: auto-enables when `FART.ini` is present (not only via the 3-ESM Base signature), still overridable via `MacBethVNV.ini` `AlphaFixes=0`.
+  * **UIO (`Data/uio/settings.ini`)**: honors `[General] bDebugMode` to trace accepted prefab injections.
+  * **itr (`Data/config/itr-nvse.ini`)**: additionally honors `bConsoleLogCleaner` on startup.
+  * **Companion settings** include `LOD Fixes.ini`, `config/ThirdPersonAimFix.ini`, `hNVSE.ini`, `MoonlightNVSE.ini`, `ShowOffNVSE.ini`, `CloudUpgrade.ini`, `BetterCaravan.ini`, `DiaMoveNVSE.ini`, `improved_console.ini` and `NVTF.ini`. ShowOff cached reads accept both slash styles for INIs directly under `../NVSE/Plugins/`. The cache exposes settings to scripts independently of each DLL's gameplay or rendering behavior.
+* **Loose shader loader & gated native `LODFlickerFix` (`upstream/fme/fme_jip.c`, `hooks.txt`, `fme_nvse_strings.c`)**:
+  * Hooks `ShaderPackage::GetShader` (`0x00b7fac0`) to resolve `Data/Shaders/Loose/<name>` through the VFS in MO2 priority order, packing validated D3D9 bytecode inline into a cached guest `RawShader` (`0x104 + len`), initialized lazily before frame 0 (`fme_early_render_config_init()`), and reporting `Fallout Shader Loader` version `140`.
+  * Validates stage, version, alignment, END token and bounds of leading CTAB records. The dependency filter defers `ISDOF` (Depth Resolve), terrain constants such as `LandSpec` and `LandLODSpec`, and particle variants using additional depth and transform parameters. Deferring an override lets the original package lookup run. Five Extended `NOLIGHT*SOFT.pso` names have no matching entry in `shaderpackage019.sdp`.
+  * Implements the five **LODFlickerFix** Reverse-Z hooks (`0xe6b9b5`, `0xb4f938`, `0xe88780`, `0xe6cb0a`, `0xe6cbd0`) behind `[Fixes] LODFlickerFix=1` in `Data/Config/MacBethVNV.ini` (off by default until Reverse-Z is validated visually alongside terrain/particle shader overlaps), gating stripped-CTAB `.vso`/`.pso` shaders cleanly on the same switch.
+
+### Session progress summary (2026-12-20 → 2026-12-22)
+
+| Area | Status | Notes |
+| --- | --- | --- |
+| VUI+ `DialogMenu` 1-line collapse (`b33f24e` / FME `afb1b48`) | Done & verified in-game | Fixed UIO fragment injection for `@Prefabs/...` targets; pushed to `MacBeth` `main`, `FNV-Mac-Extension` `macbeth`, and PR #11 (`5d5cc82`). |
+| Phase 3 selective Wabbajack imports | Done (uncommitted) | 14 new mixed mods in Base, 20 in Extended (`macos/FNVModlistIO.*`, `FNVWabbajack*`, `tests/modlist_io_test.m`). |
+| Phase 3 native INI loading (`jip_nvse.ini`, `JohnnyGuitar.ini`, `HighResLocalMaps.ini`, `FART.ini`, `uio/settings.ini`, `itr-nvse.ini`, companion INIs) | Done (uncommitted) | Covered by `test_vnv_phase3_configs_and_shaders()`; pending runtime smoke test after rebuild. |
+| Phase 3 loose shader loader (`0x00b7fac0`) + CTAB compatibility filter | Verified in the FME bridge | Standalone overrides load by default. The original lookup handles deferred names. Visual verification is pending. |
+| Native `LODFlickerFix` Reverse-Z hooks | Implemented, gated off | Enable via `Data/Config/MacBethVNV.ini` `[Fixes] LODFlickerFix=1` for visual validation. |
+| Companion-DLL shader constants (`DepthResolve`, `VanillaPlusTerrain`, `VanillaPlusParticles`) & remaining gameplay DLLs (`ThirdPersonAimFix`, `MoonlightNVSE`, `CloudUpgrade`, `BetterCaravan`, `hNVSE`, `DiaMoveNVSE`, `HDPipboy`, `HighResWaterFog`, `ViewmodelShadingFix`, `ClimateControl`, `EngineOptimizations`, `ConsolePaste`) | Pending | INIs are parsed where present; engine/rendering behavior still needs dedicated implementation or verification. |
+
+Verification:
+
+* `tests/fme_vnv_test.c` (`test_vnv_phase3_configs_and_shaders()`), `tests/fme_compat_bridge_test.py`, `tests/emit_hooks_test.py`, `tests/modlist_io_test.py` (200 checks), and `python3 tools/build.py host-check --game fnv` (70 arm64 host sources) all pass.
+* Full translated app rebuild and in-game visual verification (Base & Extended profiles) remain the next step to exercise the new `hooks.txt` sites live.
+
+### VNV 11.8.26 package verification
+
+Run `uv run tools/vnv_audit.py --check-render` with the local Wabbajack downloads. The check uses the same archive and reconstructed-file hash checks as the plugin audit. It stages the winning files in temporary directories in profile order, points the bridge VFS at those directories, and runs each policy in a fresh guest. The test requests every staged name and compares the bytes of each returned `RawShader` to the source file. The installed profiles stay untouched.
+
+| Profile | Winning shaders | Default | Experimental Reverse-Z | Diagnostic only | Local map |
+| --- | ---: | ---: | ---: | ---: | --- |
+| Base | 276 | 2 | 241 | 276 | Game default |
+| Extended | 292 | 8 | 227 | 292 | 512 × 512 |
+
+The default set contains Blood Decal Flashing Fix in both profiles and Vanilla Plus Tonemapper in Extended. Reverse-Z adds 239 LOD Flicker Fix files in Base and 219 in Extended. Twenty vertex shaders from Vanilla Plus Particles take precedence in Extended. Both profiles include 49 LOD pixel shaders with a 2.1 version token, also found in the original shader package.
+
+The diagnostic run uses `AllowUnsafeLooseShaders=1` only in the temporary fixture. It bypasses dependency checks while preserving bytecode format checks. These counts measure loading in the bridge. Rendering still requires the native parameters for 2 Depth Resolve and 33 terrain shaders in both profiles, plus 30 particle shaders in Extended.
+
+For live checks, rebuild the translated application with the updated hooks and start with the default policy. Compare decals, HDR transitions and local map detail. Use `FME_SHADER_TRACE=1` for per-file decisions in the log. Test `LODFlickerFix=1` separately against the same views, including distant terrain, water and particles. The loader reads the render settings once per process, so restart between policies. `ShaderLoader=0` disables both loose overrides and Reverse-Z.
+
+### Phase 3 gameplay rendering checks, 2026-12-22
+
+Tested disposable VNV 11.8.26 profiles on mtld3d at 1280×720 with MSAA 4x and MetalFX Spatial. For headless launches, copy the profile plugins.txt into the isolated FNV_USER_DIR/LocalAppData/FalloutNV before launching. The launcher normally synchronizes these files. Discarded initial runs where only the ten official plugins were active.
+
+| Profile | Plugins read by FME | Standard overrides | Reverse-Z overrides |
+| --- | ---: | ---: | ---: |
+| Base | 22 | 2 | 217 |
+| Extended | 43 | 8 | 203 |
+
+Goodsprings terrain, distant hills, houses, fences and HUD remained visible through camera turns in both modes. Counts reflect actual engine requests. The dependency filter stayed on. SceneFX now reads the projection convention for depth linearization and sky masking, including MSAA. Apple frame generation converts its depth copy to forward depth. The Metal regression test compares the two depth debug images within one 8-bit level per channel.
+
+The first Base saloon shots triggered dialogue and a DLC prompt. Extended COC placed the view outside the interior in both modes. The replay now uses the interior door reference and a floor position, checks the final height and flags interrupted runs.
+
+Generate render-base and render-extended via the existing gameplay prepare command. Use a disposable GPStart in Goodsprings, FME_SHADER_TRACE=1, FNV_RECORD and the matching FME_AUTORUN_FILE. Run `python3 tests/vnv_gameplay.py verify-render fnv.log` with `--extended` and/or `--reverse-z` as applicable. Review the recording separately.
+
+### Phase 3 door, water, particles, and combat matrix, 2026-12-22
+
+Validated all four combinations (**VNV Base** and **VNV Extended**, each with `LODFlickerFix=0` Standard and `LODFlickerFix=1` Reverse-Z) in disposable profiles rebuilt with the fixes below (`0` traps across all four runs, SceneFX depth convention matching `reverse_z=0`/`1` in every frame):
+
+| Matrix run | Plugins | Loose overrides | Door transition (`0010636F` → `00106185`) | Water (`CallvilleBay`, `XCLW=2600`) | Particles & combat (`GoodspringsSource`) |
+| --- | ---: | ---: | --- | --- | --- |
+| Base Standard (`LODFlickerFix=0`) | 22 | 2 (`GDECAL.*`) | `TapControl 5` → `GetInCell=1`, `Z=3456.57` | Clean water, reflections, shoreline, pier | Campfire, Flamer fire/smoke (`200→187`), 9mm (`60→58`), blood decals, 18 `HitMe` / 52 shots |
+| Base Reverse-Z (`LODFlickerFix=1`) | 22 | 217 | `TapControl 5` → `GetInCell=1`, `Z=3456.57` | Clean water, reflections, shoreline, pier | Campfire, Flamer fire/smoke (`200→187`), 9mm (`60→58`), 12 `HitMe` / 48 shots |
+| Extended Standard (`LODFlickerFix=0`) | 43 | 8 (`GDECAL.*` + 6 HDR) | `TapControl 5` → `GetInCell=1`, `Z=3456.65` | Clean water, reflections, shoreline, pier | Campfire, Flamer (`200→195` prior pass), 9mm (`77→76`), blood decals, 12 `HitMe` / 27 shots |
+| Extended Reverse-Z (`LODFlickerFix=1`) | 43 | 203 | `TapControl 5` → `GetInCell=1`, `Z=3456.67` | Clean water + sharper Fortification Hill rock LODs without forward-Z terrain clipping | Campfire, Flamer fireball (`200→195` prior pass), 9mm (`77→76`), Barton Thorn plasma bolts, 15 `HitMe` / 35 shots |
+
+* **Bug found and fixed during Extended `GoodspringsSource` validation:**
+  * Entering `GoodspringsSource` in VNV Extended triggered a 100% reproducible `TRAP (thread 1)` at `0x4d043e` (`ExtraContainerChanges::Data::HasPlayableItems`) when iterating Barton Thorn's (`00157C8F`) inventory (`entry->type == 0x8`).
+  * Hardware watchpoint traced the overwrite to `gmalloc_u` writing a `gheap` header (`size=8`, `class=1`) into `FormHeap` (`0x03070974`): `AguaFria.esm`'s `BaseRemoveItem` calls hit `vlist_erase` in `upstream/fme/fme_jip.c`, which passed game-owned `FormHeap` pointers (`< 0x40000000`) to `fx->free` (`gfree`), and `gfree_u` in `upstream/recomp/host/gheap.c` had no production range/alignment guard and pushed `0x03070974` onto `gheap`'s `freelist[1]`.
+  * **Fixes applied:**
+    * `upstream/recomp/host/gheap.c`: added `gheap_owns()` (`[HEAP_LO + HDR, brk_)` and 16-byte aligned) in production `gfree_u`, `gsize_u`, and `grealloc_u` (preserving `-DFNV_HEAP_DEBUG` `allocation_check` behavior).
+    * `upstream/fme/fme_jip.c` (`vlist_erase`), `upstream/fme/fme_nvse_forms.c` (`gl_remove_next`, `GenericDeleteForm`), and `upstream/fme/fme_nvse_input.c` (`lremove_at`): release `< 0x40000000` game-owned `tList` nodes/entries through `FormHeap_Free` (`0x00401030`) when `fx->call` is active instead of `gfree`.
+    * `upstream/fme/fme_nvse_refs.c` (`token_add`): avoid allocating an empty `ExtraDataList` when `health == -1.0f` and no owner/rank/script extra data is needed (`AddItemAlt` on ammo/misc/aid).
+    * Added regression tests in `tests/heap_diagnostics_test.c`/`.py` (`foreign-free`) and `tests/fme_vnv_test.c` (`FormHeap_Free` dispatch in `c_baseremove`).
+* **Visual comparison & policy:** Standard and Reverse-Z rendered door transitions, saloon interiors (including Extended volumetric window light shafts), Lake Mead water/reflections/shoreline, campfire/Flamer/plasma particles, blood decals (`GDECAL.*`), first-person viewmodels, and HUD cleanly with no depth-sorting or SceneFX artifacts; in Extended Reverse-Z, distant Fortification Hill rock object LODs rendered cleanly over landscape LOD without forward-Z clipping. Keep `LODFlickerFix` opt-in (`[Fixes] LODFlickerFix=1` in `Data/Config/MacBethVNV.ini`) while VATS/third-person/interior edge cases and the deferred Vanilla Plus Terrain/Particles native constant providers remain open.

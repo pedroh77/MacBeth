@@ -212,6 +212,49 @@ def installed(opts, name, binary):
     return dict(enabled=[m['name'] for m in enabled], load_order=order, plugins=plugins)
 
 
+def check_render_profile(binary, work, slug, enabled, mods, z, sources):
+    """Exercise the real FME reader on winning VNV 11.8.26 files in isolation."""
+    root = work / slug
+    data = root / 'Data'
+    winners = {}
+    for mod in enabled:
+        for row in mods[mod]:
+            parts = row['To'].split('\\')[2:]
+            key = '/'.join(parts).lower()
+            shader = len(parts) == 3 and key.startswith('shaders/loose/') and key.endswith(('.pso', '.vso'))
+            ini = key.endswith('.ini') and (key.startswith('nvse/plugins/') or
+                                            (len(parts) == 2 and key.startswith(('config/', 'uio/'))))
+            if not (shader or ini):
+                continue
+            if any(p in ('', '.', '..') or '/' in p or ':' in p for p in parts):
+                raise ValueError('invalid render fixture path')
+            winners[key] = (mod, row, parts)
+    shaders = {}
+    for key, (mod, row, parts) in winners.items():
+        dest = data.joinpath(*parts)
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        materialize(z, row, sources, dest)
+        if key.startswith('shaders/'):
+            shaders[dest.name] = mod
+    expected = {name for name, mod in shaders.items()
+                if mod in ('Blood Decal Flashing Fix', 'Vanilla Plus Tonemapper')}
+    lod = {name for name, mod in shaders.items() if mod == 'LOD Flicker Fix - NVSE'}
+    if (len(shaders), len(expected), len(lod)) != {'base': (276, 2, 239), 'extended': (292, 8, 219)}[slug]:
+        raise ValueError(f'{slug} shader inventory differs from VNV 11.8.26')
+    config = data / 'Config' / 'MacBethVNV.ini'
+    config.parent.mkdir(exist_ok=True)
+    for mode, toggle, wanted in [('default', '', expected), ('reverse-z', 'LODFlickerFix', expected | lod),
+                                 ('diagnostic', 'AllowUnsafeLooseShaders', set(shaders))]:
+        if toggle:
+            config.write_text(f'[Fixes]\n{toggle}=1\n')
+        result = subprocess.check_output([binary, '--render', root], text=True).splitlines()
+        loaded = {line[7:] for line in result if line.startswith('loaded ')}
+        if (loaded != wanted or f'skipped {len(shaders) - len(wanted)}' not in result or
+                f'map {512 if slug == "extended" else 0}' not in result):
+            raise ValueError(f'{slug} {mode} mismatch: {sorted(loaded ^ wanted)}, {result[:2]}, {result[-1:]}')
+        print(f'{slug} {mode} passed, {len(loaded)}/{len(shaders)} loose shaders')
+
+
 def audit(opts, z, binary, work):
     manifest = json.loads(z.read('modlist'))
     archives, sources = {}, {}
@@ -242,6 +285,8 @@ def audit(opts, z, binary, work):
         files = profiles[name]
         order = [p.strip().lstrip('*') for p in files['plugins.txt'] if p.strip() and not p.startswith('#')]
         enabled = [m[1:] for m in reversed(files['modlist.txt']) if m.startswith('+')]
+        if opts.check_render:
+            check_render_profile(binary, work, slug, enabled, mods, z, sources)
         plugins, entries = {}, []
         for mod in enabled:
             rows = mods[mod]
@@ -297,6 +342,8 @@ def main():
     parser.add_argument('--downloads', type=Path, default=SUPPORT / 'Downloads/FalloutNV')
     parser.add_argument('--data', type=Path, default=HOME / 'Applications/Fallout New Vegas.app/Contents/Resources/GameData/Data')
     parser.add_argument('--out', type=Path, default=ROOT / 'build/vnv-audit')
+    parser.add_argument('--check-render', action='store_true',
+                        help='check VNV 11.8.26 winning configs and shaders in an isolated FME guest')
     opts = parser.parse_args()
     if not opts.package:
         packages = list(opts.downloads.glob('*.wabbajack'))
@@ -305,7 +352,8 @@ def main():
         opts.package = packages[0]
     with tempfile.TemporaryDirectory() as tmp, zipfile.ZipFile(opts.package) as z:
         work = Path(tmp)
-        binary = build_bridge(work, 'scanner', ['-DWITH_FME'], build_fme_objects(work))
+        defines = ['-DWITH_FME'] + (['-DTEST_VNV'] if opts.check_render else [])
+        binary = build_bridge(work, 'scanner', defines, build_fme_objects(work, test_handlers=opts.check_render))
         audit(opts, z, binary, work)
 
 

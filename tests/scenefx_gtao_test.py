@@ -10,7 +10,7 @@ with tempfile.TemporaryDirectory(prefix="fnv-scenefx-gtao-") as temp:
     subprocess.run(
         [
             "xcrun", "clang", "-O1", "-Wall", "-Wextra", "-fobjc-arc",
-            "-I", str(root / "macos"),
+            "-DWITH_FME", "-I", str(root / "macos"),
             "-I", str(host),
             str(root / "tests/scenefx_gtao_test.m"),
             str(root / "macos/FNVSceneFX.m"),

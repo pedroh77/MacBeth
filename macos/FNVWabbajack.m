@@ -558,6 +558,7 @@ static NSURL *WJAlternateDestination(NSURL *destination, NSString *hash) {
         if ([reason containsString:@"support is partial"]) support = @"Partial FME";
         if (item.compatibility == FNVModCompatWarningPatchOrTool) support = @"Patch required";
         if (compatible && item.settingsOnly) support = @"Settings";
+        if (compatible && item.dataOnly && [gameDir isEqual:@"FalloutNV"]) support = @"Data only";
         if (compatible && item.hasBinaryPatch) {
             support = @"Binary patch";
             reason = @"MacBeth verifies the patch input and reconstructed file during installation.";
@@ -585,7 +586,8 @@ static NSURL *WJAlternateDestination(NSURL *destination, NSString *hash) {
              @"name": name, @"file": filename, @"game": gameDir, @"hash": item.wabbajackHash ?: @"",
              @"size": @(item.archiveSize), @"source": source, @"url": url.absoluteString ?: @"",
              @"domain": domain, @"mod": @(item.nexusModId), @"nexusFile": @(item.nexusFileId),
-             @"reason": reason, @"itrScripts": @(item.itrScripts), @"compatible": @(compatible), @"status": @"queued"}];
+             @"reason": reason, @"itrScripts": @(item.itrScripts), @"dataOnly": @(item.dataOnly),
+             @"compatible": @(compatible), @"status": @"queued"}];
     }
     return entries;
 }

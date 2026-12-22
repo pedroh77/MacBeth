@@ -18,6 +18,7 @@
 // StabilityBlend all reappear here, under the same licence.
 
 #import "FNVAppleFG.h"
+#import "FNVSceneDepth.h"
 
 #import <Availability.h>
 #import <Foundation/Foundation.h>
@@ -667,6 +668,7 @@ static NSString *const kFGShaderSource =
     "\n"
     "kernel void fg_copy_depth_r32f(depth2d<float, access::read> src [[texture(0)]],\n"
     "                               texture2d<float, access::write> dst [[texture(1)]],\n"
+    "                               constant uint &reverse_z [[buffer(0)]],\n"
     "                               uint2 gid [[thread_position_in_grid]]) {\n"
     "  uint dw = dst.get_width(), dh = dst.get_height();\n"
     "  if (gid.x >= dw || gid.y >= dh) return;\n"
@@ -675,6 +677,7 @@ static NSString *const kFGShaderSource =
     "                  (uint64_t(gid.y) * uint64_t(sh)) / uint64_t(dh));\n"
     "  q = min(q, uint2(sw - 1u, sh - 1u));\n"
     "  float z = src.read(q);\n"
+    "  if (reverse_z) z = 1.0f - z;\n"
     "  dst.write(float4(z, 0.0f, 0.0f, 1.0f), gid);\n"
     "}\n"
     "\n"
@@ -2621,7 +2624,10 @@ static FNVAppleFGOutput fg_present_impl(id<MTLDevice> dev, id<MTLCommandBuffer> 
             if (g_ring_depth[slot]) {
                 id<MTLComputeCommandEncoder> dce = [cmd computeCommandEncoder];
                 if (dce) {
+                    // Both camera motion and MetalFX consume forward depth from the ring.
+                    uint32_t reverse_z = fnv_scene_depth_reversed();
                     [dce setComputePipelineState:g_pso_copy_depth];
+                    [dce setBytes:&reverse_z length:sizeof reverse_z atIndex:0];
                     [dce setTexture:scene->depthTex atIndex:0];
                     [dce setTexture:g_ring_depth[slot] atIndex:1];
                     [dce dispatchThreadgroups:MTLSizeMake((dw + 15) / 16, (dh + 15) / 16, 1)

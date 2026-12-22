@@ -284,6 +284,13 @@ int main(int argc, char **argv) {
     MEM = window;
 
     const int available = fme_macbeth_compat_available();
+#ifdef TEST_VNV
+    if (argc == 3 && !strcmp(argv[1], "--render")) {
+        void test_vnv_render_profile(const char *);
+        test_vnv_render_profile(argv[2]);
+        return 0;
+    }
+#endif
     // Offline audit mode, one real plugin per invocation. Never create fixtures in a profile.
     if (argc == 3 && !strcmp(argv[1], "--scan")) {
         FmeMacbethCompat scan;

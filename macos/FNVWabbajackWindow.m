@@ -800,7 +800,7 @@ static NSScrollView *WJDetails(NSTextView **output) {
     self.download.controlSize = NSControlSizeLarge;
     self.install = WJButton(@"Install in New Profile…", self, @selector(installList:));
     self.install.controlSize = NSControlSizeLarge;
-    self.install.toolTip = @"Read the package and install complete, compatible mods from verified downloads.";
+    self.install.toolTip = @"Review compatible mods and selected data files from verified downloads.";
     for (NSTextField *field in @[self.titleField,self.info]) {
         field.lineBreakMode = NSLineBreakByTruncatingTail;
         [field setContentCompressionResistancePriority:200 forOrientation:NSLayoutConstraintOrientationHorizontal];
@@ -1156,7 +1156,7 @@ static NSScrollView *WJDetails(NSTextView **output) {
     NSUInteger compatible = 0, partial = 0, native = 0;
     for (NSDictionary *entry in entries) {
         compatible += [entry[@"compatible"] boolValue];
-        partial += [entry[@"support"] isEqual:@"Partial FME"];
+        partial += [entry[@"support"] isEqual:@"Partial FME"] || [entry[@"support"] isEqual:@"Data only"];
         native += [entry[@"support"] hasPrefix:@"Native"];
     }
     self.support.stringValue = entries ? [NSString stringWithFormat:
@@ -1178,11 +1178,19 @@ static NSScrollView *WJDetails(NSTextView **output) {
 
 - (void)scopeChanged:(id)sender { [self updateDownload]; }
 
+// The public catalog only lists archives. VNV's compatible selection also
+// depends on which files the package places in each mixed mod.
+- (BOOL)needsPackageForDownload {
+    if (self.failures[self.selected.identifier ?: @""]) return YES;
+    return self.scope.indexOfSelectedItem == 0 && !self.selected.localPackage && self.selected.packageURL &&
+           [self.gameDir isEqual:@"FalloutNV"] && [self.selected.title localizedCaseInsensitiveContainsString:@"Viva New Vegas"];
+}
+
 - (void)updateDownload {
     NSArray *entries = self.selectedEntries;
     long long total = 0;
     for (NSDictionary *entry in entries) total += MAX(0, [entry[@"size"] longLongValue]);
-    BOOL fallback = self.failures[self.selected.identifier ?: @""] != nil;
+    BOOL fallback = [self needsPackageForDownload];
     self.download.title = fallback ? @"Load Package…" :
         (total ? [@"Download · " stringByAppendingString:WJSize(total)] : @"Download");
     self.download.enabled = !self.progress && !self.selected.unavailable && (entries.count || fallback);
@@ -1196,7 +1204,7 @@ static NSScrollView *WJDetails(NSTextView **output) {
 - (void)showQueue:(id)sender { [FNVWabbajackWindow showQueueForGame:self.gameDir]; }
 
 - (void)downloadList:(id)sender {
-    if (self.failures[self.selected.identifier]) {
+    if ([self needsPackageForDownload]) {
         [self loadPackage:self.selected install:NO];
         return;
     }
@@ -1282,7 +1290,7 @@ static NSScrollView *WJDetails(NSTextView **output) {
     [profiles addItemsWithTitles:plan.profiles];
     NSAlert *alert = [NSAlert new];
     alert.messageText = [@"Install " stringByAppendingString:list.title];
-    alert.informativeText = @"Choose the source profile. MacBeth will prepare complete mods from verified archives and show any omissions before creating a separate profile.";
+    alert.informativeText = @"Choose the source profile. MacBeth will verify the files and show data-only imports and skipped mods before creating a separate profile.";
     alert.accessoryView = profiles;
     [alert addButtonWithTitle:@"Prepare"];
     [alert addButtonWithTitle:@"Cancel"];
@@ -1317,9 +1325,19 @@ static NSScrollView *WJDetails(NSTextView **output) {
             NSTextView *text;
             NSScrollView *scroll = WJDetails(&text);
             scroll.frame = NSMakeRect(0,0,510,240);
+            NSMutableArray<NSString *> *ready = [NSMutableArray array];
+            for (NSDictionary *mod in plan.mods) {
+                NSString *line = mod[@"name"];
+                if ([mod[@"dataOnly"] boolValue]) {
+                    line = [line stringByAppendingString:@" — data only"];
+                    NSString *note = mod[@"nativeNote"];
+                    if (note.length) line = [line stringByAppendingFormat:@" (%@)", note];
+                }
+                [ready addObject:line];
+            }
             text.string = [NSString stringWithFormat:@"Profile INIs\n%@\n\nReady\n%@\n\nSkipped\n%@",
                 [plan.profileINIs componentsJoinedByString:@"\n"],
-                [[plan.mods valueForKey:@"name"] componentsJoinedByString:@"\n"],
+                [ready componentsJoinedByString:@"\n"],
                 [plan.skipped componentsJoinedByString:@"\n"]];
             review.accessoryView = scroll;
             if (plan.mods.count) [review addButtonWithTitle:@"Create Profile…"];

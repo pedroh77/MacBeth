@@ -59,19 +59,6 @@ static NSString *DeterministicModIdentifier(NSString *name, NSArray<NSString *> 
             SanitizedModSlug(name), digest[0], digest[1], digest[2], digest[3]];
 }
 
-static NSArray<NSString *> *PathParts(id path) {
-    // YUP has literal directories such as Sound/fx/amb/~casinos.
-    if (![path isKindOfClass:NSString.class] || [path hasPrefix:@"~"]) return nil;
-    NSArray *parts = [[path stringByReplacingOccurrencesOfString:@"\\" withString:@"/"]
-                      componentsSeparatedByString:@"/"];
-    for (NSString *part in parts) {
-        if (!part.length || [part isEqual:@"."] || [part isEqual:@".."] ||
-            [part containsString:@":"] ||
-            [part rangeOfCharacterFromSet:NSCharacterSet.controlCharacterSet].location != NSNotFound) return nil;
-    }
-    return parts;
-}
-
 static BOOL Extract(NSURL *archive, NSURL *folder, BOOL inlineOnly, NSError **error) {
     if (![NSFileManager.defaultManager createDirectoryAtURL:folder withIntermediateDirectories:YES
                                                 attributes:nil error:error]) return NO;
@@ -89,7 +76,7 @@ static BOOL Extract(NSURL *archive, NSURL *folder, BOOL inlineOnly, NSError **er
 }
 
 static NSURL *RegularFile(NSURL *folder, NSString *relative) {
-    if (!PathParts(relative).count) return nil;
+    if (!FNVWabbajackPathParts(relative).count) return nil;
     NSURL *file = [folder URLByAppendingPathComponent:relative];
     if (![file.URLByResolvingSymlinksInPath.path hasPrefix:
           [folder.URLByResolvingSymlinksInPath.path stringByAppendingString:@"/"]]) return nil;
@@ -201,7 +188,7 @@ static NSArray *ReadLines(NSURL *url) {
             ![state[@"$type"] hasPrefix:@"GameFileSource"] || ![archive[@"Hash"] isKindOfClass:NSString.class] ||
             ![state[@"Game"] isKindOfClass:NSString.class] ||
             ![[FNVWabbajack gameDirForListGame:state[@"Game"]] isEqual:list.gameDir]) continue;
-        NSArray *parts = PathParts(state[@"GameFile"]);
+        NSArray *parts = FNVWabbajackPathParts(state[@"GameFile"]);
         if (parts.count == 2 && [parts[0] caseInsensitiveCompare:@"Data"] == NSOrderedSame &&
             [@[@"esm",@"esp",@"bsa"] containsObject:[parts.lastObject pathExtension].lowercaseString])
             gameFiles[archive[@"Hash"]] = parts.lastObject;
@@ -214,7 +201,7 @@ static NSArray *ReadLines(NSURL *url) {
     NSMutableDictionary *profiles = [NSMutableDictionary dictionary];
     for (id directive in plan.directives) {
         if (![directive isKindOfClass:NSDictionary.class]) continue;
-        NSArray<NSString *> *parts = PathParts(directive[@"To"]);
+        NSArray<NSString *> *parts = FNVWabbajackPathParts(directive[@"To"]);
         if (parts.count != 3 || ![parts.firstObject.lowercaseString isEqual:@"profiles"]) continue;
         NSString *leaf = parts.lastObject.lowercaseString;
         BOOL ini = [@[@"fallout.ini", @"falloutcustom.ini", @"falloutprefs.ini", @"oblivion.ini",
@@ -281,6 +268,13 @@ static NSArray *ReadLines(NSURL *url) {
         @"nvse/plugins/mlf.dll": @"Windows DLL skipped. MacBeth raises the open-file limit when available.",
         @"nvse/plugins/crashlogger.dll": @"Windows DLL skipped. MacBeth logs memory faults in its own format.",
         @"nvse/plugins/improved_console.dll": @"Windows DLL skipped. FME prints typed results for console queries.",
+        @"nvse/plugins/fallout shader loader.dll": @"FME loads compatible loose shaders in profile order. Shaders that require extra DLL parameters stay inactive by default.",
+        @"nvse/plugins/highreslocalmaps.dll": @"FME reads HighResLocalMaps.ini to set the local map resolution.",
+        @"nvse/plugins/lodflickerfix.dll": @"FME imports the shaders. Experimental Reverse-Z is disabled by default.",
+        @"nvse/plugins/depthresolve.dll": @"The shaders are imported. FME keeps the original depth of field shaders until depth parameters are available.",
+        @"nvse/plugins/vanillaplusterrain.dll": @"The shaders are imported. FME keeps the original terrain shaders until terrain parameters are available.",
+        @"nvse/plugins/vanillaplusparticles.dll": @"The shaders are imported. Particle shaders that require additional parameters stay inactive by default.",
+        @"nvse/plugins/johnnyguitar.dll": @"FME reads JohnnyGuitar.ini for script queries. Some gameplay fixes are still pending.",
         @"nvse/plugins/weapon_lag_fix.dll": @"Windows DLL skipped. FME can bypass the minimum-frame sleep for the weapon HUD timer.",
         @"nvse/plugins/vatslagfix.dll": @"Windows DLL skipped. FME can refresh VATS targets when the menu requests an update.",
         @"nvse/plugins/muzzleflashfix.dll": @"Windows DLL skipped. FME can synchronize muzzle flash light visibility with flash activity.",
@@ -291,13 +285,16 @@ static NSArray *ReadLines(NSURL *url) {
         @"nvse/plugins/alpha fixes.dll": @"Windows DLL skipped. FME can adjust alpha blending and transparency multisampling for texture effects and particles.",
         @"nvse/plugins/viewmodelshakefix.dll": @"Windows DLL skipped. FME can stabilize the viewmodel position during rendering."
     } : nil;
+    NSDictionary<NSString *, NSSet<NSString *> *> *mixed = self.falloutNV ?
+        [FNVModlistIO falloutNVDataFilesForDirectives:self.directives] : nil;
+    NSMutableDictionary *nativeNotes = [NSMutableDictionary dictionary];
     NSString *itrHash = nil;
     for (NSDictionary *entry in entries)
         if (self.falloutNV && [entry[@"itrScripts"] boolValue] && [entry[@"compatible"] boolValue] &&
             [entry[@"game"] isEqual:@"FalloutNV"]) itrHash = entry[@"hash"];
     for (id directive in self.directives) {
         if (![directive isKindOfClass:NSDictionary.class]) continue;
-        NSArray<NSString *> *parts = PathParts(directive[@"To"]);
+        NSArray<NSString *> *parts = FNVWabbajackPathParts(directive[@"To"]);
         if (parts.count < 3 || ![parts[0].lowercaseString isEqual:@"mods"]) continue;
         NSString *key = parts[1].lowercaseString;
         if (!names[key] || [parts[2].lowercaseString isEqual:@"meta.ini"]) continue;
@@ -314,6 +311,11 @@ static NSArray *ReadLines(NSURL *url) {
         if (self.falloutNV && [key isEqual:@"the mod configuration menu"] &&
             ([relative.lowercaseString isEqual:@"nvse/plugins/mcm.dll"] ||
              [relative.lowercaseString isEqual:@"nvse/plugins/mcm.pdb"])) {
+            continue;
+        }
+        if (mixed[key] && ![mixed[key] containsObject:relative.lowercaseString]) {
+            NSString *note = nativeServices[relative.lowercaseString];
+            if (note) nativeNotes[key] = note;
             continue;
         }
         if ([@[@"dll",@"asi",@"exe",@"dylib",@"so",@"bundle",@"bat",@"cmd",@"sh"] containsObject:leaf.pathExtension] ||
@@ -340,7 +342,7 @@ static NSArray *ReadLines(NSURL *url) {
                 NSMutableArray<NSString *> *validated = [NSMutableArray array];
                 BOOL valid = YES;
                 for (NSUInteger i = 1; i < path.count; i++) {
-                    NSArray<NSString *> *segments = PathParts(path[i]);
+                    NSArray<NSString *> *segments = FNVWabbajackPathParts(path[i]);
                     if (!segments.count) { valid = NO; break; }
                     [validated addObject:[segments componentsJoinedByString:@"/"]];
                 }
@@ -351,7 +353,7 @@ static NSArray *ReadLines(NSURL *url) {
                 }
             }
         }
-        if (!group.length || !PathParts(source).count) {
+        if (!group.length || !FNVWabbajackPathParts(source).count) {
             rejected[key] = @"unsupported patch or nested archive";
             continue;
         }
@@ -457,7 +459,12 @@ static NSArray *ReadLines(NSURL *url) {
         if (rejected[key] || ![populated containsObject:key]) {
             [skipped addObject:[NSString stringWithFormat:@"%@ — %@", names[key], rejected[key] ?: @"no data files"]];
         } else {
-            [mods addObject:@{@"name":names[key], @"id":directories[key]}];
+            NSMutableDictionary *record = [@{@"name":names[key], @"id":directories[key]} mutableCopy];
+            if (mixed[key]) {
+                record[@"dataOnly"] = @YES;
+                if (nativeNotes[key]) record[@"nativeNote"] = nativeNotes[key];
+            }
+            [mods addObject:record];
         }
     }
     if (progress.cancelled) return NO;

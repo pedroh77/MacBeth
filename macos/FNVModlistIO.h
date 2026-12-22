@@ -69,6 +69,7 @@ typedef NS_ENUM(NSInteger, FNVModCompatStatus) {
 @property (nonatomic, copy) NSString *wabbajackHash;
 @property (nonatomic) BOOL settingsOnly;
 @property (nonatomic) BOOL itrScripts;
+@property (nonatomic) BOOL dataOnly;                 // selective FalloutNV mixed-mod data companion import
 @property (nonatomic) BOOL hasBinaryPatch;
 @property (nonatomic) long long archiveSize;
 @property (nonatomic, copy) NSString *localArchivePath;       // non-empty when already cached locally
@@ -97,6 +98,8 @@ typedef NS_ENUM(NSInteger, FNVModCompatStatus) {
 
 #pragma mark - IO
 
+FOUNDATION_EXPORT NSArray<NSString *> *FNVWabbajackPathParts(id path);
+
 @interface FNVModlistIO : NSObject
 
 // Streaming SHA-256 of a file (64 KiB chunks through CC_SHA256). 64-char lowercase hex, nil on error.
@@ -109,6 +112,9 @@ typedef NS_ENUM(NSInteger, FNVModCompatStatus) {
 // Resolves a cached archive for an entry inside downloadsDir: exact/case-insensitive file name
 // first, then a SHA-256 scan over the archive files present there.
 + (NSString *)locateLocalArchiveForEntry:(FNVModlistEntry *)entry downloadsDir:(NSURL *)downloadsDir;
+
+// Lowercase MO2 folder names mapped to the permitted relative data paths for mixed mods.
++ (NSDictionary<NSString *, NSSet<NSString *> *> *)falloutNVDataFilesForDirectives:(NSArray *)directives;
 
 // Flags known Windows-only native code (x86 DLL, script extender, injector, ENB/ReShade, ...).
 + (FNVModCompatStatus)analyzeCompatibilityForModName:(NSString *)name

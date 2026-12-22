@@ -24,3 +24,5 @@ with tempfile.TemporaryDirectory() as temp:
     print('PASS: production build (no ledger) validated allocation/reallocation/reuse')
     subprocess.run([str(fast),'uninit'],check=True,timeout=20)
     print('PASS: production build gmalloc_uninit')
+    subprocess.run([str(fast),'foreign-free'],check=True,timeout=20)
+    print('PASS: production build ignores foreign/unaligned frees, sizes and reallocs')

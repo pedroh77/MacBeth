@@ -191,10 +191,16 @@ static uint32_t gmalloc_u(uint32_t size, int zero) {
     return allocation_record(p+HDR,size,csize(c)-HDR,(uint32_t)c);
 }
 
+// Only blocks carved from this heap are safe to free/size/realloc. Game-owned
+// allocations live below HEAP_LO (and may not be 16-aligned), so ignore them.
+static inline int gheap_owns(uint32_t q) { return q >= HEAP_LO + HDR && q < brk_ && (q & 15u) == 0; }
+
 static void gfree_u(uint32_t q) {
     if (!q) return;
 #ifdef FNV_HEAP_DEBUG
     Allocation *a=allocation_check(q);a->live=0;
+#else
+    if (!gheap_owns(q)) return;
 #endif
     uint32_t p = q - HDR, c = G32(p + 4);
     if (c == 0xFFFFFFFFu) {                      // huge: onto the reuse list
@@ -214,13 +220,16 @@ static uint32_t gsize_u(uint32_t q){
 #ifdef FNV_HEAP_DEBUG
     return q?allocation_check(q)->size:0;
 #else
-    return q?G32(q-HDR):0;
+    return (q && gheap_owns(q)) ? G32(q - HDR) : 0;
 #endif
 }
 uint32_t gsize(uint32_t q) { L;uint32_t n=gsize_u(q);UL;return n; }
 
 static uint32_t grealloc_u(uint32_t q, uint32_t size) {
     if (!q) return gmalloc_u(size, 1);
+#ifndef FNV_HEAP_DEBUG
+    if (!gheap_owns(q)) return gmalloc_u(size, 1);
+#endif
     uint32_t old = gsize_u(q);
     uint32_t c = G32(q - HDR + 4);
     if (c != 0xFFFFFFFFu && (uint64_t)size + HDR <= csize((int)c)) {

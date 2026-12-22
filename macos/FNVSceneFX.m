@@ -47,6 +47,7 @@
 #include <string.h>
 #include "FNVDisplay.h"
 #include "FNVSceneFX.h"
+#include "FNVSceneDepth.h"
 #include "FNVFrameGPUTrace.h"
 #include "FNVFramePolicy.h"
 #include "scene_camera.h"
@@ -88,7 +89,7 @@ typedef struct {
     float godray_intensity, contact_strength, qw, qh; // exact quarter-res dimensions
     uint32_t has_cam, has_fp, dirs, steps, color_srgb, depth_ok;
     float dof_on;          // Phase 4: 1 when the subtle depth-of-field passes ran this frame
-    uint32_t pad_tail;     // keeps the struct a multiple of 8, as it always was
+    uint32_t reverse_z;
 } SFXUniforms;
 // sizeof(SFXU) in MSL, given the same field order and 8-byte float2 alignment.
 _Static_assert(sizeof(SFXUniforms) == 224, "SFXUniforms must match struct SFXU in the shader");
@@ -177,7 +178,7 @@ static NSString *const kSFXShaderSource =
     @"    float godray_intensity, contact_strength, qw, qh; // exact quarter-res dimensions\n"
     @"    uint has_cam, has_fp, dirs, steps, color_srgb, depth_ok;\n"
     @"    float dof_on;      // Phase 4: 1 when the subtle depth-of-field passes ran this frame\n"
-    @"    uint pad_tail;     // keeps the struct a multiple of 8, as the C struct is\n"
+    @"    uint reverse_z;\n"
     @"};\n"
     @"// Must match sizeof(SFXUniforms) in macos/FNVSceneFX.m.\n"
     @"static_assert(sizeof(SFXU) == 224, \"SFXU must match SFXUniforms\");\n"
@@ -269,7 +270,8 @@ static NSString *const kSFXShaderSource =
     @"\n"
     @"// NiFrustum's exact D3D depth expansion (see macos/FNVSceneFX.m: same formula on the host).\n"
     @"static inline float sfx_linearize(float z, constant SFXU &u) {\n"
-    @"    float den = 1.0f - z / u.ff;\n"
+    @"    // Avoid losing precision at long range by subtracting tiny reversed depths from one.\n"
+    @"    float den = u.reverse_z ? (u.near_z / u.far_z + z / u.ff) : (1.0f - z / u.ff);\n"
     @"    return (den > u.near_half_k) ? (u.near_z / den) : u.far_z;\n"
     @"}\n"
     @"\n"
@@ -301,7 +303,7 @@ static NSString *const kSFXShaderSource =
     @"    float z = scene_depth.sample(sfx_s_near, uv);\n"
     @"    // Meters, not half: the far plane is 200000+ units (~2857+ m), which overflows fp16.\n"
     @"    float dv = sfx_linearize(z, u) * u.u2m;\n"
-    @"    float sky = z >= 0.9995f ? 1.0f : 0.0f;\n"
+    @"    float sky = (u.reverse_z ? z <= 0.0005f : z >= 0.9995f) ? 1.0f : 0.0f;\n"
     @"    float fp = 0.0f;\n"
     @"    if (u.has_fp != 0u) {\n"
     @"        // Check all four full-resolution pixels in this half-res cell so thin first-person\n"
@@ -335,7 +337,7 @@ static NSString *const kSFXShaderSource =
     @"    uint2 sp = min(uint2(uv * float2(dw, dh)), uint2(dw - 1u, dh - 1u));\n"
     @"    float z = scene_depth.read(sp, 0u);\n"
     @"    float dv = sfx_linearize(z, u) * u.u2m;\n"
-    @"    float sky = z >= 0.9995f ? 1.0f : 0.0f;\n"
+    @"    float sky = (u.reverse_z ? z <= 0.0005f : z >= 0.9995f) ? 1.0f : 0.0f;\n"
     @"    float fp = 0.0f;\n"
     @"    if (u.has_fp != 0u) {\n"
     @"        uint fw = fp_depth.get_width(), fh = fp_depth.get_height();\n"
@@ -2354,6 +2356,7 @@ void fnv_mtld3d_scene_hook(void *device_p, void *cb_p,
         int fp_compat = (fpdepth && depth && fpdepth.sampleCount == depth.sampleCount) ? 1 : 0;
         u.has_fp = fp_compat ? 1u : 0u;
         u.depth_ok = depth ? 1u : 0u;
+        u.reverse_z = fnv_scene_depth_reversed();
         u.color_srgb = sfx_is_srgb(color.pixelFormat) ? 1u : 0u;
         u.dof_on = (float)dof_on;
 
@@ -2364,13 +2367,13 @@ void fnv_mtld3d_scene_hook(void *device_p, void *cb_p,
         if (sfx_diag_frames == 1u ||
             (sfx_diag_frames % 300u == 0u && getenv("FNV_SCENE_SUN_DEBUG") && getenv("FNV_SCENE_SUN_DEBUG")[0] != '0')) {
             fprintf(stderr,
-                    "[scene-fx] frame=%u %lux%lu(ms=%lu) cam=%u near=%.1f far=%.0f depth=%lux%lu(ms=%lu) fp=%u "
+                    "[scene-fx] frame=%u %lux%lu(ms=%lu) cam=%u near=%.1f far=%.0f depth=%lux%lu(ms=%lu) fp=%u reverse_z=%u "
                     "sun=%u(above=%u dir=%.2f,%.2f,%.2f vis=%.2f,%.2f,%.2f vab=%u) gtao=%d bloom=%d tm=%d gr=%d sscs=%d dof=%d\n",
                     sfx_diag_frames, (unsigned long)w, (unsigned long)h, (unsigned long)color.sampleCount,
                     u.has_cam, u.near_z, u.far_z,
                     (unsigned long)(depth ? depth.width : 0), (unsigned long)(depth ? depth.height : 0),
                     (unsigned long)(depth ? depth.sampleCount : 0),
-                    u.has_fp, (unsigned)has_sun, (unsigned)(has_sun ? sun.above_horizon : 0),
+                    u.has_fp, u.reverse_z, (unsigned)has_sun, (unsigned)(has_sun ? sun.above_horizon : 0),
                     u.sun_dx, u.sun_dy, u.sun_dz,
                     u.vis_sun_dx, u.vis_sun_dy, u.vis_sun_dz, (unsigned)(u.vis_sun_above > 0.5f),
                     cfg.gtao, cfg.bloom, cfg.tonemap, cfg.godrays, cfg.contact_shadows, cfg.dof);
