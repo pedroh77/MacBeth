@@ -13,6 +13,7 @@ def setup():
     return [
         '@keydown 57', '@wait 5', '@keyup 57', '@wait 110',
         'coc GSProspectorSaloonInterior', '@wait 180',
+        'player.setpos x -195', 'player.setpos y -460', 'player.setpos z 3462', '@wait 10',
         *(['@t ClickMenuButton "MessageMenu/MM_Button"', '@wait 65'] * 15),
         'player.getitemcount f', 'player.additem f 24', 'player.getitemcount f',
         'player.removeitem f 11', 'player.getitemcount f', 'player.additem e3778 1',
@@ -50,7 +51,8 @@ def combat():
     counts = ['player.getitemcount 8ed03', 'player.getitemcount 140add']
     return [
         '@wait 60', 'load GPStart', '@wait 300',
-        *(['@t ClickMenuButton "MessageMenu/MM_Button"', '@wait 40'] * 5),
+        # Base can queue DLC and tutorial popups well after the saloon appears.
+        *(['@t ClickMenuButton "MessageMenu/MM_Button"', '@wait 40'] * 30),
         'player.additem e3778 1', 'player.additem 8ed03 120', 'player.equipitem e3778 0 1',
         'player.setangle x 75', '@wait 80', '@t player.GetEqObj 5', '@t GetActiveMenuMode',
         *counts, '@wait 820', *counts, '@t GetActiveMenuMode', '@t GetVATSMode',
@@ -58,16 +60,16 @@ def combat():
     ]
 
 
-COMBAT_INPUTS = """1490 tap 19
-1500 tap 29
-1630 tap 29
-1690 click 0
-1770 click 0
-1850 click 0
-1930 click 0
-2010 click 0
-2090 click 0
-2700 quit
+COMBAT_INPUTS = """2490 tap 19
+2500 tap 29
+2630 tap 29
+2690 click 0
+2770 click 0
+2850 click 0
+2930 click 0
+3010 click 0
+3090 click 0
+3700 quit
 """
 
 
@@ -83,7 +85,7 @@ def verify_combat(log, extended):
         raise SystemExit(f'Missing combat fixes. Expected {fixes}')
     after = log.partition('autorun: load GPStart -> ran')[2]
     for token in ('player.GetEqObj 5 = form 000E3778', 'T GetVATSMode = 0',
-                  'GetUIFloat "HUDMainMenu/visible" = 1', 'script quit at frame 2700'):
+                  'GetUIFloat "HUDMainMenu/visible" = 1', 'script quit at frame 3700'):
         if token not in after:
             raise SystemExit(f'Missing combat event: {token}')
     if re.findall(r'T GetActiveMenuMode = (\d+)', after) != ['0', '0']:
@@ -102,6 +104,51 @@ def verify_combat(log, extended):
     print('9mm rounds', ammo, 'casings', cases)
 
 
+# Set the actual weapon and ammo records in this disposable process only.
+CLIP_SCRIPT = """scn VNVClipProbe
+ref pistol
+ref rounds
+int cost
+float chance
+begin function {}
+    let pistol := GetFormFromMod "FalloutNV.esm" "000E3778"
+    let rounds := GetFormFromMod "FalloutNV.esm" "0008ED03"
+    SetWeaponAmmoUse 3 pistol
+    SetAmmoConsumedPercent 100 rounds
+    let cost := GetWeaponAmmoUse pistol
+    let chance := GetAmmoConsumedPercent rounds
+    PrintToConsole "VNVClip cost %.0f chance %.0f" cost chance
+end
+"""
+
+
+def clip_probe(script):
+    setup_steps = combat()
+    setup_steps = setup_steps[:setup_steps.index('player.getitemcount 8ed03')]
+    sample = ['player.getitemcount 8ed03', 'player.getitemcount 140add', '@t GetGameDaysPassed']
+    return [
+        *setup_steps, f'@script {script.resolve()}', '@t SetPlayerCurrentAmmoRounds 2',
+        '@t GetPlayerCurrentAmmoRounds', *sample, '@wait 820', *sample, '@t GetActiveMenuMode',
+    ]
+
+
+def verify_clip(log):
+    after = log.partition('autorun: load GPStart -> ran')[2]
+    for marker in ('VNVClip cost 3 chance 100', 'T GetPlayerCurrentAmmoRounds = 2',
+                   'script quit at frame 3700', 'burstCasings=1'):
+        if marker not in log:
+            raise SystemExit(f'Missing clip test event: {marker}')
+    counts = [float(x) for x in re.findall(r'GetItemCount >> ([0-9.]+)', after)]
+    if len(counts) != 4 or counts[0] - counts[2] != 2 or counts[3] - counts[1] != 2:
+        raise SystemExit(f'Expected exactly two spent rounds and two returned cases. Saw {counts}')
+    days = [float(x) for x in re.findall(r'T GetGameDaysPassed = ([0-9.]+)', after)]
+    if len(days) != 2 or days[1] <= days[0]:
+        raise SystemExit(f'Clock did not advance: {days}')
+    if re.findall(r'T GetActiveMenuMode = (\d+)', after) != ['0', '0']:
+        raise SystemExit('Expected gameplay before and after clip test')
+    print('Partial clip consumed two rounds and returned two casings. Clock samples', days)
+
+
 def vats():
     # PlaceAtMe picks navigable floor around the player. Sweep the camera so
     # that a settler is in view for at least one real keyboard press.
@@ -111,6 +158,7 @@ def vats():
         '@keydown 57', '@wait 5', '@keyup 57', '@wait 80', 'load GPStart', '@wait 310',
         dialog, '@wait 60', dialog, '@wait 70', dialog, '@wait 65',
         *([dialog, '@wait 40'] * 14), '@wait 30', *sample,
+        'player.setpos x -195', 'player.setpos y -460', 'player.setpos z 3462', '@wait 10',
         'player.placeatme 104f02 3 160 0', '@wait 12', 'tai', 'player.setangle x 10',
     ]
     for angle in range(0, 360, 45):
@@ -151,7 +199,10 @@ def roundtrip():
     check = ['player.getitemcount f', 'getstage 10a214', '@t player.GetEqObj 5']
     return [
         '@keydown 57', '@wait 5', '@keyup 57', '@wait 80', 'load GPStart', '@wait 300',
-        *([dialog, '@wait 60'] * 10), 'player.placeatme 9189c 1 120 0', '@wait 220',
+        *([dialog, '@wait 60'] * 10),
+        'player.setpos x -195', 'player.setpos y -460', 'player.setpos z 3462', '@wait 10',
+        'player.placeatme 9189c 1 120 0', '@wait 220',
+        dialog, '@wait 20', dialog, '@wait 20',
         'player.IsInCombat', 'player.additem f 7', *check, 'save GPCombat', '@wait 120',
         'player.removeitem f 7', 'player.getitemcount f', 'load GPCombat', '@wait 360',
         *check, '@t GetUIFloat "HUDMainMenu/visible"',
@@ -306,7 +357,7 @@ def verify_render(log, extended, reverse_z):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('prepare', 'verify', 'verify-roundtrip', 'verify-vats', 'verify-combat', 'verify-render'))
+    parser.add_argument('mode', choices=('prepare', 'verify', 'verify-roundtrip', 'verify-vats', 'verify-combat', 'verify-clip', 'verify-render'))
     parser.add_argument('path', type=Path)
     parser.add_argument('--extended', action='store_true', help='check the Extended profile')
     parser.add_argument('--reverse-z', action='store_true', help='check the Reverse-Z policy')
@@ -320,6 +371,12 @@ if __name__ == '__main__':
         (args.path / 'inputs').write_text(INPUTS)
         (args.path / 'vats-inputs').write_text(VATS_INPUTS)
         (args.path / 'combat-inputs').write_text(COMBAT_INPUTS)
+        script = args.path / 'clip.txt'
+        script.write_text(CLIP_SCRIPT)
+        (args.path / 'clip').write_text('\n'.join(clip_probe(script)))
+        (args.path / 'clip-inputs').write_text('2490 tap 19\n2860 click 0\n3700 quit\n')
+    elif args.mode == 'verify-clip':
+        verify_clip(args.path.read_text(errors='replace'))
     elif args.mode == 'verify-combat':
         verify_combat(args.path.read_text(errors='replace'), args.extended)
     elif args.mode == 'verify-vats':
