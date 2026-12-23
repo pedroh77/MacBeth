@@ -275,7 +275,7 @@ The isolated check inspected the full package to build the compatible download q
 ### Phase 3 runtime configs and loose shader loading, 2026-12-22
 
 > [!NOTE]
-> These changes supersede the earlier `jip_ln_nvse.ini` / fixed-`GetJohnnyPatch` / missing-shader-loader findings in the addendum above (those paragraphs are preserved as the pre-Phase-3 baseline). All changes below are currently uncommitted in `MacBeth` and `upstream/fme` pending a full app rebuild and in-game check.
+> These changes supersede the earlier `jip_ln_nvse.ini` / fixed-`GetJohnnyPatch` / missing-shader-loader findings in the addendum above (those paragraphs are preserved as the pre-Phase-3 baseline). Phase 3 was committed and pushed (`MacBeth` `1bb66d9`, `upstream/fme` `3f8647d`).
 
 FME now consumes the native plugin configurations and loose shaders staged by Phase 3 across both Viva New Vegas Base and Extended:
 
@@ -302,7 +302,7 @@ FME now consumes the native plugin configurations and loose shaders staged by Ph
 | Phase 3 native INI loading (`jip_nvse.ini`, `JohnnyGuitar.ini`, `HighResLocalMaps.ini`, `FART.ini`, `uio/settings.ini`, `itr-nvse.ini`, companion INIs) | Done (uncommitted) | Covered by `test_vnv_phase3_configs_and_shaders()`; pending runtime smoke test after rebuild. |
 | Phase 3 loose shader loader (`0x00b7fac0`) + CTAB compatibility filter | Verified in the FME bridge | Standalone overrides load by default. The original lookup handles deferred names. Visual verification is pending. |
 | Native `LODFlickerFix` Reverse-Z hooks | Implemented, gated off | Enable via `Data/Config/MacBethVNV.ini` `[Fixes] LODFlickerFix=1` for visual validation. |
-| Companion-DLL shader constants (`DepthResolve`, `VanillaPlusTerrain`, `VanillaPlusParticles`) & remaining gameplay DLLs (`ThirdPersonAimFix`, `MoonlightNVSE`, `CloudUpgrade`, `BetterCaravan`, `hNVSE`, `DiaMoveNVSE`, `HDPipboy`, `HighResWaterFog`, `ViewmodelShadingFix`, `ClimateControl`, `EngineOptimizations`, `ConsolePaste`) | Pending | INIs are parsed where present; engine/rendering behavior still needs dedicated implementation or verification. |
+| Companion-DLL shader constants (`DepthResolve`, `VanillaPlusTerrain`, `VanillaPlusParticles`) & remaining companion DLLs (`MoonlightNVSE`, `CloudUpgrade`, `BetterCaravan`, `DiaMoveNVSE`, `HDPipboy`, `HighResWaterFog`, `ViewmodelShadingFix`, `ClimateControl`, `ConsolePaste`) | Pending | INIs are parsed where present; engine/rendering behavior still needs dedicated implementation or verification. (`hNVSE`, `ThirdPersonAimFix`, and `EngineOptimizations` resolved in Phase 4 below.) |
 
 Verification:
 
@@ -359,3 +359,80 @@ Validated all four combinations (**VNV Base** and **VNV Extended**, each with `L
     * `upstream/fme/fme_nvse_refs.c` (`token_add`): avoid allocating an empty `ExtraDataList` when `health == -1.0f` and no owner/rank/script extra data is needed (`AddItemAlt` on ammo/misc/aid).
     * Added regression tests in `tests/heap_diagnostics_test.c`/`.py` (`foreign-free`) and `tests/fme_vnv_test.c` (`FormHeap_Free` dispatch in `c_baseremove`).
 * **Visual comparison & policy:** Standard and Reverse-Z rendered door transitions, saloon interiors (including Extended volumetric window light shafts), Lake Mead water/reflections/shoreline, campfire/Flamer/plasma particles, blood decals (`GDECAL.*`), first-person viewmodels, and HUD cleanly with no depth-sorting or SceneFX artifacts; in Extended Reverse-Z, distant Fortification Hill rock object LODs rendered cleanly over landscape LOD without forward-Z clipping. Keep `LODFlickerFix` opt-in (`[Fixes] LODFlickerFix=1` in `Data/Config/MacBethVNV.ini`) while VATS/third-person/interior edge cases and the deferred Vanilla Plus Terrain/Particles native constant providers remain open.
+
+### Phase 4 engine & gameplay audit and implementation, 2026-12-22
+
+Audited every winning INI across VNV 11.8.26 **Base** and **Extended** (applying `modlist.json` priority + sorted `Tweaks/INIs/*.ini` overrides):
+
+| Mod / INI | Active keys (Base / Extended) | Phase 4 resolution |
+| --- | --- | --- |
+| **hNVSE** (`NVSE/Plugins/hNVSE.ini`) | `[Main] bMergeRegionLists=1` | **Implemented natively** (`0x4151fd` in `ExtraDataList::Load` `XCLR`, `fme_hnvse_merge_xclr`): lazily loads `hNVSE.ini` before frame 0 and merges prior `ExtraRegionList` (`kExtraData_RegionList=4`) entries into the incoming `TESRegionList` via `TESRegionList::AddRegion` (`0x4f6600`) before `SetRegionList` (`0x41bbd0`). Verified live in VNV Extended (`hNVSE: merged 25 XCLR cell region list(s)` on Goodsprings load with `Strip Lights Region Fix.esm` + `YUP`). |
+| **Third Person Aim Fix** (`config/ThirdPersonAimFix.ini`) | `[Main] iBlend=100` | **Implemented natively** (`0x5237f8` in `TESObjectWEAP::Fire`, `fme_third_person_aim_fix`): when `shooter == g_thePlayer`, 3rd-person (`+0x64b != 0`), VATS mode != 4, and `iBlend > 0`, blends muzzle yaw/pitch (`[ebp-0x20]`/`[ebp-0x60]`) toward player crosshair aim (`rot.z + f6e4`, `rot.x`, matching 1st-person `0x5237b0..0x5237d8`) with shortest-arc yaw wrap. |
+| **Engine Optimizations** (`Tweaks/MenuConfig/InlineVanillaFunctions.json`) | 9 x86 inlining categories (0 gameplay keys) | **Superseded by MacBeth AOT arm64 + host optimizations**: the Windows DLL only micro-inlines vanilla x86 helpers at runtime and carries no gameplay/script semantics; MacBeth compiles the game AOT to arm64 (`-O1/-O2`) alongside native host O(1) topic lookup, system zlib, mtld3d, and gheap. |
+| **NVTF** (`NVSE/Plugins/NVTF.ini`) | 12 keys (`bGTCFix`, `bFPSFix`, `bfMaxTime`, `iMaxFPSTolerance=300`, `bFastExit`, `bSpiderHandsFix`, `bModifyDirectXBehavior`, `bRedoHashtables`, `bResizeHashtables`, `bEnableThreadingTweaks`, etc.) | **Covered by MacBeth runtime + `rt_dispatch.c`**: `rt_fallout_tickfix` already covers `bGTCFix`, `bFPSFix`, `bfMaxTime` (300 Hz safe floor), and framerate-independent Z-key grab pull; Phase 4 adds `rt_tickfix_slowmo_fmaxtime` in `upstream/recomp/rt_dispatch.c` to scale `fMaxTime` proportionally during `TimeGlobal` slow motion (VATS / Turbo / Implant GRX / `sgtm < 1.0`, floored at `1/600 s`). DirectX/hashtable/fast-exit/threading keys are Windows/D3D9-specific and superseded by mtld3d + macOS host runtime. |
+| **itr-nvse** (`config/itr-nvse.ini`) | 19 `[Tweaks]` keys (18 Boolean + `iInlineGlyphVisualScalePercent=88`) | **8 implemented natively** (the three combat fixes below, `bMessageBoxQuickClose`, `bConsoleLogCleaner`, `bSlowMotionPhysicsFix` via `rt_tickfix_slowmo_fmaxtime`, `bKillActorXPFix` at `0x5be379` preventing XP on already dead/dying or player targets, and `bGetLineOfSightCrashFix` at `0x59ca29` guarding null cells/SceneGraph/BaseProcess). Remaining 11 (`bAltTabMute`, `bSaveFileSize`, `bLockpickOwnerKarmaFix`, `bDoorPinchFix`, `bDoorPackageOwnershipFix`, `bMusicResetOnLoad`, `iInlineGlyphVisualScalePercent`, and 4 remaining null-deref guards) tracked for follow-up. |
+| **JIP LN** (`NVSE/Plugins/jip_nvse.ini`) | 12 `[GamePatches]` keys (`bIgnoreDTDRFix`, `bDoublePrecision`, `bProjImpactDmgFix`, `bGameDaysPassedFix`, `bHardcoreNeedsFix`, `bNoFailedScriptLocks`, `bQttSelectShortKeys`, `bVoiceModulationFix`, `bSneakBoundingBoxFix`, `uWMChance*`) | **3 active natively** (`bProjImpactDmgFix` at `0x9b7e14`, `bIgnoreDTDRFix` at `0x9b5c2d` & `0x9b60ca` in `ActorHitData::CalculateDamage`, zeroing DR and DT when `weap->flags1 & 0x08` and synced with `SetOptionalPatch`; `bDoublePrecision` is already native in `fme_expr.c`). Remaining 9 optional patches tracked for follow-up. |
+| **JohnnyGuitar** (`NVSE/Plugins/JohnnyGuitar.ini`) | 11 keys (`bNoMuzzleFlashCooldown`, `bFixFleeing`, `bFixItemStackCount`, `bFixNPCShootingAngle`, `bReset3rdPersonCamera`, `bFixDeathVoicelines`, `bRemovePlayerPainExpression`, `iFPSLimitLoadScreen=40`, `bMultipleAddItemMessages`, `bJIPFixes`, `bFixPositiveChemDuration`) | **`bNoMuzzleFlashCooldown` implemented natively** (`0x9bb225` in `MuzzleFlash::Init`, zeroing `0.1f` cooldown when `jg_patch[6]` is set). Remaining gameplay/camera patches tracked for follow-up. |
+| **Stewie Tweaks** (`nvse_stewie_tweaks.ini` + `Tweaks/INIs/*.ini`) | 104 active `[Tweaks]` keys in Base and 176 in Extended (103 and 175 switches plus `fCraftedItemHealthPct=80` in each) | **25 implemented natively across the two profiles.** The first Phase 4 pass added four options to the previous ten. The follow-up below adds eleven more. The first four were `bWeightlessWornArmor` & `bWeightlessWornPowerArmor` at `0x4d0e8a` in `GetInventoryWeight` using `TESObjectARMO + 0x78` bit `0x20`, `bDifficultyDoesntAffectNPCToNPCDamage` at `0x8808c2` in `Actor::AdjustDamageByDifficulty`, and `bSkipIntroVideo` at `0x86b0ad` skipping startup `sIntroSequence` logos. The two profiles enable different subsets. Many UI and gameplay options still need native implementations. |
+| **ShowOff** (`ShowOffNVSE.ini`) | `[INI] bPrependNewSettings=1`, `[Fixes] bFixCaravanCurrencyRemoval=1` | INI cached for script queries; `bFixCaravanCurrencyRemoval` tracked alongside `BetterCaravan`. |
+
+* **Verification of the first Phase 4 pass**
+  * Unit & bridge tests: `tests/emit_hooks_test.py` (all 10 new hooks + 4 `goto` targets validated), `tests/fme_compat_bridge_test.py` (`test_vnv_phase4_engine_gameplay` in `tests/fme_vnv_test.c`), `tests/tickfix_discover_test.py` (`test_slowmo_fmaxtime` in `tests/tickfix_discover_test.c`), `tests/heap_diagnostics_test.py`, `tests/modlist_io_test.py` (200/200), and `python3 tools/build.py host-check --game fnv` all pass.
+  * Live disposable VNV Base & Extended runs (`build/vnv-render/test-build/Fallout New Vegas.app` with all 10 new Phase 4 hooks compiled into 9 TUs, `0` traps):
+    * **VNV Base**: `native phase4: hNVSE=1, 3pAim=100, ignoreDTDR=1, noMuzzleCD=1, weightlessArmor=0/0, npcDiff=0, skipIntro=1, itrKillXP=1, itrLOS=1, itrSlowMo=1`. Equipping T-45d Power Armor (`00014e13`) kept inventory weight `89.50 → 134.50 → 134.50` (vanilla preserved). `sgtm 0.25` scaled `fMaxTime` live from `0.016000` → `0.004231` (`grab=0.515`) and restored `0.016000` at `sgtm 1`.
+    * **VNV Extended**: `native phase4: hNVSE=1, 3pAim=100, ignoreDTDR=1, noMuzzleCD=1, weightlessArmor=1/1, npcDiff=1, skipIntro=1, itrKillXP=1, itrLOS=1, itrSlowMo=1`. `bSkipIntroVideo` reached main menu without pressing Space; `hNVSE` logged `merged 25 XCLR cell region list(s)` on Goodsprings load; equipping T-45d Power Armor dropped inventory weight from `53.50` → `9.50` (45 lb worn PA = `0.00` lb, unequipped 1 lb jumpsuit restored); 3rd-person firing, `GetLineOfSight`, and `sgtm 0.25` completed with `0` traps.
+
+### Phase 4 combat and VATS follow-up, 2026-12-22
+
+Phase 4 remains open. The following 11 Stewie options now use native FME hooks. Each reads its own INI setting with the existing override order and defaults to off. The profile columns describe the options enabled in the isolated VNV 11.8.26 copies.
+
+| Setting in `[Tweaks]` | Base | Extended | Native behavior |
+| --- | --- | --- | --- |
+| `bCrouchWhileEquippingWeapons` | On | On | Treat equip and unequip as idle for the crouch check only. |
+| `bAmmoBurstCaseCountFix` | On | On | Roll for each round up to the smaller of weapon ammo use and remaining clip count. |
+| `bNPCsEarnAmmoCasings` | Off | On | Use the shooter's ammo and inventory. Apply the player's casing perk only to the player. |
+| `bPlayerMeleeDamageIgnoresScale`, `bPlayerNonMeleeDamageIgnoresScale` | Off | On | Independently use a scale multiplier of one for the player's melee and ranged damage. |
+| `bShiftIgnoresFriendlyVATS` | On | On | Filter non-hostile compass targets with either Shift key. The separate `[VATS] bHideFriendliesByDefault` setting inverts the filter. |
+| `bVATSStopFollowingDeadTargets` | On | On | Stop the VATS camera following a dying actor. |
+| `bVATSStopBurstIfTargetDead` | Off | On | End the pending burst if ammo is missing or exhausted, or the target is dying. |
+| `bVATSDequeueWeaponShotsOnDisarm` | Off | On | Destroy queued weapon shots for the disarmed target and retain other targets and body parts. |
+| `bHideCrosshairInKillcams`, `bHideHealthbarInKillcams` | On | On | Recalculate HUD visibility on entry and exit. Suppress the selected reticle and enemy health bits only while the killcam timer is active. |
+
+The bridge fixtures exercise INI loading, independent player multipliers, limited clips, deterministic casing rolls, both Shift keys and the inverse filter, camera and burst death queries, consecutive and trailing weapon shots, and HUD bit restoration. The generated hook tests check C expansion and branch labels. The fixtures do not demonstrate controller behavior or visual parity.
+
+For a disposable profile with the `GPStart` save, run `python3 tests/vnv_gameplay.py prepare <dir>`. Set `FME_AUTORUN_FRAME=600`, `FME_AUTORUN_FILE=<dir>/combat` and `FNV_INPUT_SCRIPT=<dir>/combat-inputs`. Run `python3 tests/vnv_gameplay.py verify-combat <fnv.log>` and append `--extended` for Extended. The check requires the profile's combat flags, an equipped 9mm pistol, spent ammunition, plausible casing counts, a visible HUD and gameplay outside VATS. It permits zero recovered cases because the roll is random.
+
+**Live checks.** All four disposable runs used Reverse-Z, the 22-plugin Base or 43-plugin Extended profile and the existing `GPStart` save. The test builds reused the local translation of the Steam executable. The 15 new hook blocks were emitted into private copies of eight translation units. The combat runs reused cached objects for unchanged guest code. The VATS runs used the full 452-object build. These runs did not exercise a fresh installer translation or replace the installed app.
+
+| Profile | `verify-combat` at frame 2700 | `verify-vats` at frame 3250 |
+| --- | --- | --- |
+| Base | Six shots, 120 → 114 rounds, 0 → 2 cases, HUD visible | Target menu 1056 in mode 2, then menu 0 in mode 0 after cancel |
+| Extended | Six shots, 137 → 131 rounds, 0 → 1 case, HUD visible | Target menu 1056 in mode 2, then menu 0 in mode 0 after cancel |
+
+Both logs reported the expected per-profile settings. `tests/fme_compat_bridge_test.py`, `tests/emit_hooks_test.py`, `tests/tickfix_discover_test.py` and the FNV host check passed.
+
+**Next Phase 4 work.** Exercise a multi-round weapon with a nearly empty clip, inspect NPC inventory after firing, compare damage at different player scales, and test crouching during draw and holster. Reproduce Shift filtering, disarm during queued attacks, target death mid-burst and the killcam HUD transitions in live combat. The pistol and VATS cancel runs do not establish those behaviors. Continue the remaining itr, JIP LN, JohnnyGuitar and Stewie work. Review the remaining ShowOff and save/menu settings before closing the phase.
+
+### Phase 4 projectile, armor and combat item fixes, 2026-12-22
+
+Both VNV 11.8.26 profiles enable these four fixes. Their behavior was checked against the locally cached itr-nvse 2.2.1 and JIP LN 57.30 plugin builds and the Steam executable. The game uses the native FME handlers. The DLLs are not loaded. The three itr settings follow `ReloadPluginConfig` and the JIP flag follows `SetOptionalPatch`. Missing keys leave the original behavior intact.
+
+| Option | Guest site | Behavior |
+| --- | --- | --- |
+| itr `bVATSProjectileFix` | `0x7ed34e` | After a successful menu update, refresh the hit chance and validity of each part of a type 2 projectile target. Consume the floating result of each UI update. Other target kinds retain their calculated chances. |
+| itr `bArmorDTDRFix` | `0x8d4ea5` | After the normal armor reset, invalidate the high process's cached actor values for DT (76) and DR (18). Skip actors with no form ID, no process or a lower process level. |
+| itr `bCombatItemTimerFix` | `0x99a89e` | Prevent slot zero from falling through to the second item's setting for the combat use call at `0x9dab61`. Keep the game's GMST read and timer reset. |
+| JIP `bProjImpactDmgFix` | `0x9b7e14` | Restore direct impact damage by restricting the missile's `0x8000` flag to the requested limb-pinning case. Leave the separate explosion flag and damage calculation intact. |
+
+`test_vnv_combat_fixes` in `tests/fme_vnv_test.c` covers the handlers. An isolated probe also executed the translated timer, missile and armor reset routines with controlled guest memory and simulated external calls. Given timer values 4.5 and 17.25, the original first slot used 17.25. With the fix the first slot used 4.5, while slot one and a different caller kept 17.25. The missile test checked the flag on ordinary explosive and pinning projectiles and verified stack balance on both paths.
+
+The full translation emitted 262 hook sites. Base and Extended both passed `verify-combat` and `verify-vats` with all four flags active and Reverse-Z enabled. Both consumed six rounds. Base recovered one casing and Extended three.
+
+**Live A/B gameplay validation (2026-12-23):** Built a disposable translated app (`build/p4-val/test-build/Fallout New Vegas.app`, all 262 hooks) and ran controlled OFF vs ON A/B probes across isolated copies of VNV 11.8.26 **Base** (22 plugins) and **Extended** (43 plugins) with Reverse-Z enabled (`0` traps/crashes across all runs; zero bugs found in the four implementations):
+
+| Option | Live gameplay scenario | OFF (`=0`) | ON (`=1`) |
+| --- | --- | --- | --- |
+| itr `bArmorDTDRFix` (`0x8d4ea5`) | High-process Settler (`00104f02`) equipping & unequipping T-45d Power Armor (`00014e13`, DT 22) via `GetFormFromMod` NVSE script | Base: `DT 2.00 → 2.00 → 2.00` (stale cache on equip and unequip) | Base & Extended: `DT 2.00 → 22.00` immediately on equip, `→ 0.00` on unequip |
+| JIP `bProjImpactDmgFix` (`0x9b7e14`) | Missile Launcher (`00004340` + `00029383`, `Explosives 100`) fired at stationary 5000-HP NPC (`DT=0, DR=0`, dist 180) | Base: `212.19` dmg (`5000 → 4787.81`); Extended: `209.13` dmg (`5000 → 4790.87`) | Base: `462.20` dmg (`+250.01` direct impact); Extended: `462.31` dmg (`+253.18` direct impact) |
+| itr `bCombatItemTimerFix` (`0x99a89e`) | Hostile combat NPC (`hp=80/600`, 6 Stimpaks, live GMSTs `fCombatItemRestoreTimer=3.00`, `fCombatItemBuffTimer=45.00`) in empty `GSShackVictorInt` | Extended: Stimpak #1 at `poll=18` (`stims=5`), then locked out for 45 s (`stims=5` through `poll=75`) | Extended: Stimpak #1 at `poll=18` (`stims=5`), **Stimpak #2 at `poll=60`** (`stims=4`; also `poll=38` in saloon pass). Base verified live GMSTs (`3.00`/`45.00`) and Stimpak #1 trigger (`poll=18`), sharing the identical `0x99a89e` hook. |
+| itr `bVATSProjectileFix` (`0x7ed34e`) | Hostile NPC firing live `WeapGrenadeFrag` (`00004330`, type `0xa`) in `GSShackVictorInt`, then entering VATS (`menu=1056`, `mode=2`) onto type-2 `GrenadeProjectile` | Base & Extended: `chance=0.00`, `valid=0`, UI `chance_to_hit` = **`0%`** | Base & Extended: `parts=1`, `chance=1.00`, UI `chance_to_hit` = **`94%`** (clean x87 stack) |

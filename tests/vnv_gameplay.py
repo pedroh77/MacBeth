@@ -45,6 +45,63 @@ def exercise():
     ]
 
 
+def combat():
+    # GPStart is the saloon save made by setup(). Avoid hitting a friendly NPC.
+    counts = ['player.getitemcount 8ed03', 'player.getitemcount 140add']
+    return [
+        '@wait 60', 'load GPStart', '@wait 300',
+        *(['@t ClickMenuButton "MessageMenu/MM_Button"', '@wait 40'] * 5),
+        'player.additem e3778 1', 'player.additem 8ed03 120', 'player.equipitem e3778 0 1',
+        'player.setangle x 75', '@wait 80', '@t player.GetEqObj 5', '@t GetActiveMenuMode',
+        *counts, '@wait 820', *counts, '@t GetActiveMenuMode', '@t GetVATSMode',
+        '@t GetUIFloat "HUDMainMenu/visible"',
+    ]
+
+
+COMBAT_INPUTS = """1490 tap 19
+1500 tap 29
+1630 tap 29
+1690 click 0
+1770 click 0
+1850 click 0
+1930 click 0
+2010 click 0
+2090 click 0
+2700 quit
+"""
+
+
+def verify_combat(log, extended):
+    optional = int(extended)
+    expected = (f'native combat: crouchEquip=1, burstCasings=1, npcCasings={optional}, '
+                f'vatsStopFollow=1, vatsStopBurst={optional}, vatsDisarm={optional}, '
+                f'playerNoScale={optional}/{optional}, vatsShift=1/0, killcamMask=0x48')
+    if expected not in log:
+        raise SystemExit(f'Unexpected combat settings for this profile. Expected {expected}')
+    fixes = 'native combat fixes: vatsProjectile=1, armorDTDR=1, combatTimer=1, projImpactDmg=1'
+    if fixes not in log:
+        raise SystemExit(f'Missing combat fixes. Expected {fixes}')
+    after = log.partition('autorun: load GPStart -> ran')[2]
+    for token in ('player.GetEqObj 5 = form 000E3778', 'T GetVATSMode = 0',
+                  'GetUIFloat "HUDMainMenu/visible" = 1', 'script quit at frame 2700'):
+        if token not in after:
+            raise SystemExit(f'Missing combat event: {token}')
+    if re.findall(r'T GetActiveMenuMode = (\d+)', after) != ['0', '0']:
+        raise SystemExit('Expected gameplay before and after firing')
+
+    def counts(item):
+        return [float(v) for v in re.findall(
+            rf'GetItemCount >> ([\d.]+)\s*\[fme\] autorun: player.getitemcount {item} -> ran', after)]
+
+    ammo, cases = counts('8ed03'), counts('140add')
+    if len(ammo) != 2 or len(cases) != 2 or ammo[0] <= ammo[1]:
+        raise SystemExit(f'Expected 9mm ammunition consumption. Saw {ammo}, cases {cases}')
+    # The casing roll can fail on every shot.
+    if not 0 <= cases[1] - cases[0] <= ammo[0] - ammo[1]:
+        raise SystemExit(f'Impossible casing count. Saw {ammo}, cases {cases}')
+    print('9mm rounds', ammo, 'casings', cases)
+
+
 def vats():
     # PlaceAtMe picks navigable floor around the player. Sweep the camera so
     # that a settler is in view for at least one real keyboard press.
@@ -249,7 +306,7 @@ def verify_render(log, extended, reverse_z):
 
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('prepare', 'verify', 'verify-roundtrip', 'verify-vats', 'verify-render'))
+    parser.add_argument('mode', choices=('prepare', 'verify', 'verify-roundtrip', 'verify-vats', 'verify-combat', 'verify-render'))
     parser.add_argument('path', type=Path)
     parser.add_argument('--extended', action='store_true', help='check the Extended profile')
     parser.add_argument('--reverse-z', action='store_true', help='check the Reverse-Z policy')
@@ -257,11 +314,14 @@ if __name__ == '__main__':
     if args.mode == 'prepare':
         args.path.mkdir(parents=True, exist_ok=True)
         for name, lines in [('setup', setup()), ('exercise', exercise()), ('roundtrip', roundtrip()),
-                            ('vats', vats()), ('render-base', render(False)),
+                            ('vats', vats()), ('combat', combat()), ('render-base', render(False)),
                             ('render-extended', render(True))]:
             (args.path / name).write_text('\n'.join(lines))
         (args.path / 'inputs').write_text(INPUTS)
         (args.path / 'vats-inputs').write_text(VATS_INPUTS)
+        (args.path / 'combat-inputs').write_text(COMBAT_INPUTS)
+    elif args.mode == 'verify-combat':
+        verify_combat(args.path.read_text(errors='replace'), args.extended)
     elif args.mode == 'verify-vats':
         verify_vats(args.path.read_text(errors='replace'))
     elif args.mode == 'verify-roundtrip':

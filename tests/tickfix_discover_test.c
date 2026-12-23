@@ -728,6 +728,35 @@ static void test_update_grab_scale_write(void) {
     PASS("rt_tickfix_update_full writes fZKeyComplexHelperScale every frame, rt_tickfix_update does not");
 }
 
+// Slow-motion physics: fMaxTime follows TimeGlobal::frameDelta so a 0.2x Turbo/VATS timescale
+// runs Havok at 0.2x the step, with a 1/600 s floor so tiny scales never collapse the step to 0.
+float rt_tickfix_slowmo_fmaxtime(float fMaxTime, float fClampMS, int bDisableClamp,
+                                 float frameDeltaSec);
+static void test_slowmo_fmaxtime(void) {
+    const float fmax = 1.0f / 60.0f;
+    // Normal 1.0x speed at 60 and 120 FPS: game clock == wall clock, unchanged.
+    assert(fabsf(rt_tickfix_slowmo_fmaxtime(fmax, 1000.0f / 60.0f, 0, 1.0f / 60.0f) - fmax) < 1e-7f);
+    assert(fabsf(rt_tickfix_slowmo_fmaxtime(fmax, 1000.0f / 120.0f, 0, 1.0f / 120.0f) - fmax) < 1e-7f);
+    PASS("slow-motion fMaxTime keeps vanilla step at normal 60/120 FPS speed");
+
+    // 60 FPS wall clock, 0.2x game speed: step scales by 0.2x (about 0.00331 s).
+    float wall60ms = 1000.0f / 60.0f;
+    float slow = rt_tickfix_slowmo_fmaxtime(fmax, wall60ms, 0, 0.2f / 60.0f);
+    assert(fabsf(slow - fmax * 0.2f) < 1e-6f);
+    printf("  0.2x slow motion: fMaxTime=%.6f (vanilla %.6f)\n", (double)slow, (double)fmax);
+    // Extreme 0.01x VATS: floor at 1/600 s instead of collapsing to 0.
+    float extreme = rt_tickfix_slowmo_fmaxtime(fmax, wall60ms, 0, 0.01f / 60.0f);
+    assert(fabsf(extreme - 1.0f / 600.0f) < 1e-7f);
+    PASS("slow-motion fMaxTime scales with TimeGlobal::frameDelta and floors at 1/600 s");
+
+    // Paused (bDisableClamp), zero fClamp, and invalid/zero frameDelta leave fMaxTime unchanged.
+    assert(rt_tickfix_slowmo_fmaxtime(fmax, wall60ms, 1, 0.2f / 60.0f) == fmax);
+    assert(rt_tickfix_slowmo_fmaxtime(fmax, 0.0f, 0, 0.2f / 60.0f) == fmax);
+    assert(rt_tickfix_slowmo_fmaxtime(fmax, wall60ms, 0, 0.0f) == fmax);
+    assert(rt_tickfix_slowmo_fmaxtime(fmax, wall60ms, 0, 5.0f) == fmax);
+    PASS("paused / zero-clamp / invalid frameDelta keep the vanilla fMaxTime");
+}
+
 int main(void) {
     // The frame-math and Present() tests must run with the fix enabled regardless of the shell.
     unsetenv("FNV_NO_TICKFIX");
@@ -744,6 +773,7 @@ int main(void) {
     test_grab_scale_discovery();
     test_grab_scale_math();
     test_update_grab_scale_write();
+    test_slowmo_fmaxtime();
     test_real_falloutnv();
     test_real_fallout3();
 

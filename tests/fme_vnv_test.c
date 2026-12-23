@@ -1808,6 +1808,740 @@ static void test_vnv_phase3_configs_and_shaders(void) {
     fx = old_fx;
 }
 
+static uint32_t p4_merge_ex, p4_merge_extra, p4_merge_new;
+static uint32_t p4_merge_added[8];
+static unsigned p4_merge_added_n, p4_merge_get_calls, p4_merge_add_calls;
+static uint32_t p4_merge_this(uint32_t fn, uint32_t obj, int count, const uint32_t *args) {
+    if (fn == 0x410220) {
+        assert(obj == p4_merge_extra && count == 1 && args && args[0] == 4);
+        p4_merge_get_calls++;
+        return p4_merge_ex;
+    }
+    assert(fn == 0x4f6600);
+    assert(obj == p4_merge_new && count == 1 && args);
+    p4_merge_add_calls++;
+    assert(p4_merge_added_n < 8);
+    p4_merge_added[p4_merge_added_n++] = args[0];
+    return 0;
+}
+static int p4_vats_mode;
+static unsigned p4_vats_calls;
+static uint32_t p4_aim_this(uint32_t fn, uint32_t obj, int count, const uint32_t *args) {
+    assert(fn == 0x44ddc0 && obj == 0x11f2250 && count == 0 && args == NULL);
+    p4_vats_calls++;
+    return (uint32_t)p4_vats_mode;
+}
+static uint32_t p4_team_fn, p4_team_attacker, p4_team_ret;
+static unsigned p4_team_calls;
+static uint32_t p4_diff_this(uint32_t fn, uint32_t obj, int count, const uint32_t *args) {
+    assert(fn == p4_team_fn && obj == p4_team_attacker && count == 0 && args == NULL);
+    p4_team_calls++;
+    return p4_team_ret;
+}
+
+static uint32_t combat_ref, combat_ammo, combat_process, combat_destroyed[3];
+static unsigned combat_refreshes, combat_rolls, combat_deletes, combat_dying_arg;
+static uint32_t combat_call(uint32_t fn, int n, const uint32_t *args) {
+    if (fn == 0x771700) {
+        assert(n == 1 && args[0] == 1);
+        combat_refreshes++;
+        return 0;
+    }
+    if (fn == 0x476c00) {
+        assert(!n && !args);
+        return 0x123400;
+    }
+    return fixture_formheap_free(fn, n, args);
+}
+static uint32_t combat_this(uint32_t fn, uint32_t self, int n, const uint32_t *args) {
+    if (fn == 0x123410) {
+        assert(self == combat_process && !n && !args);
+        return combat_ammo;
+    }
+    assert(n == 1 && args);
+    if (fn == 0xaa5230) {
+        static const uint32_t rolls[] = {30, 31, 0};
+        assert(self == 0x123400 && args[0] == 100 && combat_rolls < 3);
+        return rolls[combat_rolls++];
+    }
+    if (fn == 0x123420) {
+        assert(self == combat_ref);
+        combat_dying_arg = args[0];
+        return 1;
+    }
+    assert(fn == 0x9c8870 && args[0] == 1 && combat_deletes < 3);
+    combat_destroyed[combat_deletes++] = self;
+    return 0;
+}
+
+static void test_vnv_combat(void) {
+    const FMEInterface *saved = fx;
+    FMEInterface api = {.call = combat_call, .call_this = combat_this};
+    fx = &api;
+    uint32_t weapon = fixture_alloc(0x104), vt = fixture_alloc(0x230);
+    combat_ref = fixture_alloc(0x70);
+    combat_ammo = fixture_alloc(12);
+    combat_process = fixture_alloc(4);
+    wrs32(combat_ref, vt);
+    wrs8(combat_ref + 4, 59);
+    wrs32(vt + 0x22c, 0x123420);
+    wrs32(vt + 0x14c, 0x123410);
+    wrs32(combat_process, vt);
+    wrs8(weapon + 0x102, 3);
+    combat_rolls = 0;
+    assert(fme_casing_count(weapon, combat_ref, 30) == 1 && combat_rolls == 1); // no process
+    wrs32(combat_ref + 0x68, combat_process);
+    wrs32(combat_ammo + 4, UINT32_MAX);
+    assert(!fme_casing_count(weapon, combat_ref, 100));
+    wrs32(combat_ammo + 4, 0);
+    assert(!fme_casing_count(weapon, combat_ref, 100));
+    assert(combat_rolls == 1);
+    combat_rolls = 0;
+    wrs32(combat_ammo + 4, 2);
+    assert(fme_casing_count(weapon, combat_ref, 30) == 1 && combat_rolls == 2);
+    combat_rolls = 0;
+    wrs32(combat_ammo + 4, 10);
+    assert(fme_casing_count(weapon, combat_ref, 30) == 2 && combat_rolls == 3);
+
+    uint32_t old_pc = player(), pc = fixture_alloc(0xe1c);
+    wrs32(FNV_PLAYER_PTR, pc);
+    combat_refreshes = 0;
+    fme_killcam_mask = 0;
+    fme_killcam_refresh();
+    assert(!combat_refreshes);
+    fme_killcam_mask = 0x48;
+    assert(fme_killcam_visibility(0xff) == 0xff);
+    wrsf(pc + 0xe18, 2.0f);
+    fme_killcam_refresh();
+    assert(fme_killcam_visibility(0xff) == 0xb7);
+    fme_killcam_mask = 0x08;
+    assert(fme_killcam_visibility(0xff) == 0xf7);
+    fme_killcam_mask = 0x40;
+    assert(fme_killcam_visibility(0x41) == 1);
+    wrsf(pc + 0xe18, 0);
+    fme_killcam_refresh();
+    assert(combat_refreshes == 2 && fme_killcam_visibility(0x41) == 0x41);
+
+    uint32_t list = fixture_alloc(16);
+    wrs32(pc + 0xd48, list);
+    wrs32(list, list + 8);
+    wrs32(list + 8, combat_ref);
+    int old_left = fake_down[42], old_right = fake_down[54];
+    fme_vats_shift_filter = fme_vats_hide_friendly = 0;
+    fme_fake_key(54, 0);
+    fme_fake_key(42, 1);
+    assert(!fme_vats_skip_friendly(combat_ref));
+    fme_vats_shift_filter = 1;
+    assert(fme_vats_skip_friendly(combat_ref));
+    wrs8(list + 12, 1);
+    assert(!fme_vats_skip_friendly(combat_ref));
+    wrs8(list + 12, 0);
+    fme_fake_key(42, 0);
+    assert(!fme_vats_skip_friendly(combat_ref));
+    fme_vats_hide_friendly = 1;
+    assert(fme_vats_skip_friendly(combat_ref));
+    fme_fake_key(54, 1);
+    assert(!fme_vats_skip_friendly(combat_ref));
+    fme_fake_key(42, old_left);
+    fme_fake_key(54, old_right);
+    wrs32(FNV_PLAYER_PTR, old_pc);
+
+    uint32_t head = 0x11f2250, target = 0x11f21cc;
+    uint32_t old_head = rds32(head), old_next = rds32(head + 4);
+    uint32_t old_mode = rds32(head + 8), old_target = rds32(target);
+    uint32_t nodes[5] = {head}, actions[5];
+    for (int i = 0; i < 5; i++) {
+        actions[i] = fixture_alloc(0x28);
+        if (i) {
+            nodes[i] = fixture_alloc(8);
+            wrs32(nodes[i - 1] + 4, nodes[i]);
+        }
+        wrs32(nodes[i], actions[i]);
+        wrs32(actions[i] + 0xc, i == 3 ? weapon : combat_ref);
+        wrs32(actions[i] + 0x10, i == 2 ? 5 : UINT32_MAX);
+    }
+    combat_dying_arg = 2;
+    fme_vats_stop_follow = fme_vats_stop_burst = 0;
+    assert(!fme_vats_target_dead(actions[0], 1) && !fme_vats_target_dead(actions[0], 0));
+    assert(combat_dying_arg == 2);
+    fme_vats_stop_follow = 1;
+    assert(!fme_vats_target_dead(0, 1) && !fme_vats_target_dead(actions[3], 1));
+    assert(fme_vats_target_dead(actions[0], 1) && combat_dying_arg == 1);
+    assert(!fme_vats_target_dead(actions[0], 0));
+    fme_vats_stop_burst = 1;
+    assert(fme_vats_target_dead(actions[0], 0) && combat_dying_arg == 0);
+
+    combat_deletes = formheap_free_calls = 0;
+    wrs32(head + 8, 4);
+    wrs32(target, combat_ref);
+    fme_vats_dequeue_disarm = 0;
+    fme_vats_disarm(combat_ref);
+    fme_vats_dequeue_disarm = 1;
+    fme_vats_disarm(weapon);
+    wrs32(head + 8, 0);
+    fme_vats_disarm(combat_ref);
+    assert(!combat_deletes && !formheap_free_calls);
+    wrs32(head + 8, 4);
+    fme_vats_disarm(combat_ref);
+    assert(combat_deletes == 3 && combat_destroyed[0] == actions[0] &&
+           combat_destroyed[1] == actions[1] && combat_destroyed[2] == actions[4]);
+    assert(formheap_free_calls == 2 && formheap_free_targets[0] == nodes[1] &&
+           formheap_free_targets[1] == nodes[2]);
+    assert(rds32(head) == actions[2] && rds32(head + 4) == nodes[3]);
+    assert(rds32(nodes[3]) == actions[3] && !rds32(nodes[4]));
+    formheap_free_calls = 0;
+    wrs32(head, old_head);
+    wrs32(head + 4, old_next);
+    wrs32(head + 8, old_mode);
+    wrs32(target, old_target);
+    fx = saved;
+}
+
+static uint32_t itr_menu, itr_entry, itr_process;
+static unsigned itr_parts, itr_lookups, itr_invalidations;
+static uint32_t itr_combat_this(uint32_t fn, uint32_t self, int n, const uint32_t *args) {
+    assert(n == 1 && args);
+    if (fn == 0x900780) {
+        assert(self == itr_process && itr_invalidations < 2);
+        assert(args[0] == (itr_invalidations ? 18 : 76));
+        itr_invalidations++;
+        return 0;
+    }
+    assert(self == itr_menu);
+    if (fn == 0x7f3c90) {
+        assert(args[0] == rds32(0x11f21cc));
+        itr_lookups++;
+        return itr_entry;
+    }
+    assert(fn == 0x7f1290 && itr_parts < 2);
+    uint32_t node = rds32(itr_entry) + 8;
+    if (itr_parts) node = rds32(node + 4);
+    assert(args[0] == node && rdsf(rds32(node) + 0x24) == 1.0f);
+    assert(rds8(rds32(node) + 0x2d) == 1);
+    // Model the floating result and check the previous result was consumed.
+    assert(rt_cpu()->top == 0);
+    rt_cpu()->top = 7;
+    itr_parts++;
+    return 0;
+}
+
+static void test_vnv_combat_fixes(void) {
+    const FMEInterface *saved = fx;
+    FMEInterface api = {.call_this = itr_combat_this};
+    fx = &api;
+    uint32_t actor = fixture_alloc(0x70);
+    itr_process = fixture_alloc(0x30);
+    itr_invalidations = 0;
+    wrs32(actor + 0x68, itr_process);
+    fme_itr_armor_dtdr_fix = 1;
+    fme_itr_reset_armor(0);
+    fme_itr_reset_armor(actor); // no form ID
+    wrs32(actor + 0xc, 0x1234);
+    wrs32(actor + 0x68, 0);
+    fme_itr_reset_armor(actor);
+    wrs32(actor + 0x68, itr_process);
+    wrs32(itr_process + 0x28, 1);
+    fme_itr_reset_armor(actor);
+    wrs32(itr_process + 0x28, 0);
+    fme_itr_armor_dtdr_fix = 0;
+    fme_itr_reset_armor(actor);
+    assert(!itr_invalidations);
+    fme_itr_armor_dtdr_fix = 1;
+    fme_itr_reset_armor(actor);
+    assert(itr_invalidations == 2);
+
+    fme_itr_combat_item_timer_fix = 0;
+    assert(!fme_itr_keep_stimpak_delay(0x9dab66, 0));
+    fme_itr_combat_item_timer_fix = 1;
+    assert(fme_itr_keep_stimpak_delay(0x9dab66, 0));
+    assert(!fme_itr_keep_stimpak_delay(0x9dab66, 1));
+    assert(!fme_itr_keep_stimpak_delay(0x9dab65, 0));
+
+    uint32_t missile = fixture_alloc(0xd0), base = fixture_alloc(0x68);
+    wrs32(missile + 0x20, base);
+    fme_jip_proj_impact_dmg = 0;
+    assert(!fme_jip_skip_missile_flag(missile, 1));
+    fme_jip_proj_impact_dmg = 1;
+    wrs16(base + 0x60, 2); // explosive, no pinning flag
+    assert(fme_jip_skip_missile_flag(missile, 1));
+    wrs16(base + 0x60, 0x102);
+    assert(!fme_jip_skip_missile_flag(missile, 1));
+    assert(fme_jip_skip_missile_flag(missile, 0x100)); // only the low byte is the bool
+    wrs32(missile + 0x20, 0);
+    assert(fme_jip_skip_missile_flag(missile, 1));
+
+    uint32_t old_target = rds32(0x11f21cc);
+    uint32_t target = fixture_alloc(16), next = fixture_alloc(8);
+    uint32_t part1 = fixture_alloc(0x30), part2 = fixture_alloc(0x30);
+    itr_menu = fixture_alloc(4);
+    itr_entry = fixture_alloc(4);
+    itr_parts = itr_lookups = 0;
+    wrs32(itr_entry, target);
+    wrs32(target + 8, part1);
+    wrs32(target + 12, next);
+    wrs32(next, part2);
+    wrsf(part1 + 0x24, .25f);
+    wrs32(0x11f21cc, actor);
+    fme_itr_vats_projectile_fix = 0;
+    fme_itr_vats_projectile(itr_menu);
+    fme_itr_vats_projectile_fix = 1;
+    wrs32(0x11f21cc, 0);
+    fme_itr_vats_projectile(itr_menu);
+    assert(!itr_lookups);
+    wrs32(0x11f21cc, actor);
+    fme_itr_vats_projectile(itr_menu);
+    assert(itr_lookups == 1 && !itr_parts && rdsf(part1 + 0x24) == .25f);
+    wrs32(target + 4, 2);
+    void fme_macbeth_thread_bind(CPU *, uint32_t, uint32_t);
+    CPU cpu = {0};
+    fme_macbeth_thread_bind(&cpu, 0, 1);
+    fme_itr_vats_projectile(itr_menu);
+    assert(itr_lookups == 2 && itr_parts == 2 && cpu.top == 0);
+    fme_macbeth_thread_bind(NULL, 0, 0);
+    wrs32(0x11f21cc, old_target);
+    fx = saved;
+}
+
+static void test_vnv_phase4_engine_gameplay(void) {
+    const FMEInterface *old_fx = fx;
+    char old_rt[1024];
+    snprintf(old_rt, sizeof old_rt, "%s", rt_game_dir);
+    extern char vfs_test_root[1024];
+    char old_vfs[1024];
+    snprintf(old_vfs, sizeof old_vfs, "%s", vfs_test_root);
+    uint32_t old_dh = rds32(0x011c3f2cu);
+    uint32_t old_pc = rds32(0x11dea3c), old_scene = rds32(0x11dea0c);
+    int old_phase4_loaded = early_phase4_loaded;
+    int old_merges = n_hnvse_merges;
+    int old_ignore = fme_jip_ignore_dtdr, old_proj = fme_jip_proj_impact_dmg;
+    int old_muzzle = fme_jg_no_muzzle_cooldown;
+    int old_wa = fme_weightless_worn_armor, old_wp = fme_weightless_worn_pa;
+    int old_nd = fme_npc_diff_fix, old_skip = fme_skip_intro_video;
+    int old_shift = fme_vats_shift_filter, old_hide = fme_vats_hide_friendly;
+    uint32_t old_mask = fme_killcam_mask;
+    int old_crouch = fme_crouch_equip, old_burst = fme_burst_casings, old_npc = fme_npc_casings;
+    int old_follow = fme_vats_stop_follow, old_stop = fme_vats_stop_burst, old_disarm = fme_vats_dequeue_disarm;
+    int old_pm = fme_player_melee_no_scale, old_pr = fme_player_ranged_no_scale;
+    int old_kx = fme_itr_kill_actor_xp_fix, old_los = fme_itr_los_crash_fix;
+    int old_sm = fme_itr_slowmo_physics_fix;
+    int old_vp = fme_itr_vats_projectile_fix, old_ad = fme_itr_armor_dtdr_fix;
+    int old_ct = fme_itr_combat_item_timer_fix;
+    int old_blend = fme_third_person_aim_blend, old_hnvse = fme_hnvse_merge_regions;
+    FMEInterface api = {.log = fixture_log, .extract_args = fixture_args};
+    fx = &api;
+    early_phase4_loaded = 1;
+    uint32_t pc = fixture_alloc(0x700);
+
+    /* (a) hNVSE bMergeRegionLists: merge XCLR region lists from the old list into the new. */
+    {
+        FMEInterface merge_api = {.call_this = p4_merge_this};
+        fx = &merge_api;
+        uint32_t extra_list = fixture_alloc(16);
+        uint32_t new_list = fixture_alloc(16);
+        uint32_t old_list = fixture_alloc(32);
+        uint32_t ex = fixture_alloc(16);
+        uint32_t r1 = fixture_alloc(4), r2 = fixture_alloc(4);
+        wrs32(ex + 0x0c, old_list);
+        wrs32(old_list + 4, r1);
+        wrs32(old_list + 8, old_list + 12);
+        wrs32(old_list + 12, r2);
+        wrs32(old_list + 16, 0);
+        p4_merge_ex = ex;
+        p4_merge_extra = extra_list;
+        p4_merge_new = new_list;
+        p4_merge_added_n = p4_merge_get_calls = p4_merge_add_calls = 0;
+        int merges0 = n_hnvse_merges;
+        fme_hnvse_merge_regions = 0;
+        fme_hnvse_merge_xclr(extra_list, new_list);
+        assert(p4_merge_added_n == 0 && p4_merge_get_calls == 0 && n_hnvse_merges == merges0);
+        fme_hnvse_merge_regions = 1;
+        fme_hnvse_merge_xclr(extra_list, new_list);
+        assert(p4_merge_get_calls == 1 && p4_merge_added_n == 2);
+        assert(p4_merge_added[0] == r1 && p4_merge_added[1] == r2);
+        assert(n_hnvse_merges == merges0 + 1);
+        p4_merge_added_n = p4_merge_get_calls = p4_merge_add_calls = 0;
+        wrs32(ex + 0x0c, new_list);
+        fme_hnvse_merge_xclr(extra_list, new_list);
+        assert(p4_merge_get_calls == 1 && p4_merge_added_n == 0 && n_hnvse_merges == merges0 + 1);
+        p4_merge_get_calls = 0;
+        fme_hnvse_merge_xclr(0, new_list);
+        assert(p4_merge_get_calls == 0);
+    }
+
+    /* (b) ThirdPersonAimFix iBlend: blend 1st/3rd person aim toward the camera rotation. */
+    {
+        FMEInterface aim_api = {.call_this = p4_aim_this};
+        fx = &aim_api;
+        uint32_t yaw = fixture_alloc(4), pitch = fixture_alloc(4);
+        wrs32(0x11dea3c, pc);
+        wrs8(pc + 0x64b, 1);
+        p4_vats_mode = 0;
+        p4_vats_calls = 0;
+        fme_third_person_aim_blend = 0;
+        wrsf(pc + 0x2c, 1.0f);
+        wrsf(pc + 0x6e4, 0.5f);
+        wrsf(pc + 0x24, -0.4f);
+        wrsf(yaw, 0.25f);
+        wrsf(pitch, 0.6f);
+        fme_third_person_aim_fix(pc, yaw, pitch);
+        assert(rdsf(yaw) == 0.25f && rdsf(pitch) == 0.6f && p4_vats_calls == 0);
+        fme_third_person_aim_blend = 100;
+        fme_third_person_aim_fix(pc, yaw, pitch);
+        assert(fabsf(rdsf(yaw) - 1.5f) < 1e-5f);
+        assert(fabsf(rdsf(pitch) + 0.4f) < 1e-5f);
+        assert(p4_vats_calls == 1);
+        // Wrapping across +/- pi.
+        wrsf(pc + 0x2c, -3.1f);
+        wrsf(pc + 0x6e4, 0.0f);
+        wrsf(pc + 0x24, 0.0f);
+        wrsf(yaw, 3.1f);
+        wrsf(pitch, 0.0f);
+        fme_third_person_aim_fix(pc, yaw, pitch);
+        assert(fabsf(rdsf(yaw) - 3.1831853f) < 1e-4f);
+        assert(fabsf(rdsf(pitch)) < 1e-5f);
+        // Midpoint blend.
+        wrsf(pc + 0x2c, 1.0f);
+        wrsf(pc + 0x6e4, 0.0f);
+        wrsf(pc + 0x24, -0.2f);
+        wrsf(yaw, 0.2f);
+        wrsf(pitch, 0.4f);
+        fme_third_person_aim_blend = 50;
+        fme_third_person_aim_fix(pc, yaw, pitch);
+        assert(fabsf(rdsf(yaw) - 0.6f) < 1e-5f);
+        assert(fabsf(rdsf(pitch) - 0.1f) < 1e-5f);
+        // First person: no blend, no VATS query.
+        fme_third_person_aim_blend = 100;
+        wrs8(pc + 0x64b, 0);
+        wrsf(yaw, 0.2f);
+        wrsf(pitch, 0.4f);
+        unsigned calls = p4_vats_calls;
+        fme_third_person_aim_fix(pc, yaw, pitch);
+        assert(rdsf(yaw) == 0.2f && rdsf(pitch) == 0.4f && p4_vats_calls == calls);
+        wrs8(pc + 0x64b, 1);
+        // Non-player shooter.
+        uint32_t other = fixture_alloc(0x10);
+        fme_third_person_aim_fix(other, yaw, pitch);
+        assert(rdsf(yaw) == 0.2f && rdsf(pitch) == 0.4f && p4_vats_calls == calls);
+        // VATS playback mode 4.
+        p4_vats_mode = 4;
+        fme_third_person_aim_fix(pc, yaw, pitch);
+        assert(rdsf(yaw) == 0.2f && rdsf(pitch) == 0.4f && p4_vats_calls == calls + 1);
+    }
+
+    /* (c) JIP LN bIgnoreDTDRFix. */
+    {
+        uint32_t hit = fixture_alloc(0x40), weap = fixture_alloc(0x110);
+        wrs32(hit + 0x30, weap);
+        wrs8(weap + 0x100, 0x08);
+        fme_jip_ignore_dtdr = 0;
+        assert(!fme_hit_ignores_dtdr(hit));
+        fme_jip_ignore_dtdr = 1;
+        assert(fme_hit_ignores_dtdr(hit));
+        wrs8(weap + 0x100, 0x00);
+        assert(!fme_hit_ignores_dtdr(hit));
+        assert(!fme_hit_ignores_dtdr(0));
+    }
+
+    /* (d) Stewie bWeightlessWornArmor / bWeightlessWornPowerArmor. */
+    {
+        uint32_t armor = fixture_alloc(0x80), pa = fixture_alloc(0x80);
+        wrs8(armor + 0x78, 0x00);
+        wrs8(pa + 0x78, 0x20);
+        fme_weightless_worn_armor = 0;
+        fme_weightless_worn_pa = 0;
+        assert(!fme_worn_armor_weightless(armor));
+        assert(!fme_worn_armor_weightless(pa));
+        fme_weightless_worn_armor = 1;
+        assert(fme_worn_armor_weightless(armor));
+        assert(fme_worn_armor_weightless(pa));
+        fme_weightless_worn_armor = 0;
+        fme_weightless_worn_pa = 1;
+        assert(!fme_worn_armor_weightless(armor));
+        assert(fme_worn_armor_weightless(pa));
+        assert(!fme_worn_armor_weightless(0));
+    }
+
+    /* (e) Stewie bDifficultyDoesntAffectNPCToNPCDamage. */
+    {
+        FMEInterface diff_api = {.call_this = p4_diff_this};
+        fx = &diff_api;
+        uint32_t npc = fixture_alloc(0x20), teammate = fixture_alloc(0x20);
+        uint32_t vt1 = fixture_alloc(0x370), vt2 = fixture_alloc(0x370);
+        wrs32(0x11dea3c, pc);
+        wrs32(npc, vt1);
+        wrs32(vt1 + 0x360, 0);
+        p4_team_fn = 0x123460;
+        p4_team_attacker = teammate;
+        wrs32(teammate, vt2);
+        wrs32(vt2 + 0x360, p4_team_fn);
+        fme_npc_diff_fix = 1;
+        assert(fme_skip_npc_difficulty(0, npc) == 1);
+        assert(fme_skip_npc_difficulty(1, npc) == 0);
+        assert(fme_skip_npc_difficulty(0, pc) == 0);
+        assert(fme_skip_npc_difficulty(0, 0) == 0);
+        p4_team_calls = 0;
+        p4_team_ret = 1;
+        assert(fme_skip_npc_difficulty(0, teammate) == 0);
+        assert(p4_team_calls == 1);
+        p4_team_ret = 0;
+        assert(fme_skip_npc_difficulty(0, teammate) == 1);
+        assert(p4_team_calls == 2);
+        fme_npc_diff_fix = 0;
+        assert(fme_skip_npc_difficulty(0, npc) == 0);
+    }
+
+    test_vnv_combat();
+    test_vnv_combat_fixes();
+
+    /* (e2) Stewie player damage scaling flags. */
+    {
+        uint32_t npc = fixture_alloc(0x10);
+        wrs32(0x11dea3c, pc);
+        fme_player_melee_no_scale = 0;
+        fme_player_ranged_no_scale = 0;
+        assert(!fme_ignore_player_damage_scale(pc, 1));
+        assert(!fme_ignore_player_damage_scale(pc, 0));
+        fme_player_melee_no_scale = 1;
+        assert(fme_ignore_player_damage_scale(pc, 1));
+        assert(!fme_ignore_player_damage_scale(pc, 0));
+        assert(!fme_ignore_player_damage_scale(npc, 1));
+        assert(!fme_ignore_player_damage_scale(0, 1));
+        fme_player_melee_no_scale = 0;
+        fme_player_ranged_no_scale = 1;
+        assert(!fme_ignore_player_damage_scale(pc, 1));
+        assert(fme_ignore_player_damage_scale(pc, 0));
+        assert(!fme_ignore_player_damage_scale(npc, 0));
+        assert(!fme_ignore_player_damage_scale(0, 0));
+        fme_player_ranged_no_scale = 0;
+    }
+
+    /* (f) itr bKillActorXPFix. */
+    {
+        uint32_t target = fixture_alloc(0x120);
+        wrs32(0x11dea3c, pc);
+        fme_itr_kill_actor_xp_fix = 1;
+        wrs32(target + 0x108, 2);
+        assert(fme_itr_skip_kill_xp(target) == 1);
+        wrs32(target + 0x108, 1);
+        assert(fme_itr_skip_kill_xp(target) == 1);
+        wrs32(target + 0x108, 0);
+        assert(fme_itr_skip_kill_xp(target) == 0);
+        assert(fme_itr_skip_kill_xp(pc) == 1);
+        fme_itr_kill_actor_xp_fix = 0;
+        wrs32(target + 0x108, 2);
+        assert(fme_itr_skip_kill_xp(target) == 0);
+        assert(fme_itr_skip_kill_xp(0) == 0);
+    }
+
+    /* (g) itr bGetLineOfSightCrashFix. */
+    {
+        uint32_t scene = fixture_alloc(4), proc = fixture_alloc(4);
+        uint32_t a = fixture_alloc(0x70), b = fixture_alloc(0x70);
+        uint32_t cell1 = fixture_alloc(4), cell2 = fixture_alloc(4);
+        wrs32(0x11dea3c, pc);
+        wrs32(pc + 0x40, cell1);
+        wrs32(pc + 0x68, proc);
+        wrs32(0x11dea0c, scene);
+        wrs32(a + 0x40, cell1);
+        wrs32(a + 0x68, proc);
+        wrs32(b + 0x40, cell2);
+        fme_itr_los_crash_fix = 1;
+        assert(fme_itr_los_unsafe(a, b) == 0);
+        assert(fme_itr_los_unsafe(pc, b) == 0);
+        wrs32(b + 0x40, 0);
+        assert(fme_itr_los_unsafe(a, b) == 1);
+        wrs32(b + 0x40, cell2);
+        wrs32(0x11dea0c, 0);
+        assert(fme_itr_los_unsafe(pc, b) == 1);
+        wrs32(0x11dea0c, scene);
+        wrs32(a + 0x68, 0);
+        assert(fme_itr_los_unsafe(a, b) == 1);
+        wrs32(a + 0x68, proc);
+        assert(fme_itr_los_unsafe(0, b) == 1);
+        assert(fme_itr_los_unsafe(a, 0) == 1);
+        fme_itr_los_crash_fix = 0;
+        wrs32(a + 0x68, 0);
+        assert(fme_itr_los_unsafe(a, b) == 0);
+    }
+
+    /* (h) INI loading through a temporary game directory. */
+    {
+        fx = &api;
+        const char *td = getenv("TMPDIR");
+        if (!td || !td[0]) td = "/tmp";
+        char tmp[512];
+        snprintf(tmp, sizeof tmp, "%s/fmevnv4XXXXXX", td);
+        assert(mkdtemp(tmp));
+        snprintf(rt_game_dir, sizeof rt_game_dir, "%s", tmp);
+        snprintf(vfs_test_root, sizeof vfs_test_root, "%s", tmp);
+        char dir[1700], path[1700];
+        snprintf(dir, sizeof dir, "%s/Data/NVSE/Plugins", tmp);
+        mkdir_p(dir);
+        snprintf(dir, sizeof dir, "%s/Data/Config", tmp);
+        mkdir_p(dir);
+        snprintf(path, sizeof path, "%s/Data/NVSE/Plugins/hNVSE.ini", tmp);
+        write_text_file(path, "[Main]\nbMergeRegionLists=1\n");
+        snprintf(path, sizeof path, "%s/Data/NVSE/Plugins/nvse_stewie_tweaks.ini", tmp);
+        write_text_file(path,
+                        "[Tweaks]\nbSkipIntroVideo=1\nbWeightlessWornArmor=1\n"
+                        "bWeightlessWornPowerArmor=1\nbDifficultyDoesntAffectNPCToNPCDamage=1\n"
+                        "bShiftIgnoresFriendlyVATS=1\nbHideCrosshairInKillcams=1\nbHideHealthbarInKillcams=1\n"
+                        "bCrouchWhileEquippingWeapons=1\nbAmmoBurstCaseCountFix=1\nbNPCsEarnAmmoCasings=1\n"
+                        "bVATSStopFollowingDeadTargets=1\nbVATSStopBurstIfTargetDead=1\nbVATSDequeueWeaponShotsOnDisarm=1\n"
+                        "bPlayerMeleeDamageIgnoresScale=1\nbPlayerNonMeleeDamageIgnoresScale=1\n"
+                        "[VATS]\nbHideFriendliesByDefault=1\n");
+        snprintf(path, sizeof path, "%s/Data/NVSE/Plugins/jip_nvse.ini", tmp);
+        write_text_file(path, "[GamePatches]\nbIgnoreDTDRFix=1\nbProjImpactDmgFix=1\n");
+        snprintf(path, sizeof path, "%s/Data/NVSE/Plugins/JohnnyGuitar.ini", tmp);
+        write_text_file(path, "[MAIN]\nbNoMuzzleFlashCooldown=1\n");
+        snprintf(path, sizeof path, "%s/Data/Config/itr-nvse.ini", tmp);
+        write_text_file(path,
+                        "[Tweaks]\nbKillActorXPFix=1\nbGetLineOfSightCrashFix=1\n"
+                        "bSlowMotionPhysicsFix=1\nbVATSProjectileFix=1\n"
+                        "bArmorDTDRFix=1\nbCombatItemTimerFix=1\n");
+        const char *clear_names[] = {
+            "../NVSE/Plugins/hNVSE.ini", "../NVSE/Plugins/nvse_stewie_tweaks.ini",
+            "../NVSE/Plugins/JohnnyGuitar.ini", "itr-nvse.ini", "MacBethVNV.ini",
+            "../NVSE/Plugins/HighResLocalMaps.ini", "../NVSE/Plugins/FART.ini",
+            "../NVSE/Plugins/LOD Fixes.ini", "ThirdPersonAimFix.ini",
+            "../NVSE/Plugins/MoonlightNVSE.ini", "../NVSE/Plugins/ShowOffNVSE.ini",
+            "../NVSE/Plugins/CloudUpgrade.ini", "../NVSE/Plugins/BetterCaravan.ini",
+            "../NVSE/Plugins/DiaMoveNVSE.ini", "../NVSE/Plugins/improved_console.ini",
+            "../NVSE/Plugins/NVTF.ini",
+        };
+        for (size_t i = 0; i < sizeof clear_names / sizeof clear_names[0]; i++)
+            fme_clear_ini(clear_names[i]);
+        fme_hnvse_merge_regions = 0;
+        fme_skip_intro_video = 0;
+        fme_weightless_worn_armor = fme_weightless_worn_pa = fme_npc_diff_fix = 0;
+        fme_player_melee_no_scale = fme_player_ranged_no_scale = 0;
+        fme_vats_shift_filter = fme_vats_hide_friendly = fme_killcam_mask = 0;
+        fme_crouch_equip = fme_burst_casings = fme_npc_casings = 0;
+        fme_vats_stop_follow = fme_vats_stop_burst = fme_vats_dequeue_disarm = 0;
+        fme_jip_ignore_dtdr = fme_jip_proj_impact_dmg = fme_jg_no_muzzle_cooldown = 0;
+        fme_itr_kill_actor_xp_fix = fme_itr_los_crash_fix = fme_itr_slowmo_physics_fix = 0;
+        fme_itr_vats_projectile_fix = fme_itr_armor_dtdr_fix = fme_itr_combat_item_timer_fix = 0;
+        fme_third_person_aim_blend = -1;
+        early_phase4_loaded = 0;
+        early_render_loaded = 0;
+        opt_patches_loaded = 0;
+        n_opt_patches = 0;
+        jg_patches_loaded = 0;
+        memset(jg_patch, 0, sizeof jg_patch);
+        stewie_overrides_loaded = 0;
+        wrs32(0x011c3f2cu, 0);
+        assert(fme_early_skip_intro() == 1);
+        assert(fme_skip_intro_video == 1 && fme_hnvse_merge_regions == 1);
+        assert(early_phase4_loaded == 1);
+        fme_hnvse_merge_regions = 0;
+        fme_skip_intro_video = 0;
+        fme_weightless_worn_armor = fme_weightless_worn_pa = fme_npc_diff_fix = 0;
+        fme_player_melee_no_scale = fme_player_ranged_no_scale = 0;
+        fme_vats_shift_filter = fme_vats_hide_friendly = fme_killcam_mask = 0;
+        fme_crouch_equip = fme_burst_casings = fme_npc_casings = 0;
+        fme_vats_stop_follow = fme_vats_stop_burst = fme_vats_dequeue_disarm = 0;
+        fme_jip_ignore_dtdr = fme_jip_proj_impact_dmg = fme_jg_no_muzzle_cooldown = 0;
+        fme_itr_kill_actor_xp_fix = fme_itr_los_crash_fix = fme_itr_slowmo_physics_fix = 0;
+        fme_itr_vats_projectile_fix = fme_itr_armor_dtdr_fix = fme_itr_combat_item_timer_fix = 0;
+        fme_third_person_aim_blend = -1;
+        early_phase4_loaded = 0;
+        early_render_loaded = 0;
+        opt_patches_loaded = 0;
+        n_opt_patches = 0;
+        jg_patches_loaded = 0;
+        memset(jg_patch, 0, sizeof jg_patch);
+        stewie_overrides_loaded = 0;
+        for (size_t i = 0; i < sizeof clear_names / sizeof clear_names[0]; i++)
+            fme_clear_ini(clear_names[i]);
+        fme_load_native_fixes();
+        assert(fme_hnvse_merge_regions == 1);
+        assert(fme_skip_intro_video == 1);
+        assert(fme_weightless_worn_armor == 1 && fme_weightless_worn_pa == 1);
+        assert(fme_npc_diff_fix == 1);
+        assert(fme_vats_shift_filter && fme_vats_hide_friendly && fme_killcam_mask == 0x48);
+        assert(fme_crouch_equip && fme_burst_casings && fme_npc_casings);
+        assert(fme_vats_stop_follow && fme_vats_stop_burst && fme_vats_dequeue_disarm);
+        assert(fme_player_melee_no_scale == 1 && fme_player_ranged_no_scale == 1);
+        assert(fme_jip_ignore_dtdr == 1);
+        assert(fme_jip_proj_impact_dmg == 1);
+        assert(fme_jg_no_muzzle_cooldown == 1);
+        assert(fme_itr_kill_actor_xp_fix == 1 && fme_itr_los_crash_fix == 1 &&
+               fme_itr_slowmo_physics_fix == 1);
+        assert(fme_itr_vats_projectile_fix == 1 && fme_itr_armor_dtdr_fix == 1 &&
+               fme_itr_combat_item_timer_fix == 1);
+        assert(early_phase4_loaded == 1);
+        FMECall call = {.this_obj = 0x30000};
+        double r = 0;
+        memset(args_fixture, 0, sizeof args_fixture);
+        strcpy(args_fixture[0].s, "bIgnoreDTDRFix");
+        args_fixture[1].u = 0;
+        c_setoptionalpatch(&call, &r);
+        assert(r == 1 && fme_jip_ignore_dtdr == 0);
+        args_fixture[1].u = 1;
+        c_setoptionalpatch(&call, &r);
+        assert(r == 1 && fme_jip_ignore_dtdr == 1);
+        memset(args_fixture, 0, sizeof args_fixture);
+        strcpy(args_fixture[0].s, "bprojimpactdmgfix");
+        args_fixture[1].u = 0;
+        c_setoptionalpatch(&call, &r);
+        assert(r == 1 && fme_jip_proj_impact_dmg == 0 && fme_opt_patch("bProjImpactDmgFix") == 0);
+        strcpy(args_fixture[0].s, "BPROJIMPACTDMGFIX");
+        args_fixture[1].u = 1;
+        c_setoptionalpatch(&call, &r);
+        assert(r == 1 && fme_jip_proj_impact_dmg == 1 && fme_opt_patch("bProjImpactDmgFix") == 1);
+        snprintf(path, sizeof path, "%s/Data/Config/itr-nvse.ini", tmp);
+        write_text_file(path,
+                        "[Tweaks]\nbVATSProjectileFix=0\nbArmorDTDRFix=0\n"
+                        "bCombatItemTimerFix=0\n");
+        fme_reload_itr();
+        assert(fme_itr_vats_projectile_fix == 0 && fme_itr_armor_dtdr_fix == 0 &&
+               fme_itr_combat_item_timer_fix == 0);
+        for (size_t i = 0; i < sizeof clear_names / sizeof clear_names[0]; i++)
+            fme_clear_ini(clear_names[i]);
+        rm_rf(tmp);
+    }
+
+    opt_patches_loaded = 0;
+    n_opt_patches = 0;
+    jg_patches_loaded = 0;
+    memset(jg_patch, 0, sizeof jg_patch);
+    stewie_overrides_loaded = 0;
+    wrs32(0x011c3f2cu, old_dh);
+    wrs32(0x11dea3c, old_pc);
+    wrs32(0x11dea0c, old_scene);
+    early_phase4_loaded = old_phase4_loaded;
+    n_hnvse_merges = old_merges;
+    fme_jip_ignore_dtdr = old_ignore;
+    fme_jip_proj_impact_dmg = old_proj;
+    fme_jg_no_muzzle_cooldown = old_muzzle;
+    fme_weightless_worn_armor = old_wa;
+    fme_weightless_worn_pa = old_wp;
+    fme_npc_diff_fix = old_nd;
+    fme_vats_shift_filter = old_shift;
+    fme_vats_hide_friendly = old_hide;
+    fme_killcam_mask = old_mask;
+    fme_crouch_equip = old_crouch;
+    fme_burst_casings = old_burst;
+    fme_npc_casings = old_npc;
+    fme_vats_stop_follow = old_follow;
+    fme_vats_stop_burst = old_stop;
+    fme_vats_dequeue_disarm = old_disarm;
+    fme_player_melee_no_scale = old_pm;
+    fme_player_ranged_no_scale = old_pr;
+    fme_skip_intro_video = old_skip;
+    fme_itr_kill_actor_xp_fix = old_kx;
+    fme_itr_los_crash_fix = old_los;
+    fme_itr_slowmo_physics_fix = old_sm;
+    fme_itr_vats_projectile_fix = old_vp;
+    fme_itr_armor_dtdr_fix = old_ad;
+    fme_itr_combat_item_timer_fix = old_ct;
+    fme_third_person_aim_blend = old_blend;
+    fme_hnvse_merge_regions = old_hnvse;
+    snprintf(vfs_test_root, sizeof vfs_test_root, "%s", old_vfs);
+    snprintf(rt_game_dir, sizeof rt_game_dir, "%s", old_rt);
+    fx = old_fx;
+}
+
 void test_vnv_handlers(void) {
     test_vnv_phase1();
     test_render_fixes();
@@ -2165,5 +2899,6 @@ void test_vnv_handlers(void) {
     test_vnv_load_persistence_and_arrays();
     test_knvse_blend_lockpick_and_single_time();
     test_vnv_phase3_configs_and_shaders();
+    test_vnv_phase4_engine_gameplay();
     fx = old;
 }

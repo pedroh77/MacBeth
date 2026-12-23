@@ -164,6 +164,22 @@ RT_TF_API void rt_tickfix_frame_values(double dDeltaMS, int bDisableClamp, float
     if (out_fMaxTime) *out_fMaxTime = fMaxTime;
 }
 
+// Scale Havok's fMaxTime proportionally when TimeGlobal slow-motion is active (VATS / Turbo /
+// Implant GRX / sgtm < 1.0), matching itr-nvse's bSlowMotionPhysicsFix while keeping a safe
+// sub-step floor.
+RT_TF_API float rt_tickfix_slowmo_fmaxtime(float fMaxTime, float fClampMS, int bDisableClamp,
+                                           float frameDeltaSec) {
+    const float kSlowMoMinStep = 1.0f / 600.0f;
+    if (bDisableClamp || !(fClampMS > FLT_EPSILON)) return fMaxTime;
+    if (!(frameDeltaSec > 1e-5f && frameDeltaSec < 0.25f)) return fMaxTime;
+    float wallSec = fClampMS / 1000.0f;
+    if (frameDeltaSec >= wallSec * 0.95f) return fMaxTime;
+    float scale = frameDeltaSec / wallSec;
+    float cand = fMaxTime * scale;
+    if (cand < kSlowMoMinStep) cand = kSlowMoMinStep;
+    return cand < fMaxTime ? cand : fMaxTime;
+}
+
 // Framerate-independent Z-key grab pull (ported from Fallout3-TEMPO's HookGrabPull; Fallout3-TEMPO
 // is MIT licensed, Copyright (c) 2026 Henry Carlsson).
 //
@@ -217,6 +233,8 @@ RT_TF_API void rt_tickfix_update_full(uint32_t timer_addr, uint32_t fmaxtime_add
     float fClamp = 0.0f, fMaxTime = fMaxTimeDefault;
     rt_tickfix_frame_values(dDeltaMS, bDisableClamp, fMaxTimeDefault, &fClamp, &fMaxTime);
 
+    float frameDeltaSec = rt_mem_read_f32(timer_addr + 0x0Cu);
+    fMaxTime = rt_tickfix_slowmo_fmaxtime(fMaxTime, fClamp, bDisableClamp, frameDeltaSec);
     rt_mem_write_f32(fmaxtime_addr, fMaxTime);
     rt_mem_write_f32(timer_addr + 4u, fClamp);
 
@@ -224,7 +242,6 @@ RT_TF_API void rt_tickfix_update_full(uint32_t timer_addr, uint32_t fmaxtime_add
     // bDisableClamp/fixedFrameMs/... precede it, so it is a separate object from BSTimer here.
     float grab_scale = grab_scale_default;
     if (grab_scale_addr) {
-        float frameDeltaSec = rt_mem_read_f32(timer_addr + 0x0Cu);
         grab_scale = rt_tickfix_grab_scale(dDeltaMS, bDisableClamp, frameDeltaSec, grab_scale_default);
         rt_mem_write_f32(grab_scale_addr, grab_scale);
     }
