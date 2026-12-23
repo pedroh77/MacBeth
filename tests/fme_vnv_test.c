@@ -3229,6 +3229,624 @@ static void test_vnv_stewie_fixes_handlers(void) {
     fx = saved;
 }
 
+/* ---- Phase 4 batch 2 Stewie Tweaks: handler fixtures ----------------------------------------- */
+
+static uint32_t b2_water_actor, b2_water_mover, b2_water_flags;
+static double b2_water_depth;
+static unsigned b2_water_deep_calls;
+static uint32_t b2_water_this(uint32_t fn, uint32_t self, int count, const uint32_t *args) {
+    if (fn == 0x1110a1) {
+        assert(self == b2_water_mover && count == 0 && !args);
+        return b2_water_flags;
+    }
+    assert(fn == 0x885560 && self == b2_water_actor && count == 2 && args);
+    b2_water_deep_calls++;
+    memcpy(rt_cpu()->r + 4352, &b2_water_depth, sizeof b2_water_depth);
+    return 0;
+}
+
+static uint32_t b2_breath_proc;
+static float b2_breath_cur, b2_breath_set;
+static int b2_breath_sets, b2_breath_gets;
+static uint32_t b2_breath_this(uint32_t fn, uint32_t self, int count, const uint32_t *args) {
+    assert(self == b2_breath_proc);
+    if (fn == 0x2220a1) {
+        assert(count == 1 && args);
+        memcpy(&b2_breath_set, args, 4);
+        b2_breath_sets++;
+        return 0;
+    }
+    assert(fn == 0x2220a2 && count == 0 && !args);
+    b2_breath_gets++;
+    double d_ = b2_breath_cur;
+    memcpy(rt_cpu()->r + 4352, &d_, sizeof d_);
+    return 0;
+}
+
+static uint32_t b2_ls_proj, b2_ls_target, b2_ls_source, b2_ls_faction, b2_ls_base;
+static int b2_ls_reacts;
+static uint32_t b2_ls_roll;
+static float b2_ls_chance;
+static unsigned b2_ls_react_calls, b2_ls_roll_calls, b2_ls_entry_calls;
+static uint32_t b2_ls_entry_n, b2_ls_entry_args[6];
+static uint32_t b2_ls_this(uint32_t fn, uint32_t self, int count, const uint32_t *args) {
+    if (fn == 0x9c3930) {
+        assert(self == b2_ls_proj && count == 3 && args);
+        assert(args[0] == b2_ls_target && args[1] == b2_ls_source && args[2] == b2_ls_faction);
+        b2_ls_react_calls++;
+        return (uint32_t)b2_ls_reacts;
+    }
+    assert(fn == 0xaa5230 && self == 0x123400 && count == 1 && args && args[0] == 100);
+    b2_ls_roll_calls++;
+    return b2_ls_roll;
+}
+static uint32_t b2_ls_call(uint32_t addr, int count, const uint32_t *args) {
+    if (addr == 0x476c00) {
+        assert(count == 0 && !args);
+        return 0x123400;
+    }
+    assert(addr == 0x5e58f0 && count >= 3 && count <= 5 && args);
+    assert(args[0] == 4 && args[1] == rds32(0x11dea3c) && args[2] == b2_ls_base);
+    b2_ls_entry_calls++;
+    b2_ls_entry_n = (uint32_t)count;
+    for (int i = 0; i < count; i++) b2_ls_entry_args[i] = args[i];
+    wrsf(args[count - 1], b2_ls_chance);
+    return 0;
+}
+
+static uint32_t b2_rs_pc, b2_rs_weap, b2_rs_ammo, b2_rs_extra, b2_rs_ic, b2_rs_worn, b2_rs_first;
+static int b2_rs_count;
+static unsigned b2_rs_select_calls;
+static uint32_t b2_rs_should;
+static uint32_t b2_rs_this(uint32_t fn, uint32_t self, int count, const uint32_t *args) {
+    if (fn == 0x410220) {
+        assert(count == 1 && args);
+        if (self == b2_rs_pc + 0x44) {
+            assert(args[0] == 0x15);
+            return b2_rs_extra;
+        }
+        assert(self == b2_rs_worn);
+        return args[0] == 0x16 ? b2_rs_worn : 0;
+    }
+    if (fn == 0x4c8f30) {
+        assert(self == b2_rs_ic && count == 1 && args && (args[0] == b2_rs_ammo || args[0] == b2_rs_first));
+        return (uint32_t)b2_rs_count;
+    }
+    assert(fn == 0x9462c0 && self == b2_rs_pc && count == 2 && args);
+    b2_rs_select_calls++;
+    b2_rs_should = args[0];
+    return 0;
+}
+
+static uint32_t b2_vats_pc, b2_vats_ig, b2_vats_damage_fn;
+static int b2_vats_menu_state, b2_vats_mouse_right;
+static unsigned b2_vats_force_end_calls, b2_vats_unclick_calls, b2_vats_damage_calls;
+static uint32_t b2_vats_damage_bits;
+static void b2_vats_mouse(uint8_t out[8]) {
+    memset(out, 0, 8);
+    out[1] = (uint8_t)b2_vats_mouse_right;
+}
+static uint32_t b2_vats_this(uint32_t fn, uint32_t self, int count, const uint32_t *args) {
+    if (fn == 0xa24660) {
+        assert(self == b2_vats_ig && count == 2 && args && args[0] == 0x0e && args[1] == 1);
+        return (uint32_t)b2_vats_menu_state;
+    }
+    if (fn == 0x93e770) {
+        assert(self == b2_vats_pc && count == 2 && args && args[0] == 2 && args[1] == 0);
+        b2_vats_force_end_calls++;
+        return 0;
+    }
+    if (fn == b2_vats_damage_fn) {
+        assert(self == b2_vats_pc && count == 1 && args);
+        b2_vats_damage_calls++;
+        b2_vats_damage_bits = args[0];
+        return 0;
+    }
+    assert(fn == 0x9c88a0 && self == 0x11f2250u && count == 2 && args && args[0] == 0x16);
+    b2_vats_unclick_calls++;
+    wrs32(0x11f2250u, 0);
+    return 0;
+}
+
+static uint32_t b2_stuck_proj, b2_stuck_pc, b2_stuck_cam;
+static int b2_stuck_screen;
+static double b2_stuck_rot;
+static unsigned b2_stuck_rot_calls, b2_stuck_kill_calls;
+static uint32_t b2_stuck_this(uint32_t fn, uint32_t self, int count, const uint32_t *args) {
+    if (fn == 0x3340a1) {
+        assert(self == b2_stuck_pc && count == 1 && args && args[0] == 0);
+        b2_stuck_rot_calls++;
+        memcpy(rt_cpu()->r + 4352, &b2_stuck_rot, sizeof b2_stuck_rot);
+        return 0;
+    }
+    if (fn == 0xa6fc50) {
+        assert(self == b2_stuck_cam && count == 4 && args);
+        return (uint32_t)b2_stuck_screen;
+    }
+    assert(fn == 0x9bc8f0 && self == b2_stuck_proj && count == 0 && !args);
+    b2_stuck_kill_calls++;
+    return 0;
+}
+
+static void test_vnv_stewie_batch2_handlers(void) {
+    const FMEInterface *saved_fx = fx;
+    uint32_t saved_heap = heap;
+    uint32_t old_pc = rds32(0x11dea3c);
+    int old_partial = fme_partial_reloads, old_water = fme_run_slower_water;
+    int old_breath = fme_slow_breath, old_light = fme_lightstep_companions;
+    int old_swap = fme_reload_no_ammo_swap, old_vats = fme_vats_exit_key;
+    int old_lvl = fme_delay_levelup, old_rep = fme_delay_reputation;
+    int old_stuck = fme_keep_stuck_proj, old_pascr = fme_pa_no_screen_blood;
+    int old_blood = fme_armor_no_blood_decals, old_vati = fme_vats_exit_instant;
+    int old_bmeter = fme_breath_meter_out;
+    double old_brate = fme_breath_regain_rate, old_wade = fme_wading_mult;
+    uint32_t old_recent = fme_recent_combat_ms;
+    int old_under = fme_breath_underwater, old_vmp = fme_vats_menu_pressed, old_vcl = fme_vats_controller_lt;
+    uint32_t old_tcl = rds8(0x11c3c0d);
+    void (*old_mouse)(uint8_t *) = fme_mouse_buttons;
+    uint8_t old_ep[16], old_timer[0xe0], old_input[0x30];
+    memcpy(old_ep, gp(FNV_ENTRYPOINT_TABLE + 16u * 4u), 16);
+    memcpy(old_timer, gp(0x11f2250u), sizeof old_timer);
+    memcpy(old_input, gp(0x11f35a8u), 0x30);
+    uint32_t old_sg = rds32(0x11deb7cu), old_ms = rds32(0x11f6394u + 0x14u);
+    uint32_t old_sec = rds32(0x11f6394u + 0x0cu);
+    uint32_t old_gmst = rds32(0x11cd158u + 4u);
+
+    uint32_t pc = fixture_alloc(0x700);
+    wrs32(0x11dea3c, pc);
+
+    /* Water: wading penalty and the water-state cached-speed clear. */
+    {
+        int old_tclv = rds8(0x11c3c0d);
+        FMEInterface api = {.call_this = b2_water_this};
+        fx = &api;
+        uint32_t vt = fixture_alloc(0x30);
+        b2_water_actor = pc;
+        b2_water_mover = fixture_alloc(4);
+        wrs32(pc + 0x190, b2_water_mover);
+        wrs32(b2_water_mover, vt);
+        wrs32(vt + 0x20, 0x1110a1);
+        wrs8(pc + 0x14c, 1);
+        wrsf(pc + 0x38, 0.35f);
+        wrs32(pc + 0x40, 0x1234);
+        wrs8(0x11c3c0d, 0);
+        fme_run_slower_water = 1;
+        fme_wading_mult = 0.5;
+        b2_water_flags = 0;
+        b2_water_depth = 0.35;
+        CPU cpu = {0};
+        void fme_macbeth_thread_bind(CPU *, uint32_t, uint32_t);
+        fme_macbeth_thread_bind(&cpu, 0, 1);
+        b2_water_deep_calls = 0;
+        double v = fme_water_move_speed(pc + 0xa4, 2.0);
+        assert(fabs(v - 1.5) < 1e-6 && b2_water_deep_calls == 1);
+        assert(fme_water_move_speed(pc + 0xa4, 0.0) == 0.0);
+        assert(fme_water_move_speed(pc + 0xa4, -2.0) == 0.0);
+        assert(b2_water_deep_calls == 1);
+        fme_run_slower_water = 0;
+        assert(fme_water_move_speed(pc + 0xa4, 2.0) == 2.0 && b2_water_deep_calls == 1);
+        fme_run_slower_water = 1;
+        wrs8(pc + 0x14c, 0);
+        assert(fme_water_move_speed(pc + 0xa4, 2.0) == 2.0 && b2_water_deep_calls == 1);
+        wrs8(pc + 0x14c, 1);
+        b2_water_flags = 0x800;
+        assert(fme_water_move_speed(pc + 0xa4, 2.0) == 2.0 && b2_water_deep_calls == 1);
+        b2_water_flags = 0;
+        wrs8(0x11c3c0d, 1);
+        assert(fme_water_move_speed(pc + 0xa4, 2.0) == 2.0 && b2_water_deep_calls == 1);
+        wrs8(0x11c3c0d, 0);
+        wrs32(pc + 0x190, 0);
+        assert(fme_water_move_speed(pc + 0xa4, 2.0) == 2.0 && b2_water_deep_calls == 1);
+        wrs32(pc + 0x190, b2_water_mover);
+        fme_macbeth_thread_bind(NULL, 0, 0);
+        wrs8(0x11c3c0d, old_tclv);
+
+        uint32_t actor = fixture_alloc(0x1a0), proc = fixture_alloc(8), data = fixture_alloc(0x50);
+        wrs32(actor + 0x68, proc);
+        wrs32(proc + 0x2c, data);
+        wrs32(data + 0x44, 0xffff);
+        wrs8(actor + 0x14c, 0);
+        fme_water_state(actor, 1);
+        assert(rds8(actor + 0x14c) == 1 && rds32(data + 0x44) == 0xcfff);
+        fme_water_state(actor, 0);
+        assert(rds8(actor + 0x14c) == 0 && rds32(data + 0x44) == 0xcfff);
+        wrs32(data + 0x44, 0xffff);
+        fme_water_state(actor, 0);
+        assert(rds32(data + 0x44) == 0xffff);
+        fme_water_state(0, 1);
+    }
+
+    /* Slow breath regen and the out-of-water breath meter. */
+    {
+        FMEInterface api = {.call_this = b2_breath_this};
+        fx = &api;
+        uint32_t proc = fixture_alloc(0x40), vt = fixture_alloc(0x310);
+        b2_breath_proc = proc;
+        wrs32(proc, vt);
+        wrs32(vt + 0x2fc, 0x2220a1);
+        wrs32(vt + 0x300, 0x2220a2);
+        wrsf(0x11f6394u + 0x0c, 0.25f);
+        fme_slow_breath = 1;
+        fme_breath_regain_rate = 0.2;
+        CPU cpu = {0};
+        void fme_macbeth_thread_bind(CPU *, uint32_t, uint32_t);
+        fme_macbeth_thread_bind(&cpu, 0, 1);
+        b2_breath_gets = b2_breath_sets = 0;
+        b2_breath_cur = 1.0f;
+        fme_slow_breath_apply(proc, pc, 2.0f);
+        assert(b2_breath_gets == 1 && b2_breath_sets == 1 && fabsf(b2_breath_set - 1.1f) < 1e-5f);
+        wrs8(pc + 0x14c, 1);
+        fme_breath_underwater = 1;
+        b2_breath_cur = 2.0f;
+        fme_slow_breath_apply(proc, pc, 2.0f);
+        assert(b2_breath_sets == 1 && fme_breath_underwater == 0);
+        b2_breath_cur = 1.95f;
+        fme_slow_breath_apply(proc, pc, 2.0f);
+        assert(b2_breath_sets == 2 && b2_breath_set == 2.0f);
+        b2_breath_gets = b2_breath_sets = 0;
+        fme_slow_breath_apply(proc, pc + 0x100, 1.5f);
+        assert(b2_breath_gets == 0 && b2_breath_sets == 1 && b2_breath_set == 1.5f);
+        fme_slow_breath = 0;
+        fme_slow_breath_apply(proc, pc, 1.5f);
+        assert(b2_breath_sets == 1);
+        fme_slow_breath = 1;
+        fme_macbeth_thread_bind(NULL, 0, 0);
+
+        uint32_t buf = fixture_alloc(0x200), bp = buf + 0x80;
+        fme_breath_underwater = 0;
+        wrs8(bp - 0x11, 0);
+        wrd(bp - 0x3c, 0.5);
+        assert(fme_breath_show(bp) == 0);
+        wrs8(bp - 0x11, 1);
+        assert(fme_breath_show(bp) == 1 && fme_breath_underwater == 1);
+        wrs8(bp - 0x11, 0);
+        wrd(bp - 0x3c, 1.0);
+        assert(fme_breath_show(bp) == 0);
+        wrd(bp - 0x3c, 0.999);
+        assert(fme_breath_show(bp) == 1);
+    }
+
+    /* LightStepAffectsCompanions: the mine reaction reroll. */
+    {
+        FMEInterface api = {.call_this = b2_ls_this, .call = b2_ls_call};
+        fx = &api;
+        b2_ls_proj = fixture_alloc(0x100);
+        b2_ls_target = fixture_alloc(0x1a0);
+        b2_ls_source = fixture_alloc(8);
+        b2_ls_faction = fixture_alloc(8);
+        b2_ls_base = fixture_alloc(0x20);
+        wrs32(b2_ls_proj + 0x20, b2_ls_base);
+        wrs8(FNV_ENTRYPOINT_TABLE + 16u * 4u + 4u, 2);   // one filter besides the actor
+        wrs8(FNV_ENTRYPOINT_TABLE + 16u * 4u + 0x0cu, 0);
+        fme_lightstep_companions = 1;
+        wrs32(b2_ls_proj + 0xc8, 0);
+        wrs8(b2_ls_target + 0x18d, 1);
+        b2_ls_react_calls = b2_ls_roll_calls = b2_ls_entry_calls = 0;
+        b2_ls_reacts = 0;
+        assert(fme_lightstep_mine(b2_ls_proj, b2_ls_target, b2_ls_source, b2_ls_faction) == 0);
+        assert(b2_ls_react_calls == 1 && b2_ls_entry_calls == 0);
+        b2_ls_reacts = 1;
+        wrs8(b2_ls_target + 0x18d, 0);
+        assert(fme_lightstep_mine(b2_ls_proj, b2_ls_target, b2_ls_source, b2_ls_faction) == 1);
+        assert(b2_ls_entry_calls == 0);
+        wrs8(b2_ls_target + 0x18d, 1);
+        wrs32(b2_ls_proj + 0xc8, 0x4000);
+        assert(fme_lightstep_mine(b2_ls_proj, b2_ls_target, b2_ls_source, b2_ls_faction) == 0);
+        assert(b2_ls_entry_calls == 0);
+        wrs32(b2_ls_proj + 0xc8, 0);
+        b2_ls_chance = 50.0f;
+        b2_ls_roll = 49;
+        assert(fme_lightstep_mine(b2_ls_proj, b2_ls_target, b2_ls_source, b2_ls_faction) == 1);
+        assert(b2_ls_entry_calls == 1 && b2_ls_roll_calls == 1 && b2_ls_entry_n == 4);
+        assert(b2_ls_entry_args[0] == 4 && b2_ls_entry_args[2] == b2_ls_base);
+        assert(rds32(b2_ls_proj + 0xc8) == 0);
+        b2_ls_roll = 50;
+        assert(fme_lightstep_mine(b2_ls_proj, b2_ls_target, b2_ls_source, b2_ls_faction) == 0);
+        assert(rds32(b2_ls_proj + 0xc8) == 0x4000);
+        wrs32(b2_ls_proj + 0xc8, 0);
+        b2_ls_chance = 100.0f;
+        b2_ls_roll = 100;
+        assert(fme_lightstep_mine(b2_ls_proj, b2_ls_target, b2_ls_source, b2_ls_faction) == 0);
+        wrs32(b2_ls_proj + 0xc8, 0);
+        fme_lightstep_companions = 0;
+        assert(fme_lightstep_mine(b2_ls_proj, b2_ls_target, b2_ls_source, b2_ls_faction) == 0);
+    }
+
+    /* ReloadingWithNoAmmoSwapsAmmoTypes: the SelectDefaultAmmo path. */
+    {
+        FMEInterface api = {.call_this = b2_rs_this};
+        fx = &api;
+        b2_rs_pc = fixture_alloc(0x700);
+        wrs8(b2_rs_pc + 4, 59);   // ACHR reference so each_worn reads its inventory
+        b2_rs_weap = fixture_alloc(0x120);
+        b2_rs_ammo = fixture_alloc(0x20);
+        b2_rs_extra = fixture_alloc(0x10);
+        b2_rs_ic = fixture_alloc(0x10);
+        b2_rs_worn = fixture_alloc(0x10);
+        wrs32(b2_rs_extra + 0x0c, b2_rs_ic);
+        wrs8(b2_rs_ammo + 4, 41);   // TESAmmo
+        wrs8(b2_rs_weap + 4, 40);   // TESObjectWEAP (for the equipped-item slot lookup)
+        wrs32(b2_rs_weap + 0xa8, b2_rs_ammo);
+        b2_rs_count = 1;
+        wrsf(b2_rs_pc + 0xd50, 5.0f);
+        wrsf(0x11cd158u + 4u, 1.0f);
+        fme_reload_no_ammo_swap = 1;
+        b2_rs_select_calls = 0;
+        fme_reload_swap_ammo_weapon(b2_rs_pc, b2_rs_weap);
+        assert(b2_rs_select_calls == 1 && b2_rs_should == 1);
+        assert(rdsf(b2_rs_pc + 0xd50) == 0.0f);
+        wrsf(b2_rs_pc + 0xd50, 0.5f);
+        fme_reload_swap_ammo_weapon(b2_rs_pc, b2_rs_weap);
+        assert(b2_rs_select_calls == 2 && b2_rs_should == 0);
+        assert(rdsf(b2_rs_pc + 0xd50) == 0.5f);
+        b2_rs_count = 0;
+        fme_reload_swap_ammo_weapon(b2_rs_pc, b2_rs_weap);
+        assert(b2_rs_select_calls == 2);
+        b2_rs_count = 1;
+        wrs32(b2_rs_weap + 0xa8, 0);
+        fme_reload_swap_ammo_weapon(b2_rs_pc, b2_rs_weap);
+        assert(b2_rs_select_calls == 3);   // a weapon with no ammo form has ammo
+        wrs32(b2_rs_weap + 0xa8, b2_rs_ammo);
+
+        // Rock-It Launcher: a list whose first item is not a TESAmmo.
+        uint32_t list = fixture_alloc(0x20), first = fixture_alloc(0x10);
+        b2_rs_first = first;
+        wrs8(list + 4, 85);
+        wrs32(list + 0x18, first);
+        wrs8(first + 4, 24);
+        wrs32(b2_rs_weap + 0xa8, list);
+        fme_reload_swap_ammo_weapon(b2_rs_pc, b2_rs_weap);
+        assert(b2_rs_select_calls == 3);
+
+        // A list of one TESAmmo is a normal ammo list.
+        wrs8(first + 4, 41);
+        wrs32(first + 0x18, 0);
+        fme_reload_swap_ammo_weapon(b2_rs_pc, b2_rs_weap);
+        assert(b2_rs_select_calls == 4);
+        wrs32(b2_rs_weap + 0xa8, b2_rs_ammo);
+
+        // The option gate: with the tweak off the helper is a no-op.
+        fme_reload_no_ammo_swap = 0;
+        wrsf(b2_rs_pc + 0xd50, 5.0f);
+        fme_reload_swap_ammo_weapon(b2_rs_pc, b2_rs_weap);
+        assert(b2_rs_select_calls == 4);
+    }
+
+    /* bVatsExitKey: capture the MenuMode/LT state and the killcam update actions. */
+    {
+        FMEInterface api = {.call_this = b2_vats_this};
+        fx = &api;
+        b2_vats_pc = fixture_alloc(0x700);
+        b2_vats_ig = fixture_alloc(0x1ba0);
+        uint32_t vt = fixture_alloc(0x340);
+        wrs32(b2_vats_pc, vt);
+        b2_vats_damage_fn = 0x3330a1;
+        wrs32(vt + 0x33c, b2_vats_damage_fn);
+        wrs32(0x11dea3c, b2_vats_pc);
+        wrs32(0x11f35ccu, b2_vats_ig);
+        wrs8(0x11f35a8u + 6, 0);
+        b2_vats_menu_state = 1;
+        fme_vats_exit_key = 1;
+        fme_vats_exit_instant = 1;
+        b2_vats_mouse_right = 0;
+        wrsf(b2_vats_pc + 0xe18, 0.0f);
+        assert(fme_vats_exit_store(b2_vats_pc) == 0);
+        assert(fme_vats_menu_pressed == 1 && fme_vats_controller_lt == 0);
+        wrs8(0x11f35a8u + 6, 1);
+        wrsf(b2_vats_pc + 0xe18, 0.5f);
+        assert(fme_vats_exit_store(b2_vats_pc) == 1);
+        assert(fme_vats_controller_lt == 1);
+        b2_vats_menu_state = 0;
+        assert(!fme_vats_exit_store(b2_vats_pc) || fme_vats_menu_pressed == 0);
+        wrs8(0x11f35a8u + 6, 0);
+        fme_mouse_buttons = b2_vats_mouse;
+
+        // Clean camera state: no queued action, no kills.
+        memset(gp(0x11f2250u), 0, 0x48);
+        wrsf(b2_vats_pc + 0xe18, 0.0f);
+        wrs32(0x11f2258u, 4);
+        wrs16(b2_vats_ig + 0x1b92, 0);
+        fme_vats_menu_pressed = 1;
+        fme_vats_controller_lt = 0;
+        b2_vats_force_end_calls = b2_vats_unclick_calls = b2_vats_damage_calls = 0;
+        fme_vats_exit_callback();
+        assert(b2_vats_force_end_calls == 1 && (rds16(b2_vats_ig + 0x1b92) & 8));
+        fme_vats_exit_callback();
+        assert(b2_vats_force_end_calls == 2);
+        wrs32(0x11f2258u, 0);
+        fme_vats_exit_callback();
+        assert(b2_vats_force_end_calls == 2);
+        wrs32(0x11f2258u, 4);
+        wrsf(b2_vats_pc + 0xe18, 1.0f);
+        fme_vats_exit_callback();
+        assert(b2_vats_force_end_calls == 2);
+        wrsf(b2_vats_pc + 0xe18, 0.0f);
+        fme_vats_menu_pressed = 0;
+        fme_vats_exit_callback();
+        assert(b2_vats_force_end_calls == 2);
+        b2_vats_mouse_right = 1;
+        fme_vats_exit_callback();
+        assert(b2_vats_force_end_calls == 3);
+        b2_vats_mouse_right = 0;
+
+        // Non-instant path: one VATS::Unclick empties the list.
+        fme_vats_exit_instant = 0;
+        wrs32(0x11f2250u, fixture_alloc(0x28));
+        fme_vats_menu_pressed = 1;
+        b2_vats_unclick_calls = 0;
+        fme_vats_exit_callback();
+        assert(b2_vats_unclick_calls == 1);
+        fme_vats_menu_pressed = 0;
+
+        // Instant path also charges the pending AP and restores Grim Reaper's Sprint kills.
+        fme_vats_exit_instant = 1;
+        uint32_t target = fixture_alloc(0x28);
+        wrs32(0x11f2250u, target);
+        wrs32(0x11f2320u, target);
+        wrsf(target + 0x20, 5.0f);
+        wrs8(target + 6, 0);
+        wrs32(0x11f2250u + 0x10u, 1);   // camShot present
+        wrs32(0x11f2250u + 0x3c, 0);
+        fme_vats_menu_pressed = 1;
+        fme_vats_exit_callback();
+        assert(b2_vats_damage_calls == 1 && b2_vats_damage_bits == fbits(5.0f));
+        fme_mouse_buttons = old_mouse;
+    }
+
+    /* DelayPostCombatLevelUp / ReputationPopup: the shared 3 s latch. */
+    {
+        wrs32(0x11f6394u + 0x14u, 1000);
+        wrs8(pc + 0xdf0, 1);
+        fme_recent_combat_ms = 0;
+        assert(fme_recent_combat(pc) == 1 && fme_recent_combat_ms == 1000);
+        wrs8(pc + 0xdf0, 0);
+        wrs32(0x11f6394u + 0x14u, 3999);
+        assert(fme_recent_combat(pc) == 1);
+        wrs32(0x11f6394u + 0x14u, 4000);
+        assert(fme_recent_combat(pc) == 0);
+        wrs8(pc + 0xdf0, 1);
+        wrs32(0x11f6394u + 0x14u, 2000);
+        assert(fme_recent_combat(pc) == 1 && fme_recent_combat_ms == 2000);
+        wrs8(pc + 0xdf0, 0);
+        wrs32(0x11f6394u + 0x14u, 4999);
+        assert(fme_recent_combat(pc) == 1);
+        wrs32(0x11f6394u + 0x14u, 5000);
+        assert(fme_recent_combat(pc) == 0);
+        wrs32(0x11f6394u + 0x14u, 100);
+        assert(fme_recent_combat(pc) == 0);   // wrap is not "recent"
+    }
+
+    /* NoDespawnVisibleStuckProjectiles. */
+    {
+        FMEInterface api = {.call_this = b2_stuck_this};
+        fx = &api;
+        b2_stuck_pc = pc;
+        b2_stuck_proj = fixture_alloc(0x160);
+        wrs32(0x11dea3c, b2_stuck_pc);
+        wrs8(pc + 0x64b, 0);
+        uint32_t vt = fixture_alloc(0x2c0);
+        wrs32(pc, vt);
+        wrs32(vt + 0x2bc, 0x3340a1);
+        wrsf(pc + 0x30, 0.0f);
+        wrsf(pc + 0x34, 0.0f);
+        wrsf(b2_stuck_proj + 0x30, 0.0f);
+        wrsf(b2_stuck_proj + 0x34, 10.0f);
+        wrsf(b2_stuck_proj + 0x158, 0.5f);
+        b2_stuck_rot = 0.0;
+        b2_stuck_kill_calls = b2_stuck_rot_calls = 0;
+        fme_keep_stuck_proj = 1;
+        CPU cpu = {0};
+        void fme_macbeth_thread_bind(CPU *, uint32_t, uint32_t);
+        fme_macbeth_thread_bind(&cpu, 0, 1);
+        fme_keep_stuck(b2_stuck_proj);
+        assert(rdsf(b2_stuck_proj + 0x158) == 10.0f && b2_stuck_kill_calls == 0);
+        assert(b2_stuck_rot_calls == 1);
+        wrsf(b2_stuck_proj + 0x34, -10.0f);
+        wrsf(b2_stuck_proj + 0x158, 0.5f);
+        fme_keep_stuck(b2_stuck_proj);
+        assert(b2_stuck_kill_calls == 1 && rdsf(b2_stuck_proj + 0x158) == 0.5f);
+        fme_macbeth_thread_bind(NULL, 0, 0);
+
+        // Third person: WorldPtToScreenPt decides.
+        wrs8(pc + 0x64b, 1);
+        b2_stuck_cam = fixture_alloc(0x10);
+        uint32_t sg = fixture_alloc(0x10);
+        wrs32(0x11deb7cu, sg);
+        wrs32(sg + 0xac, b2_stuck_cam);
+        b2_stuck_screen = 1;
+        wrsf(b2_stuck_proj + 0x158, 0.5f);
+        fme_keep_stuck(b2_stuck_proj);
+        assert(rdsf(b2_stuck_proj + 0x158) == 10.0f && b2_stuck_kill_calls == 1);
+        b2_stuck_screen = 0;
+        wrsf(b2_stuck_proj + 0x158, 0.5f);
+        fme_keep_stuck(b2_stuck_proj);
+        assert(b2_stuck_kill_calls == 2 && rdsf(b2_stuck_proj + 0x158) == 0.5f);
+        fme_keep_stuck_proj = 0;
+        fme_keep_stuck(b2_stuck_proj);
+        assert(b2_stuck_kill_calls == 2);
+        wrs32(0x11deb7cu, old_sg);
+    }
+
+    /* PowerArmorPreventsScreenBlood. */
+    {
+        uint32_t other = fixture_alloc(0x10);
+        wrs32(0x11dea3c, pc);
+        assert(fme_pa_screen_blood_skip(pc, 0) == 0);
+        assert(fme_pa_screen_blood_skip(pc, 1) == 1);
+        assert(fme_pa_screen_blood_skip(other, 0) == 1);
+        assert(fme_pa_screen_blood_skip(other, 1) == 1);
+    }
+
+    /* ArmorPreventsBloodDecals: actor, environment, weapon and the armor-penetrated flag. */
+    {
+        uint32_t bp = fixture_alloc(0x200) + 0x100;
+        uint32_t ebx = fixture_alloc(0x10);
+        uint32_t hit = fixture_alloc(0x60);
+        wrs32(ebx + 0x0c, hit);
+        wrs32(bp - 0x98, 1);
+        wrs32(bp - 0x78, 6);
+        wrs32(bp - 0x8c, 0xdeadbeef);
+        wrs32(hit + 0x58, 0);
+        assert(fme_armor_blood_skip(bp, ebx) == 1 && rds32(bp - 0x8c) == 0);
+        wrs32(bp - 0x8c, 0xdeadbeef);
+        wrs32(hit + 0x58, 0x80000000);
+        assert(fme_armor_blood_skip(bp, ebx) == 0 && rds32(bp - 0x8c) == 0xdeadbeef);
+        wrs32(bp - 0x78, 5);
+        wrs32(hit + 0x58, 0);
+        assert(fme_armor_blood_skip(bp, ebx) == 0);
+        wrs32(bp - 0x98, 0);
+        assert(fme_armor_blood_skip(bp, ebx) == 1);
+        assert(fme_armor_blood_env_skip(ebx) == 1);
+        wrs32(hit + 0x58, 0x80000000);
+        assert(fme_armor_blood_env_skip(ebx) == 0);
+        assert(fme_armor_blood_weapon_skip(6, hit) == 0);
+        wrs32(hit + 0x58, 0);
+        assert(fme_armor_blood_weapon_skip(6, hit) == 1);
+        assert(fme_armor_blood_weapon_skip(5, hit) == 0);
+        wrs32(hit + 0x58, 0);
+        wrsf(hit + 0x14, 5.0f);
+        wrs8(hit + 0x5b, 0);
+        assert(fme_armor_penetrated(4.0f, hit) == 0);
+        assert(rds8(hit + 0x5b) == 0 && rdsf(hit + 0x14) == 5.0f);
+        assert(fme_armor_penetrated(5.0f, hit) == 0);
+        assert(fme_armor_penetrated(6.0f, hit) == 1);
+        assert(rds8(hit + 0x5b) == 0x80 && rdsf(hit + 0x14) == 6.0f);
+        assert(rds32(hit + 0x58) == 0x80000000);
+    }
+
+    wrs32(0x11dea3c, old_pc);
+    wrs8(0x11c3c0d, (uint8_t)old_tcl);
+    fme_mouse_buttons = old_mouse;
+    fme_partial_reloads = old_partial;
+    fme_run_slower_water = old_water;
+    fme_slow_breath = old_breath;
+    fme_lightstep_companions = old_light;
+    fme_reload_no_ammo_swap = old_swap;
+    fme_vats_exit_key = old_vats;
+    fme_delay_levelup = old_lvl;
+    fme_delay_reputation = old_rep;
+    fme_keep_stuck_proj = old_stuck;
+    fme_pa_no_screen_blood = old_pascr;
+    fme_armor_no_blood_decals = old_blood;
+    fme_vats_exit_instant = old_vati;
+    fme_breath_meter_out = old_bmeter;
+    fme_breath_regain_rate = old_brate;
+    fme_wading_mult = old_wade;
+    fme_recent_combat_ms = old_recent;
+    fme_breath_underwater = old_under;
+    fme_vats_menu_pressed = old_vmp;
+    fme_vats_controller_lt = old_vcl;
+    memcpy(gp(FNV_ENTRYPOINT_TABLE + 16u * 4u), old_ep, 16);
+    memcpy(gp(0x11f2250u), old_timer, sizeof old_timer);
+    memcpy(gp(0x11f35a8u), old_input, 0x30);
+    wrs32(0x11deb7cu, old_sg);
+    wrs32(0x11f6394u + 0x14u, old_ms);
+    wrs32(0x11f6394u + 0x0cu, old_sec);
+    wrs32(0x11cd158u + 4u, old_gmst);
+    heap = saved_heap;
+    fx = saved_fx;
+}
+
 static void test_vnv_phase4_engine_gameplay(void) {
     const FMEInterface *old_fx = fx;
     char old_rt[1024];
@@ -3266,9 +3884,21 @@ static void test_vnv_phase4_engine_gameplay(void) {
     int old_no_disarm = fme_no_disarm_companions, old_skill = fme_skip_skill_menu_opt;
     double old_agi_mult = fme_agi_move_mult;
     uint32_t old_xp_delay = fme_combat_xp_delay_ms, old_last_xp = fme_last_combat_xp_ms;
+    int old_b2_partial = fme_partial_reloads, old_b2_water = fme_run_slower_water;
+    int old_b2_breath = fme_slow_breath, old_b2_light = fme_lightstep_companions;
+    int old_b2_swap = fme_reload_no_ammo_swap, old_b2_vats = fme_vats_exit_key;
+    int old_b2_lvl = fme_delay_levelup, old_b2_rep = fme_delay_reputation;
+    int old_b2_stuck = fme_keep_stuck_proj, old_b2_pascr = fme_pa_no_screen_blood;
+    int old_b2_blood = fme_armor_no_blood_decals, old_b2_vati = fme_vats_exit_instant;
+    int old_b2_bmeter = fme_breath_meter_out;
+    double old_b2_brate = fme_breath_regain_rate, old_b2_wade = fme_wading_mult;
+    uint32_t old_b2_recent = fme_recent_combat_ms;
+    int old_b2_under = fme_breath_underwater, old_b2_vmp = fme_vats_menu_pressed;
+    int old_b2_vcl = fme_vats_controller_lt;
     test_vnv_itr_handlers();
     test_vnv_jip_jg_handlers();
     test_vnv_stewie_fixes_handlers();
+    test_vnv_stewie_batch2_handlers();
     FMEInterface api = {.log = fixture_log, .extract_args = fixture_args};
     fx = &api;
     early_phase4_loaded = 1;
@@ -3537,9 +4167,17 @@ static void test_vnv_phase4_engine_gameplay(void) {
                         "bStrengthAffectsAllThrowables=1\nbReloadJamsAffectedByAgility=1\n"
                         "bAgilityScalesMovementSpeed=1\nbHiddenFragsFix=1\nbNPCsTakeLimbFallDamage=1\n"
                         "bNoXPBarInCombat=1\nbNoDisarmCompanions=1\nbSkipSkillMenuIfNoPointsToAssign=1\n"
+                        "bPartialReloads=1\nbRunSlowerInWater=1\nbSlowBreathRegen=1\n"
+                        "bLightStepAffectsCompanions=1\nbReloadingWithNoAmmoSwapsAmmoTypes=1\n"
+                        "bVatsExitKey=1\nbDelayPostCombatLevelUp=1\nbDelayPostCombatReputationPopup=1\n"
+                        "bNoDespawnVisibleStuckProjectiles=1\nbPowerArmorPreventsScreenBlood=1\n"
+                        "bArmorPreventsBloodDecals=1\n"
                         "[Sleep Wait]\niWaitTimeMS=300\nbDontScaleWithTimescale=1\n"
                         "[Skip Load Confirmation]\nbMainMenuOnly=1\n[Faster Main Menu]\nbSkipLoadScreenWait=1\n"
                         "[VATS]\nbHideFriendliesByDefault=1\n"
+                        "[VATS Exit Key]\nbInstantEnd=1\n"
+                        "[Water Scales Movement Speed]\nfWadingMovementMult=0.35\n"
+                        "[Water Breath]\nfBreathRegainRate=0.15\nbShowBreathMeterOutOfWater=1\n"
                         "[Agility Scales Movement Speed]\nbPlayer=1\nbNPCs=1\nfAgilityMovementSpeedMult=0.02\n"
                         "[Combat XP]\niCombatXPDelayMS=3000\n");
         snprintf(path, sizeof path, "%s/Data/NVSE/Plugins/jip_nvse.ini", tmp);
@@ -3612,6 +4250,11 @@ static void test_vnv_phase4_engine_gameplay(void) {
         fme_agi_move_speed = fme_agi_move_player = fme_agi_move_npcs = 0;
         fme_agi_move_mult = 0;
         fme_combat_xp_delay_ms = fme_last_combat_xp_ms = 0;
+        fme_partial_reloads = fme_run_slower_water = fme_slow_breath = fme_lightstep_companions = 0;
+        fme_reload_no_ammo_swap = fme_vats_exit_key = fme_delay_levelup = fme_delay_reputation = 0;
+        fme_keep_stuck_proj = fme_pa_no_screen_blood = fme_armor_no_blood_decals = 0;
+        fme_vats_exit_instant = fme_breath_meter_out = 0;
+        fme_breath_regain_rate = fme_wading_mult = 0;
         early_phase4_loaded = 0;
         early_render_loaded = 0;
         opt_patches_loaded = 0;
@@ -3637,6 +4280,12 @@ static void test_vnv_phase4_engine_gameplay(void) {
         assert(fme_hidden_frags == 1 && fme_npc_limb_fall_dmg == 1 && fme_no_xp_in_combat == 1 &&
                fme_combat_xp_delay_ms == 3000 && fme_no_disarm_companions == 1 &&
                fme_skip_skill_menu_opt == 1);
+        assert(fme_partial_reloads == 1 && fme_run_slower_water == 1 && fme_slow_breath == 1 &&
+               fme_lightstep_companions == 1 && fme_reload_no_ammo_swap == 1 && fme_vats_exit_key == 1 &&
+               fme_delay_levelup == 1 && fme_delay_reputation == 1 && fme_keep_stuck_proj == 1 &&
+               fme_pa_no_screen_blood == 1 && fme_armor_no_blood_decals == 1);
+        assert(fme_vats_exit_instant == 1 && fabs(fme_wading_mult - 0.35) < 1e-9 &&
+               fabs(fme_breath_regain_rate - 0.15) < 1e-9 && fme_breath_meter_out == 1);
         assert(fme_jip_ignore_dtdr == 1);
         assert(fme_jip_proj_impact_dmg == 1);
         test_vnv_menu_options();
@@ -3680,6 +4329,31 @@ static void test_vnv_phase4_engine_gameplay(void) {
                fme_itr_door_pinch == 0 && fme_itr_door_ownership == 0 && fme_itr_music_reset == 0 &&
                fme_itr_detection_guard == 0 && fme_itr_pathing_guard == 0 &&
                fme_itr_navmesh_guard == 0 && fme_itr_havok_guard == 0);
+        // Batch 2 sub-section defaults (bInstantEnd=1, fWadingMovementMult=0.4,
+        // fBreathRegainRate=0.20, bShowBreathMeterOutOfWater=1) with the main switches on.
+        snprintf(path, sizeof path, "%s/Data/NVSE/Plugins/nvse_stewie_tweaks.ini", tmp);
+        write_text_file(path,
+                        "[Tweaks]\nbPartialReloads=1\nbRunSlowerInWater=1\nbSlowBreathRegen=1\n"
+                        "bLightStepAffectsCompanions=1\nbReloadingWithNoAmmoSwapsAmmoTypes=1\n"
+                        "bVatsExitKey=1\nbDelayPostCombatLevelUp=1\nbDelayPostCombatReputationPopup=1\n"
+                        "bNoDespawnVisibleStuckProjectiles=1\nbPowerArmorPreventsScreenBlood=1\n"
+                        "bArmorPreventsBloodDecals=1\n");
+        fme_clear_ini("../NVSE/Plugins/nvse_stewie_tweaks.ini");
+        fme_load_native_fixes();
+        assert(fme_partial_reloads == 1 && fme_run_slower_water == 1 && fme_slow_breath == 1 &&
+               fme_lightstep_companions == 1 && fme_reload_no_ammo_swap == 1 && fme_vats_exit_key == 1 &&
+               fme_delay_levelup == 1 && fme_delay_reputation == 1 && fme_keep_stuck_proj == 1 &&
+               fme_pa_no_screen_blood == 1 && fme_armor_no_blood_decals == 1);
+        assert(fme_vats_exit_instant == 1 && fabs(fme_wading_mult - 0.4) < 1e-9 &&
+               fabs(fme_breath_regain_rate - 0.20) < 1e-9 && fme_breath_meter_out == 1);
+        // No such keys: every batch 2 switch defaults to off.
+        write_text_file(path, "[Tweaks]\n");
+        fme_clear_ini("../NVSE/Plugins/nvse_stewie_tweaks.ini");
+        fme_load_native_fixes();
+        assert(fme_partial_reloads == 0 && fme_run_slower_water == 0 && fme_slow_breath == 0 &&
+               fme_lightstep_companions == 0 && fme_reload_no_ammo_swap == 0 && fme_vats_exit_key == 0 &&
+               fme_delay_levelup == 0 && fme_delay_reputation == 0 && fme_keep_stuck_proj == 0 &&
+               fme_pa_no_screen_blood == 0 && fme_armor_no_blood_decals == 0);
         for (size_t i = 0; i < sizeof clear_names / sizeof clear_names[0]; i++)
             fme_clear_ini(clear_names[i]);
         rm_rf(tmp);
@@ -3750,6 +4424,25 @@ static void test_vnv_phase4_engine_gameplay(void) {
     fme_last_combat_xp_ms = old_last_xp;
     fme_no_disarm_companions = old_no_disarm;
     fme_skip_skill_menu_opt = old_skill;
+    fme_partial_reloads = old_b2_partial;
+    fme_run_slower_water = old_b2_water;
+    fme_slow_breath = old_b2_breath;
+    fme_lightstep_companions = old_b2_light;
+    fme_reload_no_ammo_swap = old_b2_swap;
+    fme_vats_exit_key = old_b2_vats;
+    fme_delay_levelup = old_b2_lvl;
+    fme_delay_reputation = old_b2_rep;
+    fme_keep_stuck_proj = old_b2_stuck;
+    fme_pa_no_screen_blood = old_b2_pascr;
+    fme_armor_no_blood_decals = old_b2_blood;
+    fme_vats_exit_instant = old_b2_vati;
+    fme_breath_meter_out = old_b2_bmeter;
+    fme_breath_regain_rate = old_b2_brate;
+    fme_wading_mult = old_b2_wade;
+    fme_recent_combat_ms = old_b2_recent;
+    fme_breath_underwater = old_b2_under;
+    fme_vats_menu_pressed = old_b2_vmp;
+    fme_vats_controller_lt = old_b2_vcl;
     snprintf(vfs_test_root, sizeof vfs_test_root, "%s", old_vfs);
     snprintf(rt_game_dir, sizeof rt_game_dir, "%s", old_rt);
     fx = old_fx;

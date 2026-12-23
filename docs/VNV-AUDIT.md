@@ -475,3 +475,68 @@ The initial Base combat run hit a delayed message menu and fired no shots. The r
     * **Extended (43 plugins):** `combat` (`240 → 234` rounds, `0 → 1` casing), `clip` (`2` rounds, `2` casings, clock `5.5153 → 5.5199`), `vats` (`[(0, 0), (1059, 2), (1056, 2), (0, 0)]`), `roundtrip` (`GPCombat` caps/stage/weapon/HUD restored).
 
 **Remaining before closing Phase 4.** Exercise the remaining Stewie switches in the actual profiles (42 implemented out of 104 Base / 176 Extended active keys; remaining keys are predominantly HUD/UI/console/QoL tweaks plus combat/movement items such as `bPartialReloads`, `bRunSlowerInWater`, `bSlowBreathRegen`, `bLightStepAffectsCompanions`, `bReloadingWithNoAmmoSwapsAmmoTypes`, `bVatsExitKey`, `bDelayPostCombatLevelUp`/`ReputationPopup`). Keep dedicated live tests for NPC casings, scaled damage, crouching during draw/holster, Shift target filtering, companion disarm, death mid-burst, killcam HUD, agility movement scaling, and TTW shared-hook regression open. Keep end-to-end clean install and Phase 5 work separate.
+
+### Phase 4 Stewie Tweaks batch 2, 2026-12-23
+
+Resolved the active values for the enabled profile INI plus the sorted `Tweaks/INIs/*.ini` union (no
+override sets any of these keys). Base enables 8 of the 11 targets and leaves `bRunSlowerInWater`,
+`bSlowBreathRegen` and `bLightStepAffectsCompanions` at 0; Extended enables all 11. Sub-sections:
+`[VATS Exit Key] bInstantEnd=1` (both), `[Water Breath] fBreathRegainRate=0.20` and
+`bShowBreathMeterOutOfWater=1` (both), and `[Water Scales Movement Speed] fWadingMovementMult=0`
+Base / `0.7` Extended. Every switch and sub-option is read from `stewie_path` in
+`fme_load_native_fixes()`; the main switches default off, while the sub-options use the Stewie
+defaults (`bInstantEnd=1`, `fBreathRegainRate=0.20`, `bShowBreathMeterOutOfWater=1`,
+`fWadingMovementMult=0.4` with the old `bWadingMovementMult` fallback). **10 of the 11 targets are
+implemented; `bPartialReloads` is documented as blocked below.**
+
+| Setting in `[Tweaks]` | Base | Extended | Guest hook sites | Native behavior |
+| --- | --- | --- | --- | --- |
+| `bRunSlowerInWater` | 0 | 1 | `0x647ee0`, `0x8899ec` | Wading speed scale from `Actor::IsPointDeepUnderWater` (`0x885560`, deep/0.7 × `fWadingMovementMult`), and the water-state block clears the cached walk/run speed flags. |
+| `bSlowBreathRegen` | 0 | 1 | `0x889a88`, `0x77e5f1` | Player breath regains `fBreathRegainRate` × max per second through the process vtable (`GetDiveBreath` 0x300 / `SetDiveBreath` 0x2fc); the meter stays visible out of water after a dive until full. |
+| `bLightStepAffectsCompanions` | 0 | 1 | `0x9c3bd1` | A teammate's mine reaction rerolls the player's `CalculateMineExplodeChance` entry point (4) and sets `Projectile::projFlags` 0x4000 on failure. |
+| `bReloadingWithNoAmmoSwapsAmmoTypes` | 1 | 1 | `0x95db98`, `0x95d675` | A reload with no ammo runs `HasAmmoForWeapon` → `PlayerCharacter::SelectDefaultAmmo` (`0x9462c0`) instead. `bStewiesControls` is off in both profiles (no last-weapon fallback hook or unequip hook). |
+| `bVatsExitKey` | 1 | 1 | `0x86f3fc`, `0x940c7d` | Captures MenuMode/LT state and ends a VATS killcam from right mouse, MenuMode or LT. `bInstantEnd=1`: AP charge, Grim Reaper's Sprint reward and `ForceEndKillcam` (`0x93e770`); `0`: loop `VATS::Unclick` (`0x9c88a0`). Sets the MenuMode debounce bit. |
+| `bDelayPostCombatLevelUp` | 1 | 1 | `0x943990` | Uses the shared 3000 ms `timeGlobals->msPassed` combat latch instead of the level-up predicate. |
+| `bDelayPostCombatReputationPopup` | 1 | 1 | `0x943a05`, `0x615f32`, `0x61622a`, `0x615973`, `0x615c2b` | Same 3000 ms latch at all five reputation call sites. |
+| `bNoDespawnVisibleStuckProjectiles` | 1 | 1 | `0x9b8146` | In view (3rd person `WorldPtToScreenPt` 0xa6fc50, 1st person `AdjustRot` vtable 0x2bc + angle) resets lifetime (`+0x158`) to 10 s; otherwise the original `Projectile::Kill` (`0x9bc8f0`). |
+| `bPowerArmorPreventsScreenBlood` | 1 | 1 | `0x88e9d6` | Skips the player's screen splatter when the hit-part power-armor result (`[ebp-0x23]`) is set. |
+| `bArmorPreventsBloodDecals` | 1 | 1 | `0x88edc2`, `0x88f37d`, `0x88fd54`, `0x9b6335` | Suppresses actor, environment and weapon blood for organic hits whose `ActorHitData::flags` (`+0x58`) sign bit says the armor was not penetrated, and applies the reference's 28-byte `0x9b6335` hook that sets the JIP armor-penetrated flag. |
+
+* **Blocked: `bPartialReloads` (on in both profiles).** The reference creates a new
+  `AnimSequenceMultipleEx` (0xC bytes instead of 8, with a `partialReloadAnim` member and a new
+  vtable) by replacing the 5-byte `GameHeapAlloc` call at `0x4906F2`, and overrides
+  `GetSequenceByIndex` (`0x48F450`), `AddAnimGroupSequence` (`0x48F3A0`) and
+  `RemoveAnimGroupSequence` (`0x48F3D0`). Its clip-size test also needs
+  `GetWeaponInfoClipSize`: `ContChangesEntry::extendData` → `ExtraWeaponModFlags` (extra-data type
+  0x8D), `effectMods` (`+0x180`) and `value1Mod` (`+0x18C`), including the IncreaseClipCapacity
+  bonus. All hook instruction addresses exist in the emitted functions, but `hooks.txt` only
+  injects instruction blocks inside existing functions: it cannot allocate the larger C++ object,
+  build its vtable, or install the overridden virtual methods (the host trampolines are cdecl).
+  Doing this needs new guest-side class/vtable machinery beyond declarative hooks, so no hook was
+  added rather than guessing. The option is still read and visible in the log
+  (`partialReloads=1`) and a distinct `native stewie blocked:` line names the blocker.
+* **Unit tests.** `test_vnv_stewie_batch2_handlers()` (called from
+  `test_vnv_phase4_engine_gameplay()`) covers the water speed and water-state flag clear, breath
+  regen/meter and underwater latch, the LightStep entry-point roll and flags, the reload swap
+  decision (names, ammo lists, timer), the VATS store plus instant/non-instant callback, AP charge
+  path and debounce bit, the 3 s combat latch boundary/wraparound, stuck-projectile angle and
+  screen tests, power-armor screen blood, all three armor blood decisions and the 0x9b6335 helper.
+  It restores every modified global and guest-memory region. The INI block adds all 11 switches
+  and the sub-section values, then verifies the sub-option defaults and the all-off default with a
+  rewritten temporary INI.
+* **Tests / build.** `emit_hooks_test.py`, `fme_compat_bridge_test.py`, `tickfix_discover_test.py`,
+  `heap_diagnostics_test.py`, `modlist_io_test.py` (200/200), `tools/build.py host-check --game fnv`
+  (70 sources), both `git diff --check`s, and the `-Wall -Wextra` `fme_jip.c` compile passed. The
+  clean emission from `build/vnv-review/all.jsonl` emitted **357 hook sites** (336 + 21 new),
+  `emitted 93510`, skipped 6 unchanged; the build reused 367 objects and compiled 85, writing
+  `build/vnv-review/final-build/Fallout New Vegas.app`.
+* **8/8 live gameplay matrix**, disposable Base (22 plugins) and Extended (43 plugins) copies,
+  `0` traps and `0` `FD000021` in every log, and the new `native stewie:` flags show the expected
+  per-profile values (Base `slowerInWater=0 (mult=0.0000), slowBreath=0, lightStepCompanions=0`;
+  Extended `slowerInWater=1 (mult=0.7000), slowBreath=1 (rate=0.200, meter=1),
+  lightStepCompanions=1`; `partialReloads=1` in both):
+
+  | Profile | `combat` | `clip` | `vats` | `roundtrip` |
+  | --- | --- | --- | --- | --- |
+  | Base | rounds 240 → 234, casings 0 → 1 | 2 rounds, 2 casings, clock 5.51214075 → 5.51674414 | `[(0, 0), (1059, 2), (1056, 2), (0, 0)]` | `GPCombat` caps/stage/weapon/HUD restored |
+  | Extended | rounds 240 → 234, casings 0 → 0 | 2 rounds, 2 casings, clock 5.51542425 → 5.52002716 | `[(0, 0), (1059, 2), (1056, 2), (0, 0)]` | `GPCombat` caps/stage/weapon/HUD restored |
