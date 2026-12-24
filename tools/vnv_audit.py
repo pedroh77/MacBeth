@@ -248,20 +248,21 @@ def check_render_profile(binary, work, slug, enabled, mods, z, sources):
         raise ValueError(f'{slug} shader inventory differs from VNV 11.8.26')
     config = data / 'Config' / 'MacBethVNV.ini'
     config.parent.mkdir(exist_ok=True)
-    # Compare actual filenames for each provider independently. Particle soft shaders need both
-    # their staged pack and the native Depth Resolve texture provider.
-    for mode, settings, wanted in [
-        ('default', '', expected),
-        ('no-depth', 'DepthResolve=0', standalone | terrain),
-        ('no-terrain', 'VanillaPlusTerrain=0', standalone | depth | particles),
-        ('particles-disabled', 'VanillaPlusParticles=0', standalone | depth | terrain),
+    # Compare actual filenames for each provider independently. The staged profile includes LOD
+    # Flicker Fix, so its pack enables Reverse-Z automatically; explicit settings still opt out.
+    cases = [
+        ('default', '', expected | lod),
+        ('lod-disabled', 'LODFlickerFix=0', expected),
+        ('no-depth', 'DepthResolve=0', standalone | terrain | lod),
+        ('no-terrain', 'VanillaPlusTerrain=0', standalone | depth | particles | lod),
+        ('particles-disabled', 'VanillaPlusParticles=0', standalone | depth | terrain | lod),
         ('particles-requested-no-depth', 'DepthResolve=0\nVanillaPlusParticles=1',
-         standalone | terrain),
+         standalone | terrain | lod),
         ('reverse-z', 'LODFlickerFix=1', expected | lod),
         ('diagnostic', 'AllowUnsafeLooseShaders=1', set(shaders)),
-    ]:
-        if settings:
-            config.write_text(f'[Fixes]\n{settings}\n')
+    ]
+    for mode, settings, wanted in cases:
+        config.write_text(f'[Fixes]\n{settings}\n')
         result = subprocess.check_output([binary, '--render', root], text=True).splitlines()
         loaded = {line[7:] for line in result if line.startswith('loaded ')}
         if (loaded != wanted or f'skipped {len(shaders) - len(wanted)}' not in result or

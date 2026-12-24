@@ -6,6 +6,7 @@
 #import "FNVPluginSorter.h"
 #import "FNVNexusClient.h"
 #import "FNVWabbajackInstall.h"
+#import "FNVWabbajackProfile.h"
 #import "FNVWabbajackWindow.h"
 #import "FNVReShade.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
@@ -267,14 +268,6 @@ static NSString *FNVProfileDir(NSString *storageRoot, NSString *profileName) {
     return [FNVProfilesDir(storageRoot) stringByAppendingPathComponent:name];
 }
 
-static NSString *FNVProfileModlistPath(NSString *storageRoot, NSString *profileName) {
-    return [FNVProfileDir(storageRoot, profileName) stringByAppendingPathComponent:@"modlist.json"];
-}
-
-static NSString *FNVProfilePluginsPath(NSString *storageRoot, NSString *profileName) {
-    return [FNVProfileDir(storageRoot, profileName) stringByAppendingPathComponent:@"plugins.txt"];
-}
-
 static NSString *FNVActiveProfileName(NSString *storageRoot) {
     if (storageRoot.length == 0) return kFNVDefaultProfileName;
     NSString *text = [NSString stringWithContentsOfFile:FNVActiveProfileFile(storageRoot)
@@ -331,7 +324,7 @@ static NSString *FNVResolvedReShadePreset(NSString *stored, NSString *gameDir) {
 
 static NSDictionary *FNVActiveModlistJSONForGameDir(NSString *gameDir, NSString **outPath) {
     NSString *storage = [FNVModManager modsStorageRootForGameDir:gameDir].path;
-    NSString *path = FNVProfileModlistPath(storage, FNVActiveProfileName(storage));
+    NSString *path = FNVWabbajackProfileModlistPath(storage, FNVActiveProfileName(storage));
     if (outPath) *outPath = path;
     return FNVLoadModlist(path) ?: @{};
 }
@@ -403,7 +396,7 @@ static void FNVEnsureProfileLayout(NSString *storageRoot, NSString *gameDir, NSU
 
     // One-shot legacy migration: <storage>/modlist.json -> profiles/Default/modlist.json.
     NSString *legacyModlist = [storageRoot stringByAppendingPathComponent:@"modlist.json"];
-    NSString *defaultModlist = FNVProfileModlistPath(storageRoot, kFNVDefaultProfileName);
+    NSString *defaultModlist = FNVWabbajackProfileModlistPath(storageRoot, kFNVDefaultProfileName);
     if (!FNVFileExists(defaultModlist) && FNVFileExists(legacyModlist)) {
         [fm createDirectoryAtPath:defaultModlist.stringByDeletingLastPathComponent
       withIntermediateDirectories:YES
@@ -417,7 +410,7 @@ static void FNVEnsureProfileLayout(NSString *storageRoot, NSString *gameDir, NSU
     }
 
     // Seed the active profile's plugin snapshot from the live game file on first use.
-    NSString *profilePlugins = FNVProfilePluginsPath(storageRoot, active);
+    NSString *profilePlugins = FNVWabbajackProfilePluginsPath(storageRoot, active);
     if (!FNVFileExists(profilePlugins)) {
         NSString *livePath = FNVExistingPluginFilePath(gameDir, userDir);
         BOOL copied = FNVFileExists(livePath) && [fm copyItemAtPath:livePath toPath:profilePlugins error:NULL];
@@ -1155,7 +1148,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     _overwriteDir = [_storageRoot stringByAppendingPathComponent:@"overwrite"];
     FNVEnsureProfileLayout(_storageRoot, _gameDir, _userDir);
     _activeProfile = FNVActiveProfileName(_storageRoot);
-    _modlistPath = FNVProfileModlistPath(_storageRoot, _activeProfile);
+    _modlistPath = FNVWabbajackProfileModlistPath(_storageRoot, _activeProfile);
     _mods = [NSMutableArray array];
     _manualPlugins = [NSMutableArray array];
     _plugins = [NSMutableArray array];
@@ -1659,7 +1652,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     NSFileManager *fm = NSFileManager.defaultManager;
     FNVEnsureProfileLayout(self.storageRoot, self.gameDir, self.userDir);
     if (self.activeProfile.length == 0) self.activeProfile = FNVActiveProfileName(self.storageRoot);
-    self.modlistPath = FNVProfileModlistPath(self.storageRoot, self.activeProfile);
+    self.modlistPath = FNVWabbajackProfileModlistPath(self.storageRoot, self.activeProfile);
     [fm createDirectoryAtPath:self.modsDir withIntermediateDirectories:YES attributes:nil error:NULL];
     [fm createDirectoryAtPath:self.overwriteDir withIntermediateDirectories:YES attributes:nil error:NULL];
     [fm createDirectoryAtPath:self.modlistPath.stringByDeletingLastPathComponent
@@ -1749,7 +1742,7 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     NSMutableDictionary<NSString *, NSDictionary *> *out = [NSMutableDictionary dictionary];
     for (NSString *profile in FNVListProfiles(self.storageRoot)) {
         if ([profile caseInsensitiveCompare:self.activeProfile ?: @""] == NSOrderedSame) continue;
-        NSDictionary *json = FNVLoadModlist(FNVProfileModlistPath(self.storageRoot, profile));
+        NSDictionary *json = FNVLoadModlist(FNVWabbajackProfileModlistPath(self.storageRoot, profile));
         for (NSDictionary *item in FNVJSONModArray(json)) {
             NSString *identifier = item[@"id"];
             if (![identifier isKindOfClass:NSString.class] || identifier.length == 0) continue;
@@ -1871,7 +1864,7 @@ static NSDictionary *FNVModEntryJSON(FNVModEntry *entry, BOOL enabled) {
 
     // Keep the active profile's snapshot in step with the live plugins.txt.
     if (self.activeProfile.length) {
-        FNVWritePluginNamesToFile(FNVProfilePluginsPath(self.storageRoot, self.activeProfile), enabled);
+        FNVWritePluginNamesToFile(FNVWabbajackProfilePluginsPath(self.storageRoot, self.activeProfile), enabled);
     }
 }
 
@@ -3181,10 +3174,10 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
     NSData *data = [NSJSONSerialization dataWithJSONObject:json
                                                    options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
                                                      error:NULL];
-    if (data) [data writeToFile:FNVProfileModlistPath(self.storageRoot, profileName) atomically:YES];
+    if (data) [data writeToFile:FNVWabbajackProfileModlistPath(self.storageRoot, profileName) atomically:YES];
 
     NSArray<NSString *> *ordered = [FNVMpiInstaller officialTtwLoadOrderWithAvailablePlugins:availablePlugins];
-    FNVWritePluginNamesToFile(FNVProfilePluginsPath(self.storageRoot, profileName), ordered);
+    FNVWritePluginNamesToFile(FNVWabbajackProfilePluginsPath(self.storageRoot, profileName), ordered);
 
     // Write/refresh official FalloutCustom.ini in the TTW profile's ini/ folder.
     NSString *customIni = [iniDir stringByAppendingPathComponent:@"FalloutCustom.ini"];
@@ -3679,15 +3672,12 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
     }
 
     self.activeProfile = target;
-    FNVSetActiveProfileName(self.storageRoot, target);
-    self.modlistPath = FNVProfileModlistPath(self.storageRoot, target);
-
-    NSString *profilePlugins = FNVProfilePluginsPath(self.storageRoot, target);
-    if (FNVFileExists(profilePlugins)) {
-        NSArray<NSString *> *names = FNVReadPluginNames(profilePlugins);
-        if (names.count == 0) names = @[FNVMasterPluginForGameDir(self.gameDir)];
-        FNVWritePluginNames(self.gameDir, self.userDir, names);
+    NSError *activateError = nil;
+    if (!FNVProfileActivate(self.storageRoot, target, self.gameDir, self.userDir, &activateError)) {
+        fprintf(stderr, "[modmgr] could not activate profile %s: %s\n", target.UTF8String,
+                activateError.localizedDescription.UTF8String ?: "unknown error");
     }
+    self.modlistPath = FNVWabbajackProfileModlistPath(self.storageRoot, target);
 
     [self loadState];
     [self.archiveInvalidationCheck setState:self.archiveInvalidation ? NSControlStateValueOn : NSControlStateValueOff];
@@ -3759,9 +3749,9 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
     NSData *data = [NSJSONSerialization dataWithJSONObject:json
                                                    options:NSJSONWritingPrettyPrinted | NSJSONWritingSortedKeys
                                                      error:NULL];
-    if (data) [data writeToFile:FNVProfileModlistPath(self.storageRoot, name) atomically:YES];
+    if (data) [data writeToFile:FNVWabbajackProfileModlistPath(self.storageRoot, name) atomically:YES];
 
-    FNVWritePluginNamesToFile(FNVProfilePluginsPath(self.storageRoot, name),
+    FNVWritePluginNamesToFile(FNVWabbajackProfilePluginsPath(self.storageRoot, name),
                               @[FNVMasterPluginForGameDir(self.gameDir)]);
 
     [self switchToProfile:name];
@@ -3843,7 +3833,7 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
 
     self.activeProfile = name;
     FNVSetActiveProfileName(self.storageRoot, name);
-    self.modlistPath = FNVProfileModlistPath(self.storageRoot, name);
+    self.modlistPath = FNVWabbajackProfileModlistPath(self.storageRoot, name);
     [self refreshProfilePopup];
     [self updateSummary];
     fprintf(stderr, "[modmgr] renamed profile %s -> %s\n", current.UTF8String, name.UTF8String);
@@ -4210,7 +4200,7 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
     // 1. Create the profile shell (an empty mod list, base master only).
     NSString *profileDir = FNVProfileDir(self.storageRoot, profileName);
     [fm createDirectoryAtPath:profileDir withIntermediateDirectories:YES attributes:nil error:NULL];
-    FNVWritePluginNamesToFile(FNVProfilePluginsPath(self.storageRoot, profileName),
+    FNVWritePluginNamesToFile(FNVWabbajackProfilePluginsPath(self.storageRoot, profileName),
                               @[FNVMasterPluginForGameDir(self.gameDir)]);
 
     // 2. Extract every already-cached archive. FOMOD mods replay their recorded selection headlessly.
@@ -4312,7 +4302,7 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
     // 3. Persist for the new profile, then adopt the imported load order, flags and plugins.txt.
     NSString *previousProfile = self.activeProfile;
     self.activeProfile = profileName;
-    self.modlistPath = FNVProfileModlistPath(self.storageRoot, profileName);
+    self.modlistPath = FNVWabbajackProfileModlistPath(self.storageRoot, profileName);
 
     // Only the mods of this document belong to the new profile; shared extra mods stay disabled.
     NSMutableArray<FNVModEntry *> *documentMods = [NSMutableArray array];
@@ -4351,7 +4341,7 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
         if (FNVArrayContainsCaseInsensitive(orderedPlugins, name)) continue;
         [orderedPlugins addObject:name];
     }
-    FNVWritePluginNamesToFile(FNVProfilePluginsPath(self.storageRoot, profileName), orderedPlugins);
+    FNVWritePluginNamesToFile(FNVWabbajackProfilePluginsPath(self.storageRoot, profileName), orderedPlugins);
 
     self.activeProfile = previousProfile;   // switchToProfile: flips active_profile.txt correctly
     [self switchToProfile:profileName];
@@ -4392,68 +4382,8 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
 }
 
 - (BOOL)commitWabbajack:(FNVWabbajackInstall *)plan profile:(NSString *)profile error:(NSError **)error {
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSMutableArray *mods = [NSMutableArray array];
-    NSMutableSet *available = [NSMutableSet set];
-    NSString *vanilla = [self.gameRoot.path stringByAppendingPathComponent:@"Data"];
-    for (NSString *leaf in [fm contentsOfDirectoryAtPath:vanilla error:NULL]) [available addObject:leaf.lowercaseString];
-    NSString *stamp = [[NSISO8601DateFormatter new] stringFromDate:NSDate.date];
-    for (NSDictionary *record in plan.mods) {
-        FNVModEntry *entry = [FNVModEntry new];
-        entry.identifier = record[@"id"];
-        entry.name = record[@"name"];
-        entry.installedAt = stamp;
-        [mods addObject:FNVModEntryJSON(entry, YES)];
-        NSString *folder = [plan.root.path stringByAppendingPathComponent:entry.identifier];
-        NSArray *leaves = [fm contentsOfDirectoryAtPath:folder error:error];
-        if (!leaves) return NO;
-        for (NSString *leaf in leaves) [available addObject:leaf.lowercaseString];
-    }
-    NSString *master = FNVMasterPluginForGameDir(self.gameDir);
-    NSMutableArray *plugins = [NSMutableArray arrayWithObject:master];
-    BOOL starred = NO;
-    for (NSString *line in plan.plugins) if ([line hasPrefix:@"*"]) starred = YES;
-    for (NSString *line in plan.plugins) {
-        if (starred && ![line hasPrefix:@"*"]) continue;
-        NSString *plugin = starred ? [line substringFromIndex:1] : line;
-        if (![@[@"esm", @"esp"] containsObject:plugin.pathExtension.lowercaseString]) continue;
-        if ([available containsObject:plugin.lowercaseString] && !FNVArrayContainsCaseInsensitive(plugins, plugin))
-            [plugins addObject:plugin];
-    }
-    NSDictionary *json = @{@"version":@1, @"archiveInvalidation":@(FNVDefaultArchiveInvalidation(self.gameDir)), @"mods":mods,
-                           @"profileSpecificSaves":@YES, @"profileSpecificIni":@YES,
-                           @"manualPlugins":@[], @"reshadePreset":@""};
-    NSData *data = [NSJSONSerialization dataWithJSONObject:json options:NSJSONWritingPrettyPrinted error:error];
-    NSString *staged = [plan.root.path stringByAppendingPathComponent:@"profile"];
-    if (!data || ![fm createDirectoryAtPath:staged withIntermediateDirectories:NO attributes:nil error:error] ||
-        ![data writeToFile:[staged stringByAppendingPathComponent:@"modlist.json"] options:NSDataWritingAtomic error:error])
-        return NO;
-    NSURL *ini = [NSURL fileURLWithPath:[staged stringByAppendingPathComponent:@"ini"] isDirectory:YES];
-    if (![plan stageINIsAtURL:ini error:error]) return NO;
-    NSString *pluginPath = [staged stringByAppendingPathComponent:@"plugins.txt"];
-    FNVWritePluginNamesToFile(pluginPath, plugins);
-    if (!FNVFileExists(pluginPath)) return NO;
-
-    // Reuse any already-installed mod folder with the exact same deterministic identifier
-    // (same mod name + identical verified file hashes) instead of duplicating it on disk.
-    // Publish the profile last, and undo only newly moved directories if an error intervenes.
-    NSMutableArray *moved = [NSMutableArray array];
-    BOOL moveOk = YES;
-    for (NSDictionary *record in plan.mods) {
-        NSString *modId = record[@"id"];
-        NSString *destination = [self.modsDir stringByAppendingPathComponent:modId];
-        if (FNVIsDirectory(destination)) continue;
-        NSString *source = [plan.root.path stringByAppendingPathComponent:modId];
-        if (![fm moveItemAtPath:source toPath:destination error:error]) {
-            moveOk = NO;
-            break;
-        }
-        [moved addObject:destination];
-    }
-    if (moveOk &&
-        [fm moveItemAtPath:staged toPath:FNVProfileDir(self.storageRoot,profile) error:error]) return YES;
-    for (NSString *path in moved) [fm removeItemAtPath:path error:NULL];
-    return NO;
+    return FNVProfileCommitWabbajack(plan, profile, self.gameDir, self.gameRoot,
+                                     self.storageRoot, error);
 }
 
 - (void)inspectExternalModlistClicked:(id)sender {
@@ -4543,12 +4473,12 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *profileDir = FNVProfileDir(self.storageRoot, profileName);
     [fm createDirectoryAtPath:profileDir withIntermediateDirectories:YES attributes:nil error:NULL];
-    FNVWritePluginNamesToFile(FNVProfilePluginsPath(self.storageRoot, profileName),
+    FNVWritePluginNamesToFile(FNVWabbajackProfilePluginsPath(self.storageRoot, profileName),
                               @[FNVMasterPluginForGameDir(self.gameDir)]);
 
     NSString *previousProfile = self.activeProfile;
     self.activeProfile = profileName;
-    self.modlistPath = FNVProfileModlistPath(self.storageRoot, profileName);
+    self.modlistPath = FNVWabbajackProfileModlistPath(self.storageRoot, profileName);
     self.mods = [NSMutableArray array];
     [self.modsById removeAllObjects];
     [self.manualPlugins removeAllObjects];
@@ -6713,7 +6643,7 @@ NSString *const FNVModManagerNxmURLNotification = @"FNVModManagerNxmURLNotificat
 
     // Only the active profile's modlist.json feeds the VFS; mods/ stays shared across profiles.
     NSString *activeProfile = FNVActiveProfileName(storage.path);
-    NSDictionary *json = FNVLoadModlist(FNVProfileModlistPath(storage.path, activeProfile)) ?: @{};
+    NSDictionary *json = FNVLoadModlist(FNVWabbajackProfileModlistPath(storage.path, activeProfile)) ?: @{};
     BOOL looseNewer = FNVModlistArchiveInvalidation(json, dir);
     // Phase 3C: optional per-profile isolation of save games and INI files. Unset by default, so
     // the historical behaviour (the shared game files) is preserved unless the user opts in.
@@ -6739,10 +6669,14 @@ NSString *const FNVModManagerNxmURLNotification = @"FNVModManagerNxmURLNotificat
         modCount++;
     }
 
-    // Load order: keep the order recorded in plugins.txt, with the base master pinned first.
+    // Load order: keep the order recorded in the active profile's plugins.txt, with the base
+    // master pinned first. Fall back to the live user file for legacy/Default profiles.
     NSString *master = FNVMasterPluginForGameDir(dir);
     NSMutableArray<NSString *> *plugins = [NSMutableArray arrayWithObject:master];
-    for (NSString *name in FNVReadPluginNames(FNVExistingPluginFilePath(dir, userDir))) {
+    NSString *profilePlugins = FNVWabbajackProfilePluginsPath(storage.path, activeProfile);
+    NSString *pluginSource = FNVFileExists(profilePlugins)
+        ? profilePlugins : FNVExistingPluginFilePath(dir, userDir);
+    for (NSString *name in FNVReadPluginNames(pluginSource)) {
         if (!FNVArrayContainsCaseInsensitive(plugins, name)) [plugins addObject:name];
     }
 

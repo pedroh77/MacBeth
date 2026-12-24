@@ -1317,8 +1317,10 @@ static NSScrollView *WJDetails(NSTextView **output) {
             self.status.stringValue = @"Preparation finished";
             if (!ok) { WJAlert(@"Could not prepare the profile",error.localizedDescription); return; }
             NSAlert *review = [NSAlert new];
-            review.messageText = [NSString stringWithFormat:@"%lu mods ready · %lu skipped",
-                (unsigned long)plan.mods.count,(unsigned long)plan.skipped.count];
+            review.messageText = [NSString stringWithFormat:@"%lu mods ready · %lu skipped%@",
+                (unsigned long)plan.mods.count, (unsigned long)plan.skipped.count,
+                plan.disabled.count ? [NSString stringWithFormat:@" · %lu disabled upstream",
+                                       (unsigned long)plan.disabled.count] : @""];
             review.informativeText = plan.mods.count
                 ? @"MacBeth imports the available mods in profile order. Missing dependencies can affect gameplay. Check the Plugins tab and the list readme."
                 : @"Download compatible archives first. The list may also require unsupported tools or patches.";
@@ -1335,10 +1337,21 @@ static NSScrollView *WJDetails(NSTextView **output) {
                 }
                 [ready addObject:line];
             }
-            text.string = [NSString stringWithFormat:@"Profile INIs\n%@\n\nReady\n%@\n\nSkipped\n%@",
+            NSMutableString *details = [NSMutableString stringWithFormat:@"Profile INIs\n%@\n\nReady (%lu)\n%@\n\nSkipped (%lu)\n%@",
                 [plan.profileINIs componentsJoinedByString:@"\n"],
+                (unsigned long)plan.mods.count,
                 [ready componentsJoinedByString:@"\n"],
+                (unsigned long)plan.skipped.count,
                 [plan.skipped componentsJoinedByString:@"\n"]];
+            if (plan.disabled.count)
+                [details appendFormat:@"\n\nDisabled by the upstream profile — not installed (%lu)\n%@",
+                    (unsigned long)plan.disabled.count,
+                    [plan.disabled componentsJoinedByString:@"\n"]];
+            if (plan.missingPlugins.count)
+                [details appendFormat:@"\n\nPlugins listed upstream without a staged file (%lu)\n%@",
+                    (unsigned long)plan.missingPlugins.count,
+                    [plan.missingPlugins componentsJoinedByString:@"\n"]];
+            text.string = details;
             review.accessoryView = scroll;
             if (plan.mods.count) [review addButtonWithTitle:@"Create Profile…"];
             [review addButtonWithTitle:@"Cancel"];

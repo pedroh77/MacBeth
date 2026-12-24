@@ -80,7 +80,8 @@ def main():
     with tempfile.TemporaryDirectory(prefix='fnv-modlist-io-') as temp:
         work = Path(temp)
         sources = [macos / 'FNVModlistIO.m', macos / 'FNVFomodInstaller.m', macos / 'FNVNexusClient.m',
-                   macos / 'FNVWabbajack.m', macos / 'FNVWabbajackInstall.m', root / 'tests/modlist_io_test.m']
+                   macos / 'FNVWabbajack.m', macos / 'FNVWabbajackInstall.m',
+                   macos / 'FNVWabbajackProfile.m', root / 'tests/modlist_io_test.m']
 
         print('--- without the native extension (Fallout 3 / Oblivion / Skyrim / --legacy-script-ext) ---')
         build_and_run(work, 'modlist-io-test', [], sources)

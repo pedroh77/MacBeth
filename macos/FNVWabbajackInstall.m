@@ -156,6 +156,8 @@ static NSArray *ReadLines(NSURL *url) {
 @property (nonatomic, strong) NSArray *mods;
 @property (nonatomic, strong) NSArray *plugins;
 @property (nonatomic, strong) NSArray *skipped;
+@property (nonatomic, copy) NSArray<NSString *> *disabled;
+@property (nonatomic, copy) NSArray<NSString *> *missingPlugins;
 @end
 
 @implementation FNVWabbajackInstall
@@ -206,6 +208,10 @@ static NSArray *ReadLines(NSURL *url) {
         NSString *leaf = parts.lastObject.lowercaseString;
         BOOL ini = [@[@"fallout.ini", @"falloutcustom.ini", @"falloutprefs.ini", @"oblivion.ini",
                       @"skyrim.ini", @"skyrimprefs.ini", @"skyrimcustom.ini"] containsObject:leaf];
+        // MO2 profile metadata (settings.ini, savepath.ini, initweaks.ini, ...) is not a game
+        // configuration file and must not be staged into the game's profile INI directory.
+        if (parts.lastObject.pathExtension.length && [parts.lastObject.pathExtension.lowercaseString isEqual:@"ini"] && !ini)
+            continue;
         if (!ini && ![@[@"plugins.txt", @"modlist.txt"] containsObject:leaf]) continue;
         if (![directive[@"$type"] isEqual:@"InlineFile"]) continue;
         NSURL *file = RegularFile(embedded, directive[@"SourceDataID"]);
@@ -238,6 +244,8 @@ static NSArray *ReadLines(NSURL *url) {
     self.mods = @[];
     self.skipped = @[];
     self.plugins = @[];
+    self.disabled = @[];
+    self.missingPlugins = @[];
     if (!self.profileFiles[profile]) {
         if (error) *error = InstallError(@"Unknown Wabbajack profile.");
         return NO;
@@ -245,12 +253,20 @@ static NSArray *ReadLines(NSURL *url) {
     NSArray *lines = ReadLines(self.profileFiles[profile][@"modlist.txt"]);
     NSMutableOrderedSet *order = [NSMutableOrderedSet orderedSet];
     NSMutableDictionary *names = [NSMutableDictionary dictionary];
+    NSMutableArray<NSString *> *disabledNames = [NSMutableArray array];
     for (NSString *line in lines.reverseObjectEnumerator) {
-        if (![line hasPrefix:@"+"] || line.length < 2) continue;
+        if (![line hasPrefix:@"+"]) continue;
         NSString *name = [line substringFromIndex:1];
         [order addObject:name.lowercaseString];
         names[name.lowercaseString] = name;
     }
+    for (NSString *line in lines) {
+        if (![line hasPrefix:@"-"] || line.length < 2) continue;
+        NSString *name = [line substringFromIndex:1];
+        if ([name hasSuffix:@"_separator"]) continue;
+        if (![disabledNames containsObject:name]) [disabledNames addObject:name];
+    }
+    self.disabled = disabledNames;
     NSMutableDictionary *groups = [NSMutableDictionary dictionary];
     NSMutableDictionary *directories = [NSMutableDictionary dictionary];
     NSMutableDictionary<NSString *, NSMutableArray<NSString *> *> *manifests = [NSMutableDictionary dictionary];
@@ -268,13 +284,31 @@ static NSArray *ReadLines(NSURL *url) {
         @"nvse/plugins/mlf.dll": @"Windows DLL skipped. MacBeth raises the open-file limit when available.",
         @"nvse/plugins/crashlogger.dll": @"Windows DLL skipped. MacBeth logs memory faults in its own format.",
         @"nvse/plugins/improved_console.dll": @"Windows DLL skipped. FME prints typed results for console queries.",
-        @"nvse/plugins/fallout shader loader.dll": @"FME loads compatible loose shaders in profile order. Shaders that require extra DLL parameters stay inactive by default.",
-        @"nvse/plugins/highreslocalmaps.dll": @"FME reads HighResLocalMaps.ini to set the local map resolution.",
-        @"nvse/plugins/lodflickerfix.dll": @"FME imports the shaders. Experimental Reverse-Z is disabled by default.",
-        @"nvse/plugins/depthresolve.dll": @"The shaders are imported. FME keeps the original depth of field shaders until depth parameters are available.",
-        @"nvse/plugins/vanillaplusterrain.dll": @"The shaders are imported. FME keeps the original terrain shaders until terrain parameters are available.",
-        @"nvse/plugins/vanillaplusparticles.dll": @"The shaders are imported. Particle shaders that require additional parameters stay inactive by default.",
-        @"nvse/plugins/johnnyguitar.dll": @"FME reads JohnnyGuitar.ini for script queries. Some gameplay fixes are still pending.",
+        @"nvse/plugins/fallout shader loader.dll": @"FME loads compatible loose shaders in profile order; shaders that need extra provider parameters stay inactive unless the matching native provider is active.",
+        @"nvse/plugins/highreslocalmaps.dll": @"FME reads HighResLocalMaps.ini and sets the local map resolution natively.",
+        @"nvse/plugins/lodflickerfix.dll": @"FME imports the shaders and enables its native Reverse-Z LOD Flicker Fix when the staged pack is present; override with [Fixes] LODFlickerFix=0.",
+        @"nvse/plugins/depthresolve.dll": @"The shaders are imported and the native Depth Resolve provider activates automatically.",
+        @"nvse/plugins/vanillaplusterrain.dll": @"The shaders are imported and the native Vanilla Plus Terrain lighting provider activates automatically.",
+        @"nvse/plugins/vanillaplusparticles.dll": @"The shaders are imported and the native Vanilla Plus Particles provider activates when the soft-shader pack and Depth Resolve are present.",
+        @"nvse/plugins/lod fixes.dll": @"The LOD Fixes INI is imported; FME implements the landscape LOD specular fix and keeps the remaining LOD fixes unverified.",
+        @"nvse/plugins/climatecontrol.dll": @"Windows DLL skipped. No native Climate Control implementation is active; its loose weather/rain assets and ESP plugins are imported.",
+        @"nvse/plugins/viewmodel shading fix.dll": @"Windows DLL skipped. No native Viewmodel Shading Fix behavior is implemented.",
+        @"nvse/plugins/nvse_console_clipboard.dll": @"Windows DLL skipped. Console Paste clipboard commands are not implemented natively.",
+        @"nvse/plugins/highreswaterdepth.dll": @"Windows DLL skipped. High Resolution Water Fog has no dedicated native provider.",
+        @"nvse/plugins/hdppipboy.dll": @"Windows DLL skipped. High Resolution Screens has no dedicated native provider.",
+        @"nvse/plugins/diamovenvse.dll": @"Windows DLL skipped. FME reads DiaMoveNVSE.ini for script queries; movement behavior is not implemented natively.",
+        @"nvse/plugins/cloudupgrade.dll": @"Windows DLL skipped. FME reads CloudUpgrade.ini for script queries; cloud rendering changes are not implemented natively.",
+        @"nvse/plugins/bettercaravan.dll": @"Windows DLL skipped. FME reads BetterCaravan.ini; Caravan behavior changes are not implemented natively.",
+        @"nvse/plugins/moonlightnvse.dll": @"Windows DLL skipped. FME reads MoonlightNVSE.ini and implements its moon-phase brightness option; other effects are not implemented natively.",
+        @"nvse/plugins/johnnyguitar.dll": @"FME reads JohnnyGuitar.ini and implements many script commands and selected fixes; some gameplay fixes are still pending.",
+        @"nvse/plugins/jip_nvse.dll": @"Windows DLL skipped. FME implements JIP LN's script command surface and selected engine patches natively; some gameplay patches remain pending.",
+        @"nvse/plugins/knvse.dll": @"Windows DLL skipped. FME implements kNVSE animation overrides and selected controller/sequence behavior natively; some features remain pending.",
+        @"nvse/plugins/hnvse.dll": @"Windows DLL skipped. FME reads hNVSE.ini and implements the XCLR region-list merge natively.",
+        @"nvse/plugins/nvse_stewie_tweaks.dll": @"Windows DLL skipped. FME reads the Stewie Tweaks INIs and implements the supported toggle subset natively; remaining toggles are pending.",
+        @"nvse/plugins/showoffnvse.dll": @"Windows DLL skipped. FME implements the supported ShowOff script commands, JSON pointer queries and INI caching natively; other ShowOff features and fixes remain pending.",
+        @"nvse/plugins/thirdpersonaimfix.dll": @"Windows DLL skipped. FME implements ThirdPersonAimFix.ini's iBlend correction natively.",
+        @"nvse/plugins/engineoptimizations.dll": @"Windows DLL skipped. Its Windows x86 helper inlining is superseded by MacBeth's AOT arm64 build and native host optimizations.",
+        @"nvse/plugins/celloffsetgenerator.dll": @"Windows DLL skipped. Cell Offset Generator has no native implementation; its menu prefab is imported.",
         @"nvse/plugins/weapon_lag_fix.dll": @"Windows DLL skipped. FME can bypass the minimum-frame sleep for the weapon HUD timer.",
         @"nvse/plugins/vatslagfix.dll": @"Windows DLL skipped. FME can refresh VATS targets when the menu requests an update.",
         @"nvse/plugins/muzzleflashfix.dll": @"Windows DLL skipped. FME can synchronize muzzle flash light visibility with flash activity.",
@@ -288,6 +322,8 @@ static NSArray *ReadLines(NSURL *url) {
     NSDictionary<NSString *, NSSet<NSString *> *> *mixed = self.falloutNV ?
         [FNVModlistIO falloutNVDataFilesForDirectives:self.directives] : nil;
     NSMutableDictionary *nativeNotes = [NSMutableDictionary dictionary];
+    NSMutableDictionary *specialNotes = [NSMutableDictionary dictionary];
+    NSMutableSet *specialDataOnly = [NSMutableSet set];
     NSString *itrHash = nil;
     for (NSDictionary *entry in entries)
         if (self.falloutNV && [entry[@"itrScripts"] boolValue] && [entry[@"compatible"] boolValue] &&
@@ -311,6 +347,8 @@ static NSArray *ReadLines(NSURL *url) {
         if (self.falloutNV && [key isEqual:@"the mod configuration menu"] &&
             ([relative.lowercaseString isEqual:@"nvse/plugins/mcm.dll"] ||
              [relative.lowercaseString isEqual:@"nvse/plugins/mcm.pdb"])) {
+            specialNotes[key] = @"MCM ESP/UI files are imported. Windows MCM.dll skipped; FME provides its menu runtime natively.";
+            [specialDataOnly addObject:key];
             continue;
         }
         if (mixed[key] && ![mixed[key] containsObject:relative.lowercaseString]) {
@@ -320,7 +358,9 @@ static NSArray *ReadLines(NSURL *url) {
         }
         if ([@[@"dll",@"asi",@"exe",@"dylib",@"so",@"bundle",@"bat",@"cmd",@"sh"] containsObject:leaf.pathExtension] ||
             [parts[2].lowercaseString isEqual:@"root"] || [parts[2].lowercaseString isEqual:@"fme"]) {
-            rejected[key] = nativeServices[relative.lowercaseString] ?: @"native code or game-root files";
+            NSString *note = nativeServices[relative.lowercaseString];
+            rejected[key] = note ?: [NSString stringWithFormat:
+                @"native code or game-root files skipped (%@); no compatible data files", relative];
             continue;
         }
         NSString *type = directive[@"$type"];
@@ -367,7 +407,12 @@ static NSArray *ReadLines(NSURL *url) {
 
     if (itrHash && names[@"itr nvse"]) {
         names[@"itr nvse"] = @"itr nvse (scripts only)";
-        if (![selectedITR isEqualToSet:itrPaths]) rejected[@"itr nvse"] = @"incomplete itr script files";
+        if (![selectedITR isEqualToSet:itrPaths]) {
+            rejected[@"itr nvse"] = @"incomplete itr script files";
+        } else {
+            specialNotes[@"itr nvse"] = @"Selected itr scripts and MCM data are imported. Windows itr-nvse.dll skipped; FME implements supported message/menu behavior.";
+            [specialDataOnly addObject:@"itr nvse"];
+        }
     }
     for (NSString *key in manifests) {
         directories[key] = DeterministicModIdentifier(names[key] ?: key, manifests[key]);
@@ -460,9 +505,11 @@ static NSArray *ReadLines(NSURL *url) {
             [skipped addObject:[NSString stringWithFormat:@"%@ — %@", names[key], rejected[key] ?: @"no data files"]];
         } else {
             NSMutableDictionary *record = [@{@"name":names[key], @"id":directories[key]} mutableCopy];
-            if (mixed[key]) {
+            BOOL dataOnly = mixed[key] != nil || [specialDataOnly containsObject:key];
+            NSString *note = specialNotes[key] ?: nativeNotes[key];
+            if (dataOnly) {
                 record[@"dataOnly"] = @YES;
-                if (nativeNotes[key]) record[@"nativeNote"] = nativeNotes[key];
+                if (note) record[@"nativeNote"] = note;
             }
             [mods addObject:record];
         }
@@ -476,6 +523,28 @@ static NSArray *ReadLines(NSURL *url) {
     self.mods = mods;
     self.skipped = skipped;
     self.plugins = ReadLines(self.profileFiles[profile][@"plugins.txt"]);
+    NSMutableArray<NSString *> *missing = [NSMutableArray array];
+    if (self.gameData.path.length) {
+        NSMutableSet<NSString *> *available = [NSMutableSet set];
+        for (NSString *leaf in [NSFileManager.defaultManager
+                                contentsOfDirectoryAtPath:self.gameData.path
+                                                  error:NULL]) [available addObject:leaf.lowercaseString];
+        for (NSDictionary *modRecord in mods) {
+            NSString *folder = [self.root.path stringByAppendingPathComponent:modRecord[@"id"]];
+            for (NSString *leaf in [NSFileManager.defaultManager contentsOfDirectoryAtPath:folder error:NULL])
+                [available addObject:leaf.lowercaseString];
+        }
+        BOOL starred = NO;
+        for (NSString *line in self.plugins)
+            if ([line hasPrefix:@"*"]) { starred = YES; break; }
+        for (NSString *line in self.plugins) {
+            if (starred && ![line hasPrefix:@"*"]) continue;
+            NSString *plugin = starred ? [line substringFromIndex:1] : line;
+            if (![@[@"esm", @"esp"] containsObject:plugin.pathExtension.lowercaseString]) continue;
+            if (![available containsObject:plugin.lowercaseString]) [missing addObject:plugin];
+        }
+    }
+    self.missingPlugins = missing;
     return YES;
 }
 

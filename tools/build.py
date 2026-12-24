@@ -618,6 +618,7 @@ def main():
                     M / 'FNVMpiInstaller.m',
                     M / 'FNVPluginSorter.m', M / 'FNVNexusClient.m', M / 'FNVModlistIO.m', M / 'FNVReShade.m',
                     M / 'FNVWabbajack.m', M / 'FNVWabbajackWindow.m', M / 'FNVWabbajackInstall.m',
+                    M / 'FNVWabbajackProfile.m',
                     M / 'FNVAudioMixer.c', M / 'FNVNativeMedia.m', M / 'FNVNativeVideo.m']
         if args.game == 'skyrim':
             sources.append(M / 'FNVXAudioMixer.c')

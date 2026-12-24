@@ -13,6 +13,7 @@
 #import "FNVModlistIO.h"
 #import "FNVNexusClient.h"
 #import "FNVWabbajackInstall.h"
+#import "FNVWabbajackProfile.h"
 
 // Phase 3: only present when the native extension is compiled in (see FNVModlistIO.m).
 #if __has_include("fme_macbeth_shim.h")
@@ -1204,7 +1205,7 @@ static void FNVTestWabbajackMixedStaging(void) {
         if ([name isEqual:@"Improved Console"])
             FNVCheck([record[@"nativeNote"] containsString:@"typed results"], @"review explains native coverage");
         if ([name isEqual:@"Depth Resolve - NVSE"])
-            FNVCheck([record[@"nativeNote"] containsString:@"original depth of field shaders"],
+            FNVCheck([record[@"nativeNote"] containsString:@"native Depth Resolve provider"],
                      @"review distinguishes imported shaders from active overrides");
     }
 
@@ -1459,6 +1460,208 @@ static void FNVTestWabbajackNestedMCM(void) {
     unsetenv("MACBETH_WABBAJACK_CACHE_DIR");
 }
 
+#pragma mark - Test 12: profile commit / activation / persistence backend
+
+static void FNVTestProfileBackend(void) {
+    NSString *dir = FNVWorkPath(@"Backend");
+    FNVEnsureDirectory(dir);
+    NSString *validHash = @"mQl3rfUsvEQ="; // xxhash64 of "abc"
+    NSString *payloadID = @"00000000-0000-0000-0000-000000000101";
+    FNVWriteText([dir stringByAppendingPathComponent:payloadID], @"abc");
+
+    NSMutableArray *directives = [NSMutableArray array];
+    NSMutableDictionary *profileFiles = [NSMutableDictionary dictionary];
+    void (^addProfile)(NSString *leaf, NSString *text) = ^(NSString *leaf, NSString *text) {
+        NSString *uuid = [NSString stringWithFormat:@"00000000-0000-0000-0000-%012lu",
+                          (unsigned long)(profileFiles.count + 200)];
+        NSString *file = [dir stringByAppendingPathComponent:uuid];
+        FNVWriteText(file, text);
+        profileFiles[leaf] = text;
+        NSString *hash = [FNVWabbajack hashForFile:[NSURL fileURLWithPath:file] error:NULL];
+        [directives addObject:@{@"$type": @"InlineFile",
+                                @"To": [@"profiles/Test/" stringByAppendingString:leaf],
+                                @"SourceDataID": uuid, @"Hash": hash ?: @""}];
+    };
+    addProfile(@"modlist.txt", @"+High\n+Low\n-Disabled\n-Organization_separator\n");
+    addProfile(@"plugins.txt", @"# generated\nFalloutNV.esm\nHighPlugin.esp\nLowPlugin.esp\nMissingPlugin.esp\n");
+    addProfile(@"fallout.ini", @"[Display]\nbFull Screen=1\n");
+    addProfile(@"falloutcustom.ini", @"[Archive]\nbInvalidateOlderFiles=1\n");
+    addProfile(@"falloutprefs.ini", @"");
+    addProfile(@"savepath.ini", @"MO2 metadata");
+    addProfile(@"settings.ini", @"MO2 metadata");
+    addProfile(@"initweaks.ini", @"MO2 metadata");
+    void (^addModFile)(NSString *mod, NSString *relative) = ^(NSString *mod, NSString *relative) {
+        [directives addObject:@{@"$type": @"InlineFile",
+                                @"To": [NSString stringWithFormat:@"mods/%@/%@", mod, relative],
+                                @"SourceDataID": payloadID, @"Hash": validHash}];
+    };
+    addModFile(@"Low", @"LowPlugin.esp");
+    addModFile(@"Low", @"Textures/shared.dds");
+    addModFile(@"High", @"HighPlugin.esp");
+    addModFile(@"High", @"Textures/shared.dds");
+    addModFile(@"High", @"meta.ini");
+    addModFile(@"Disabled", @"Disabled.esp");
+    FNVWriteJSON([dir stringByAppendingPathComponent:@"modlist"],
+                 @{@"Name": @"Backend Fixture", @"GameType": @"FalloutNewVegas",
+                   @"Archives": @[], @"Directives": directives});
+    NSString *package = FNVZipItem(dir, @".", @"../BackendFixture.wabbajack");
+
+    NSString *gameRoot = FNVWorkPath(@"BackendGame/GameData");
+    NSString *gameData = [gameRoot stringByAppendingPathComponent:@"Data"];
+    FNVEnsureDirectory(gameData);
+    FNVWriteText([gameData stringByAppendingPathComponent:@"FalloutNV.esm"], @"abc");
+    NSString *storage = FNVWorkPath(@"BackendStorage/FalloutNV");
+    NSString *user = FNVWorkPath(@"BackendUser");
+    FNVEnsureDirectory(user);
+
+    FNVWabbajackList *(^makeList)(void) = ^FNVWabbajackList *{
+        FNVWabbajackList *list = [FNVWabbajackList new];
+        list.localPackage = [NSURL fileURLWithPath:package];
+        list.gameDir = @"FalloutNV";
+        return list;
+    };
+    FNVWabbajackInstall *(^prepare)(void) = ^FNVWabbajackInstall *{
+        FNVWabbajackInstall *plan = [FNVWabbajackInstall openList:makeList() error:NULL];
+        if (!plan) return nil;
+        plan.gameData = [NSURL fileURLWithPath:gameData isDirectory:YES];
+        if (![plan prepareProfile:@"Test" entries:@[] progress:[NSProgress progressWithTotalUnitCount:1]
+                            error:NULL]) return nil;
+        return plan;
+    };
+
+    FNVWabbajackInstall *plan = prepare();
+    FNVCheck(plan != nil, @"backend fixture prepares");
+    if (!plan) return;
+    FNVCheck([[plan.mods valueForKey:@"name"] isEqual:@[@"Low", @"High"]],
+             @"backend plan keeps reverse MO2 mod priority");
+    FNVCheck([plan.disabled isEqual:@[@"Disabled"]],
+             @"upstream disabled mods are reported separately from skipped mods");
+    FNVCheck([plan.profileINIs isEqual:@[@"fallout.ini", @"falloutcustom.ini"]],
+             @"MO2 metadata INIs and empty templates are not staged as game INIs");
+    FNVCheck(plan.skipped.count == 0 && [plan.missingPlugins isEqual:@[@"MissingPlugin.esp"]],
+             @"staged plugins are checked without rejecting the install");
+
+    NSError *error = nil;
+    BOOL committed = FNVProfileCommitWabbajack(plan, @"Clean", @"FalloutNV",
+                                               [NSURL fileURLWithPath:gameRoot isDirectory:YES],
+                                               storage, &error);
+    FNVCheck(committed && error == nil, @"backend commits a new profile");
+    NSString *profileDir = [storage stringByAppendingPathComponent:@"profiles/Clean"];
+    NSString *modlistPath = [profileDir stringByAppendingPathComponent:@"modlist.json"];
+    NSData *jsonData = [NSData dataWithContentsOfFile:modlistPath];
+    NSDictionary *json = jsonData ? [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:NULL] : nil;
+    NSArray *mods = json[@"mods"];
+    FNVCheck([json isKindOfClass:NSDictionary.class] && mods.count == 2 &&
+             [mods[0][@"name"] isEqual:@"Low"] && [mods[1][@"name"] isEqual:@"High"] &&
+             [mods[0][@"enabled"] boolValue] && [mods[1][@"enabled"] boolValue],
+             @"committed modlist preserves enabled mods in ascending priority order");
+    FNVCheck([json[@"profileSpecificIni"] boolValue] && [json[@"profileSpecificSaves"] boolValue] &&
+             [json[@"archiveInvalidation"] boolValue],
+             @"committed profile enables INI/save isolation and archive invalidation");
+    FNVCheck([[FNVProfileReadPluginNames([profileDir stringByAppendingPathComponent:@"plugins.txt"])
+               componentsJoinedByString:@","]
+              isEqual:@"FalloutNV.esm,HighPlugin.esp,LowPlugin.esp"],
+             @"committed plugins.txt preserves upstream order and omits missing files");
+    NSString *iniDir = [profileDir stringByAppendingPathComponent:@"ini"];
+    NSArray *iniLeaves = [[NSFileManager.defaultManager contentsOfDirectoryAtPath:iniDir error:NULL]
+                          sortedArrayUsingSelector:@selector(compare:)];
+    FNVCheck([iniLeaves isEqual:@[@"fallout.ini", @"falloutcustom.ini"]],
+             @"committed profile INIs contain only the game configuration files");
+    NSArray *modFolders = [NSFileManager.defaultManager contentsOfDirectoryAtPath:
+                           [storage stringByAppendingPathComponent:@"mods"] error:NULL];
+    FNVCheck(modFolders.count == 2, @"committed mods use deterministic shared folders");
+
+    NSDictionary *loaded = FNVProfileLoadModlist(storage, @"Clean", &error);
+    FNVCheck(loaded != nil && [loaded[@"mods"] count] == 2 && error == nil,
+             @"committed profile reloads from disk");
+    FNVCheck(FNVProfileActivate(storage, @"Clean", @"FalloutNV",
+                                [NSURL fileURLWithPath:user isDirectory:YES], &error) && error == nil,
+             @"backend activates a committed profile");
+    NSString *active = [NSString stringWithContentsOfFile:
+                        [storage stringByAppendingPathComponent:@"active_profile.txt"]
+                                                 encoding:NSUTF8StringEncoding error:NULL];
+    NSString *livePluginPath = [user stringByAppendingPathComponent:@"LocalAppData/FalloutNV/plugins.txt"];
+    FNVCheck([active isEqualToString:@"Clean\n"] &&
+             [[FNVProfileReadPluginNames(livePluginPath) componentsJoinedByString:@","]
+              isEqual:@"FalloutNV.esm,HighPlugin.esp,LowPlugin.esp"],
+             @"activation persists active profile and synchronizes live plugins");
+    [NSFileManager.defaultManager removeItemAtPath:livePluginPath error:NULL];
+    FNVProfileActivate(storage, @"Clean", @"FalloutNV",
+                       [NSURL fileURLWithPath:user isDirectory:YES], &error);
+    FNVCheck([FNVProfileReadPluginNames(livePluginPath) count] == 3,
+             @"activation restores live plugins.txt after restart");
+
+    // Duplicate profile name must fail before touching the existing profile or moving new mods.
+    FNVWabbajackInstall *duplicate = prepare();
+    error = nil;
+    BOOL duplicateOK = FNVProfileCommitWabbajack(duplicate, @"Clean", @"FalloutNV",
+        [NSURL fileURLWithPath:gameRoot isDirectory:YES], storage, &error);
+    FNVCheck(!duplicateOK && error != nil && [error.localizedDescription containsString:@"already exists"],
+             @"duplicate profile name is rejected");
+    NSDictionary *stillThere = FNVProfileLoadModlist(storage, @"Clean", NULL);
+    NSArray *modFoldersAfter = [NSFileManager.defaultManager contentsOfDirectoryAtPath:
+                                [storage stringByAppendingPathComponent:@"mods"] error:NULL];
+    FNVCheck(stillThere && [stillThere[@"mods"] count] == 2 && modFoldersAfter.count == 2,
+             @"failed duplicate commit leaves the existing profile untouched");
+
+    // Reinstall with a different profile name reuses the deterministic shared mod folders.
+    FNVWabbajackInstall *second = prepare();
+    error = nil;
+    BOOL secondOK = FNVProfileCommitWabbajack(second, @"Clean 2", @"FalloutNV",
+        [NSURL fileURLWithPath:gameRoot isDirectory:YES], storage, &error);
+    NSArray *modFoldersAfterSecond = [NSFileManager.defaultManager contentsOfDirectoryAtPath:
+                                      [storage stringByAppendingPathComponent:@"mods"] error:NULL];
+    FNVCheck(secondOK && error == nil && modFoldersAfterSecond.count == 2 &&
+             FNVProfileLoadModlist(storage, @"Clean 2", NULL) != nil,
+             @"second profile reuses deterministic mod folders");
+
+    // Invalid names and a blocked destination never create partial profiles or leaves mods behind.
+    FNVWabbajackInstall *invalid = prepare();
+    error = nil;
+    FNVCheck(!FNVProfileCommitWabbajack(invalid, @"../evil", @"FalloutNV",
+             [NSURL fileURLWithPath:gameRoot isDirectory:YES], storage, &error) && error != nil &&
+             !FNVProfileCommitWabbajack(invalid, @"..", @"FalloutNV",
+             [NSURL fileURLWithPath:gameRoot isDirectory:YES], storage, &error),
+             @"invalid profile names are rejected");
+    NSString *profilesDir = [storage stringByAppendingPathComponent:@"profiles"];
+    FNVWriteText([profilesDir stringByAppendingPathComponent:@"Blocked"], @"not a directory");
+    // A distinct mod ensures the commit really moves a new folder before the profile publish fails.
+    NSString *blockDir = FNVWorkPath(@"BackendBlock");
+    FNVEnsureDirectory(blockDir);
+    NSString *blockPayload = @"00000000-0000-0000-0000-000000000901";
+    NSString *blockOrder = @"00000000-0000-0000-0000-000000000902";
+    FNVWriteText([blockDir stringByAppendingPathComponent:blockPayload], @"abc");
+    FNVWriteText([blockDir stringByAppendingPathComponent:blockOrder], @"+RollbackOnly\n");
+    NSArray *blockDirectives = @[
+        @{@"$type": @"InlineFile", @"To": @"profiles/Test/modlist.txt",
+          @"SourceDataID": blockOrder},
+        @{@"$type": @"InlineFile", @"To": @"mods/RollbackOnly/Rollback.esp",
+          @"SourceDataID": blockPayload, @"Hash": validHash},
+    ];
+    FNVWriteJSON([blockDir stringByAppendingPathComponent:@"modlist"],
+                 @{@"Name": @"Blocked Fixture", @"GameType": @"FalloutNewVegas",
+                   @"Archives": @[], @"Directives": blockDirectives});
+    NSString *blockPkg = FNVZipItem(blockDir, @".", @"../BlockedFixture.wabbajack");
+    FNVWabbajackList *blockList = [FNVWabbajackList new];
+    blockList.localPackage = [NSURL fileURLWithPath:blockPkg];
+    blockList.gameDir = @"FalloutNV";
+    FNVWabbajackInstall *blockedPlan = [FNVWabbajackInstall openList:blockList error:NULL];
+    blockedPlan.gameData = [NSURL fileURLWithPath:gameData isDirectory:YES];
+    BOOL blockedPrepared = blockedPlan &&
+        [blockedPlan prepareProfile:@"Test" entries:@[] progress:[NSProgress progressWithTotalUnitCount:1]
+                              error:NULL];
+    error = nil;
+    BOOL blockedOK = blockedPrepared && FNVProfileCommitWabbajack(blockedPlan, @"Blocked", @"FalloutNV",
+        [NSURL fileURLWithPath:gameRoot isDirectory:YES], storage, &error);
+    BOOL rollbackClean = YES;
+    for (NSString *leaf in [NSFileManager.defaultManager contentsOfDirectoryAtPath:
+                            [storage stringByAppendingPathComponent:@"mods"] error:NULL])
+        if (![modFoldersAfterSecond containsObject:leaf]) rollbackClean = NO;
+    FNVCheck(blockedPrepared && !blockedOK && error != nil && rollbackClean &&
+             FNVProfileLoadModlist(storage, @"Clean", NULL) != nil,
+             @"failed final profile publish rolls back newly moved mod folders");
+}
+
 #pragma mark - main
 
 int main(int argc, const char *argv[]) {
@@ -1483,6 +1686,7 @@ int main(int argc, const char *argv[]) {
         FNVTestWabbajackMixedStaging();
         FNVTestWabbajackDelta();
         FNVTestWabbajackNestedMCM();
+        FNVTestProfileBackend();
         FNVTestCompatibilityKeywords();
         FNVTestFmeAwareCompatibility();
 

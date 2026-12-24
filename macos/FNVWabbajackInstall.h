@@ -11,6 +11,10 @@
 @property (nonatomic, readonly) NSArray<NSDictionary *> *mods;
 @property (nonatomic, readonly) NSArray<NSString *> *plugins;
 @property (nonatomic, readonly) NSArray<NSString *> *skipped;
+// Upstream disabled mods (not installed, but retained for review/audit fidelity).
+@property (nonatomic, readonly) NSArray<NSString *> *disabled;
+// Profile plugins with no staged mod or game Data file; empty when everything resolved.
+@property (nonatomic, readonly) NSArray<NSString *> *missingPlugins;
 + (instancetype)openList:(FNVWabbajackList *)list error:(NSError **)error;
 - (BOOL)prepareProfile:(NSString *)profile entries:(NSArray<NSDictionary *> *)entries
               progress:(NSProgress *)progress error:(NSError **)error;
