@@ -21,13 +21,179 @@ listed in the Phase 5B audit.
 Live clean-profile checks passed the gameplay exercise, combat, partial clip, VATS and
 `GPCombat` save/reload on Base and Extended, the four render projection combinations
 (37/252/73/268 loose shaders), four lighting replays, four depth replays, and Extended MCM
-open/settings/persistence. Three live FME bugs found during validation were fixed in the
-uncommitted working tree: `CompileScript` file-script ids are now resolved as form arguments,
-menu-open events are dispatched on the next frame after the menu tile tree is attached, and
-read-only `../MCM/Translations/<leaf>.ini` cached-INI reads are allowed. LOD Flicker Fix now
-follows the staged LOD pack by default. Phase 5B application/code changes remain uncommitted;
-see [VNV-PHASE5B-INSTALLATION-AUDIT.md](VNV-PHASE5B-INSTALLATION-AUDIT.md) for commands,
+open/settings/persistence. FME resolves `CompileScript` file-script IDs as form arguments,
+dispatches menu-open events after the menu tile tree is attached, and permits read-only
+`../MCM/Translations/<leaf>.ini` cached-INI reads. LOD Flicker Fix follows the staged LOD
+pack by default. See [VNV-PHASE5B-INSTALLATION-AUDIT.md](VNV-PHASE5B-INSTALLATION-AUDIT.md) for commands,
 evidence, limitations and remaining work.
+
+### Phase 5B interactive gameplay closure, 2026-12-24
+
+**Closed for the documented Base and Extended scenarios.** MacBeth `0fb3ce1` contains
+the installer and profile backend. MacBeth `26e8a2a` pins FME `1a7bbd1` and adds the
+regression checks. The interactive follow-up used the isolated
+`build/vnv5b/follow/fixed/Fallout New Vegas.app/Contents/MacOS/FalloutNewVegas` build (built
+2026-12-24 11:16, including the `fme_ap_regen_weapon` hook at `0x88b6f4` and the earlier
+`CompileScript` `0xFD`, menu-open/close queue, MCM translation allow-list and LOD auto-default
+changes). Disposable test audio stays muted with
+`*.unmuted` INI backups. Run games one at a time with
+`zsh build/vnv5b/follow/ui.sh <base|extended> <label> <absolute.ar> <absolute.in> <quit_s> [frame]`
+(absolute autorun/input paths are required because the game changes directory to `FNV_ROOT`).
+
+**Live evidence in `build/vnv5b/extended/logs/` (Extended profile unless noted):**
+
+* **VCG01 / Doc Mitchell intro:** `lovetester-real.log` closes LoveTesterMenu as **not a port
+  defect** (SPECIAL starts at 35; 5 real Up-arrow points reach 40 and real A calls dismissal
+  `1074 → 0`); `vcg01-couch-aim.log` and `vcg01-complete.log` show real E couch sit, CharGenMenu
+  tag swap, TraitMenu Early Bird activation, W stand-up/walk, VCG01 stage 200 and
+  `VNV5BVCG01Clean` persistence; `vcg01-reload-exit.log` reloads the save with SPECIAL/Science/
+  Early Bird and real W movement preserved.
+* **Goodsprings / VCG02:** `gs-exit-sunny2.log`, `gs-vcg02-step1.log`,
+  `gs-vcg02-bottles.log`, `gs-vcg02-finish.log`, `gs-vcg02-complete3.log` and
+  `gs-trudy-craft-real.log` cover the real-E house exit, exterior cell `000DAEBB`, Sunny Smiles
+  dialogue acceptance, 3 real bottle shots, `[END TUTORIAL]`, Trudy completion and VCG02 reward
+  (`xp 10 → 60`), with saves `VNV5BGoodspringsExt`, `VNV5BSunnyAccepted`, `VNV5BVCG02Done` and
+  `VNV5BCrafted` reload-verified.
+* **Crafting:** `craft-final1.log` and `craft-hover5.log` show `PlayerRef.ShowRecipeMenu
+  CampfireRecipes` (mode `1077`), hovering the visible Healing Powder row through the screen-
+  scaled cursor (`RecipeMenu` selection `1290946`; ingredients Xander Root 1/1 and Broc Flower
+  1/1), QuantityMenu amount `"1"`, OK, and a real transaction (`broc 1→0`, `xand 1→0`,
+  `heal 0→1`) persisted across save/reload `VNV5BCraftDone`. The earlier `-2147483648` amount was
+  caused by selecting an offscreen/unhovered list row, **not** by `fme_recipe_quantity`
+  (`INT32_MAX` when no recipe target is selected); no FME source fix was needed for crafting.
+* **Caravan:** `caravan-explore*.log`, `caravan-game*.log` through `caravan-game15.log` record
+  Ringo's rules dialogue granting `CaravanDeck`, building a 30/54-card deck with real Right-arrow
+  navigation and A-key add, `CDM_PlayButton` starting the `CaravanMenu` mode `1083` game board
+  (`CDG_MainRect` visible), and Forfeit opening `MessageMenu` mode `1001` (`Yes`/`No`). Clicking
+  `Yes` (`MM_Button:0`) settled the ante (`caps 18 → 0`, Ringo caps `14 → 32`), then save/reload
+  `VNV5BCaravan2` restored the cap state. The hand was forfeited rather than played to a natural
+  win/loss. Better Caravan's Windows DLL remains a skipped category-F item.
+* **ISControl:** `isc-test2.log` shows real aim + RShift (`DIK 54`) opening the editor UI
+  component (`IsComponentLoaded "HUDMainMenu/ISControl"` `0 → 1`), mouse movement reaching
+  `*ISCF`, Enter (`DIK 28`) saving the disposable VFS override
+  `.../Mods/FalloutNV/overwrite/Config/ISControl/WeapNVVarmintRifle.ini` (`[0] X=-0.12 Y=0.06
+  Z=0 tX=0 tY=0`) while the source mod INI stayed at its baseline (`X=0.00836 Y=0.01188
+  tX=-0.0198 tY=-0.1397`), and releasing aim closing the component (`1 → 0`) without traps;
+  `isc-reload*.log` reload the disposable profile cleanly. Full pixel-level iron-sight alignment
+  and direct post-reload `*ISCF` readback were not obtained from the ad-hoc probe; the saved
+  VFS override and trap-free reload are the persistence evidence.
+* **Other Extended systems:** Enhanced Movement (`em-walk.log`, `em-sprint2.log`, `em-armed.log`,
+  `em-sneak2.log`, `em-diag.log`: walk vs sprint speed, AP drain/recovery, armed/unarmed, sneak
+  transition, diagonal `fDest` tilt); CC Rain / CC 3D Rain (`rain-probe.log`, `rain-refs2.log`:
+  weather traits and forced dry→rain→dry transitions with references; natural Climate Control
+  scheduling not tested because its DLL is skipped); Bad Touch (`badtouch2.log`: threshold/hazard
+  keywords and spawned `FXFireSmall01` burn health 100→~76.4, hazard on/off, stable after expiry);
+  AP regen (`ap-fixed.log`, `ap-weapon.log`, `ap-mcm-init.log`, `ap-mcm-toggle-{2,3}.log`, plus
+  `tests/vnv_new_game.py verify build/vnv5b/extended/logs/ap-fixed.log` passing the fresh New
+  Game/autosave/level-1 replay verifier); MCM (`mcm-*.log`, translated sidebar and
+  `JDCEnabled=0` persistence); earlier clean-profile gameplay/render/lighting/depth logs remain
+  under `final-*` and `clean-*`.
+* **Base profile:** Base clean install/launch, new-game flow, exercise, render/lighting/depth and
+  the final-build regression matrix are validated under `build/vnv5b/base/logs/`
+  (`ap-base-exercise.log`, `final-base-*.log`, `clean-base-*.log`, `postfix-base-*.log`). The
+  deep VCG01/VCG02/crafting/Caravan/ISControl-editor/Enhanced Movement/CC Rain/Bad Touch/MCM
+  interactions above are **Extended live evidence**, not claimed as repeated on Base; Base does
+  not include the Extended profile's MCM/Enhanced Movement/CC Rain/Better Caravan/etc mod set.
+
+**Regression matrix and contract checks:**
+
+* After the shared AP hook build, Base and Extended final-build replays were rerun one at a time
+  with fresh labels (`postfix-base-{combat,clip,vats,roundtrip}.log`,
+  `postfix-extended-{combat,clip,vats,roundtrip}.log`) and passed
+  `python3 tests/vnv_gameplay.py verify-combat|verify-clip|verify-vats|verify-roundtrip` (with
+  `--extended` for Extended). `python3 tests/vnv_gameplay.py verify
+  build/vnv5b/base/logs/ap-base-exercise.log` also passed.
+* Fixture-only deterministic checks (not live game evidence): `fme_compat_bridge_test.py`,
+  `emit_hooks_test.py`, `modlist_io_test.py` (220 checks/0 failures),
+  `vnv_particle_trace_test.py` (3 tests), `tickfix_discover_test.py` (expected skip for missing
+  `Fallout3.exe`), `heap_diagnostics_test.py` all pass; `python3 tools/build.py host-check --game
+  fnv` compiles 71/71 public host sources; `uv run tools/vnv_audit.py --check-render` verifies
+  153/153 sources and all Base/Extended render policy configurations (default 276/276 and
+  292/292 loose shaders). `git diff --check` and `git -C upstream/fme diff --check` are clean.
+  TTW has fixture/plugin-scanner cases only; no disposable TTW game fixture was installed, so
+  TTW live gameplay remains unvalidated.
+
+**Remaining partial/absent features:** Category F skipped Windows-DLL items remain absent for
+Base (`Console Paste`, `Climate Control NVSE`, `Viewmodel Shading Fix - NVSE`, `Cell Offset
+Generator - NVSE`) and Extended (all Base items plus `High Resolution Screens`, `High Resolution
+Water Fog`, `Better Caravan`, `MoonlightNVSE`, `DiaMoveNVSE Patched`, `Cloud Upgrade`). Category C
+partial commands/switches and Category B data-only imports remain as classified in
+[VNV-PHASE5B-INSTALLATION-AUDIT.md](VNV-PHASE5B-INSTALLATION-AUDIT.md). B42 Optics secondary
+cameras are not implemented; natural Climate Control scheduling, Caravan natural hand
+resolution, exhaustive recipe/quest coverage, pixel-exact iron-sight alignment and long-session
+soak testing remain outside this evidence. These limits are explicit rather than claimed as full
+Windows parity.
+
+### Phase 6 starting point — co-save growth and native parity
+
+The Extended Caravan saves passed settlement and reload checks, but their FME
+string tables grew substantially. A read-only count of `S` records in the
+disposable files gave the following results.
+
+| Save | Bytes | String records | Records containing exactly `Aggression` |
+| --- | ---: | ---: | ---: |
+| `VNV5BCaravan1.fme` | 1,051,545 | 34,397 | 32,418 |
+| `VNV5BCaravan2.fme` | 2,838,758 | 113,693 | 111,402 |
+
+All of those `Aggression` records carry owner 36, mapped to `Vanilla UI Plus.esp`
+in these files. This identifies the recorded owner only. Isolate the allocation
+path and compare idle, normal gameplay and menu replays before assigning a cause.
+Measure long-session behavior and protect existing saves and mutable string IDs.
+
+Next, automate the VCG01/VCG02, crafting, Caravan and ISControl scenarios,
+repeat shared interactions on Base, and establish a disposable TTW regression
+fixture. Track Category F and C work separately, including Climate Control
+scheduling, Better Caravan, viewmodel shading and B42 secondary cameras.
+Require new behavior evidence before changing compatibility claims.
+
+### Phase 5B follow-up — Extended New Game and perk handling, 2026-12-24
+
+At that earlier checkpoint Phase 5B was kept open for interactive testing; the closure
+results are recorded in the section above. The clean-install results above stand.
+The earlier Extended replay selected New but missed Yes in the VUI+ confirmation
+dialog. Moving the pointer by `-248 -53` at frame 1750 fixed that on the tested
+16:10 display. The isolated Extended profile already had GPStart and GPCombat
+on disk. The replay starts from the title screen without loading either save.
+
+* `build/vnv5b/follow/flow.jpg` shows New → Yes, Doc Mitchell, Courier name entry,
+  Reflectron and confirmation. In `build/vnv5b/extended/logs/fresh.log` the game
+  wrote both autosave and VNV5BIntro (.fos and .fme). Reload restored 919 strings
+  and 740 arrays, level 1, menu mode 0 and position (2264.15, 2313.79, 7361.06).
+  This covers the first part of character creation, through the mirror.
+* FME now queues a same-menu close behind a pending open. This preserves the
+  deferred MCM open and avoids reporting a close first when both occur between
+  frame hooks. Unrelated closes retain the normal dispatch path.
+* The pre-fix run logged 5,133 invalid Action Point Regen argument warnings.
+  Enhanced Movement registers a perk for entry point 39. With no weapon equipped
+  the engine passes a null filter, so it rejects the modifier. The FME hook at
+  `0x88b6f4` passes the default fists weapon from `0x011ca278` only for a null
+  weapon on profiles with the Stewie Tweaks INI. This follows Stewie's
+  `patchAllowAPRegenModifiersWithNoEquippedWeapon`. Equipped weapons are unchanged.
+  The bridge fixture and hook emitter tests passed. The pre-fix log fails the
+  new replay verifier on that warning.
+
+**Build boundary.** `fresh.log` used the disposable `build/vnv5b/follow/app` build
+with the menu ordering change and the previous 394-site translation. The corrected build under `follow/fixed` includes the AP hook.
+The Extended New Game verifier passed on `ap-fixed.log` and both profiles passed
+the post-fix regression matrix above.
+
+**Weather and movement probes.** The pre-fix `extended/logs/weather.log` showed
+all three queried quests running (NVDLC02RainQuest, RainEnableQuest, EMSprint).
+The dry and rainy weather records returned trait 13 values 2 and 4. The current
+weather changed from 0200EEB0 to 02010C78, with 0200EEB0 outgoing at 0.07 and
+0.34. Forcing rain then dry weather produced 1.00 for each. The direct reference
+and nested trait console probes failed to compile. This initial probe also recorded W without Shift or displacement,
+with AP steady at 80. The later `rain-refs2.log` and `em-*.log` runs above
+supersede these inconclusive results.
+
+For reproduction, run `python3 tests/vnv_new_game.py prepare <dir>`. Use the
+isolated launch environment in the installation audit, with `FME_AUTORUN_FRAME=1700`,
+`FME_AUTORUN_FILE=<dir>/intro`, `FNV_INPUT_SCRIPT=<dir>/intro-inputs`,
+`FME_ECHO_LOG=1` and sufficient time for 9,530 frames. This overwrites two
+disposable saves. Run `python3 tests/vnv_new_game.py verify <fnv.log>`.
+
+The [earlier continuation prompt](PROMPT-VNV-PHASE5B-2026-12-24.md) records the
+original procedure. Its process and repository status predate the closure above.
 
 ## Extended profile before the Base runtime changes, 2026-12-18
 

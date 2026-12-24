@@ -1,10 +1,9 @@
 # Viva New Vegas Phase 5B — clean Wabbajack installation audit (2026-12-24)
 
 This report covers the clean-install validation of the Viva New Vegas 11.8.26 Wabbajack
-package after Phase 5A was published. Phase 5B implementation changes remain **uncommitted**;
-this document records the clean-install results, skipped-component audit, compatibility fixes
-found and fixed during live testing, and the remaining functional gaps. It does **not** claim
-that all Viva New Vegas gameplay or every Windows DLL behavior has been validated.
+package after Phase 5A was published. It records the installation results, skipped components,
+runtime fixes and remaining gaps. See the [Phase 5B closure](VNV-AUDIT.md#phase-5b) for
+the final scope, build history and follow-up on co-save growth.
 
 ## Published Phase 5A baseline
 
@@ -15,9 +14,8 @@ Phase 5A was committed and pushed before any Phase 5B changes were made:
 | `MacBeth` | `origin/main` | `f791c538c10364abd22ded12071645272ab974c0` | `vnv phase5a: integrate native rendering support and validate Base and Extended` |
 | `upstream/fme` | `origin/macbeth` | `d28e04353093e461dfc046161bf995231869d62f` | `vnv phase5a: implement native depth resolve, terrain lighting and soft particles` |
 
-`git ls-remote` verified both remote refs, and the MacBeth gitlink points at
-`d28e04353093e461dfc046161bf995231869d62f`. All Phase 5B work below is in the working tree
-and has not been committed or pushed.
+The baseline above predates the Phase 5B installer commit `0fb3ce1` and runtime
+integration commit `26e8a2a`. The latter pins FME `1a7bbd1142dc671175e06c401b215cd92dc516f8`.
 
 ## Package, environment and scope
 
@@ -28,9 +26,9 @@ and has not been committed or pushed.
   each with its own app copy, isolated `HOME`/`CFFIXED_USER_HOME`, `FNV_ROOT`, `FNV_USER_DIR`,
   `TMPDIR`, and `FNV_MTLD3D_LOG_DIR`. No real app, profile, INI, download or save was edited.
 * **Game app:** production-equivalent build from the Phase 5A tree with cache key
-  `89e7020487e8`; the final Phase 5B FME fixes were built incrementally into
-  `build/vnv5b/build-v2/Fallout New Vegas.app` and copied into the disposable app copies before
-  the final live checks. The final working tree therefore includes the fixes described below.
+  `89e7020487e8`; the initial matrix used `build/vnv5b/build-v2/Fallout New Vegas.app`.
+  The AP fix and subsequent interactive and post-fix regression runs used
+  `build/vnv5b/follow/fixed/Fallout New Vegas.app`.
 * **Installer scope:** clean installs were driven through the shared production Objective-C
   backend using `tests/vnv_install_driver.m` (compiled and launched by
   `tests/vnv_install_driver.py`): `FNVWabbajack inspectPackage`/open list, compatible queue
@@ -140,7 +138,7 @@ Resolve, Vanilla Plus Terrain, Vanilla Plus Particles, LOD Flicker Fix), the dat
 import, High Res Local Maps, and other mixed imports whose compatible data is installed while
 the Windows DLL is skipped.
 
-## Phase 5B installer/profile changes (uncommitted)
+## Phase 5B installer/profile changes
 
 The clean-install work is backed by code in the working tree:
 
@@ -178,10 +176,7 @@ unaffected.
   rollback, deterministic folder reuse, activation/persistence reload and missing plugins.
   `tests/modlist_io_test.py` passes 220 checks with 0 failures.
 
-Documentation and tests that live only in `docs/` are committed separately; Phase 5B application
-code remains uncommitted.
-
-## Runtime bugs found during Phase 5B live checks and fixed (uncommitted)
+## Runtime bugs found during Phase 5B live checks and fixed
 
 1. **CompileScript file-script arguments became null.** In `upstream/fme/fme_expr.c`,
    `form_or_lambda()` resolved `0xFE` lambdas but sent `0xFD` file-script ids through
@@ -194,7 +189,8 @@ code remains uncommitted.
    engine constructs the menu object; MCM Extender's `OnPauseMenuOpen` queried `StartMenu` tiles
    and received `-999` (truthy in `if eval GetUIFloatAlt`), causing an early return.
    `fme_ev_menu_open()` now queues the event for the next frame hook so handlers see the opened
-   menu tree. Menu-close dispatch remains synchronous.
+   menu tree. A close waits behind a queued open for the same menu. Other closes
+   retain the normal dispatch path.
 3. **MCM Extender translation INIs were blocked by the cached-INI path guard.** Its translation
    reads use `..\MCM\Translations\<mod>.ini` relative to `Data/Config`; `cached_setting()` only
    allowed `../NVSE/Plugins/`. It now also permits a single leaf `.ini` under
@@ -235,9 +231,9 @@ build was rerun for the gameplay matrix:
 * New game flow in clean Base: main menu → New/confirm → intro → Doc Mitchell wake → name entry
   → Reflectron appearance/confirmation → gameplay autosave. The profile generated
   `autosave.fos` (2,645,293 bytes) and matching `autosave.fme` (32,541 bytes); player position
-  `(2257.04, 2318.22, 7360.00)`, day 5.27, level 1, SPECIAL 5s. Extended new-game automation was
-  not completed (its main-menu timing differed under the larger load order); Extended was
-  validated by loading the clean-install `GPStart` save created through the production flow.
+  `(2257.04, 2318.22, 7360.00)`, day 5.27, level 1, SPECIAL 5s. The initial Extended run relied on `GPStart`.
+  The subsequent `ap-fixed.log` replay passed New Game through the Reflectron, autosave
+  and level 1 reload using the corrected VUI+ confirmation coordinates.
 
 ### Rendering, lighting, particles and depth (clean profiles)
 
@@ -282,13 +278,45 @@ a per-pixel Windows visual match or a long-session stability test.
 * **ISControl / weapon handling:** the gameplay exercise verified the HUD component and
   first-person scale/aim behavior (`IsComponentLoaded "HUDMainMenu/ISControl"`, `IsControlPressed`,
   `GetPCUsingIronSights`, `GetNifBlockScale`), menus 1002/1023/1013, and combat/ammunition use;
-  full pixel alignment of iron sights was not measured.
-* **Other Extended mods:** startup/load logs compiled the script runner files including
-  `ln_Bad Touch.txt`, `gr_AguaFria.txt`, B42 scripts, `UII`, `PipBoyUITweaks`, `SleepWaitHardcoreNeeds`,
-  `MCMExtender`, and the weather/rain plugins loaded. Strong functional claims for Bad Touch
-  contact effects, Enhanced Movement movement modes, CC Rain weather transitions, dialogue
-  branches/quest completion, crafting, or Caravan gameplay are **not** made: those require
-  deeper interactive scenarios and were not fully exercised in this pass.
+  full pixel alignment of iron sights was not measured. The Phase 5B follow-up additionally
+  exercised the real editor on Extended: aim + `RShift` (`DIK 54`) opened the editor UI
+  component, mouse movement changed `*ISCF` values, `Enter` (`DIK 28`) saved the disposable VFS
+  override `overwrite/Config/ISControl/WeapNVVarmintRifle.ini` (`[0] X=-0.12 Y=0.06 Z=0 tX=0
+  tY=0`) while the source mod `config/ISControl/WeapNVVarmintRifle.ini` stayed at its baseline
+  (`X=0.00836 Y=0.01188 tX=-0.0198 tY=-0.1397`), and releasing aim closed the editor component
+  (`1 → 0`) without traps (`isc-test2.log`, `isc-reload*.log`). A fresh process reloaded the
+  disposable profile with no runtime error; exact in-world pixel alignment and direct `*ISCF`
+  readback remained unmeasured.
+* **Other Extended mods — live follow-up evidence:** Enhanced Movement was exercised with real
+  W/Shift input (`em-walk.log`, `em-sprint2.log`, `em-armed.log`, `em-sneak2.log`,
+  `em-diag.log`: walk vs sprint speed, AP drain/recovery, armed/unarmed, sneak transition,
+  diagonal `fDest` NIF tilt); CC Rain/CC 3D Rain scripted transitions and references were checked
+  (`rain-probe.log`, `rain-refs2.log`, natural Climate Control scheduling still skipped with its
+  Windows DLL); Bad Touch compiled probes and an `FXFireSmall01` hazard burn were checked
+  (`badtouch2.log`: health 100→~76.4, fire hazard on/off, stable after expiry); dialogue, quest
+  completion, crafting and Caravan are covered below.
+* **Dialogue, quests, crafting and Caravan (Extended live):**
+  * LoveTesterMenu dismissal was not a port defect: `SPECIAL` starts at 35 and real `Up` arrow
+    allocations to 40 then real `A` dismiss mode `1074` (`lovetester-real.log`).
+  * VCG01 was completed with real inputs and reloaded (`vcg01-complete.log`,
+    `vcg01-couch-aim.log`, `vcg01-reload-exit.log`, save `VNV5BVCG01Clean`): real E couch sit,
+    CharGenMenu tag swap (Science 30/35), TraitMenu Early Bird activation, W stand-up/walk,
+    stage 200, and fresh-reload persistence.
+  * Goodsprings exterior transition and VCG02 ("Back in the Saddle") were completed through
+    Sunny Smiles and Trudy with real E/dialogue/bottle shots (`gs-exit-sunny2.log`,
+    `gs-vcg02-step1.log`, `gs-vcg02-bottles.log`, `gs-vcg02-finish.log`,
+    `gs-vcg02-complete3.log`, `gs-trudy-craft-real.log`, save `VNV5BCrafted`).
+  * Campfire crafting crafted Healing Powder from Broc Flower + Xander Root using the real
+    RecipeMenu row hover and QuantityMenu (`craft-final1.log`, `craft-hover5.log`): ingredients
+    decremented `1→0`, output `0→1`, `QuantityMenu/QM_AmountChosen` was `"1"`, and save/reload
+    preserved the result (`VNV5BCraftDone`). The earlier `-2147483648` quantity was a harness
+    selection/coordinate issue when the recipe row was not hovered, not an `fme_recipe_quantity`
+    code defect.
+  * Caravan with Ringo (`caravan-game15.log`, save `VNV5BCaravan2`): real dialogue granted
+    `CaravanDeck`, deck build populated `30/54` cards, `CDM_PlayButton` opened the game board
+    (`CDG_MainRect` visible), Forfeit opened `MessageMenu` with `Yes/No`, clicking `Yes`
+    settled the ante (`caps 18→0`, Ringo `14→32`), and save/reload restored those caps. Better
+    Caravan's skipped Windows DLL parity remains separate.
 
 ## Deterministic validation run after the Phase 5B changes
 
@@ -304,6 +332,11 @@ a per-pixel Windows visual match or a long-session stability test.
   no-depth/no-terrain/particles-disabled/particles-requested-no-depth/reverse-z/diagnostic and
   Extended equivalents all pass (new LOD auto-default expectations included).
 * `git diff --check` and `git -C upstream/fme diff --check` — clean.
+
+These checks were rerun together after the final AP regen hook build (2026-12-24) with the same
+results; `modlist_io_test.py` reported 220 checks with 0 failures, `host-check` 71 public host
+sources, and `vnv_audit.py --check-render` 153/153 sources with all Base/Extended configurations
+passing (default 276/276 and 292/292 loose shaders).
 
 ## Reproduction commands
 
@@ -348,9 +381,11 @@ run against the disposable clones.
 
 ## Remaining work / limits
 
-Phase 5B installation is complete for Base and Extended, and the clean profiles launch, load
-saves, render, fight, persist state and open the Extended MCM. Full functional compatibility is
-still open: Category F gaps above, remaining Category C partial parity, deep interactive testing
-of dialogue/quests/crafting/Caravan/Bad Touch/Enhanced Movement/CC Rain, a genuine new-game
-pass on Extended, and any behavior that exists only in skipped Windows DLLs. Phase 5B code and
-FME changes remain uncommitted by design; documentation is committed separately.
+Phase 5B installation and the documented live checks are complete for Base and Extended: clean
+profiles launch, load saves, render, fight, persist state, run the Extended New Game flow, and
+the Extended interactive checks for VCG01/VCG02, dialogue, crafting, Caravan, ISControl editor
+save, Bad Touch, Enhanced Movement, CC Rain transitions and MCM are recorded above. Remaining
+limits are Category F skipped Windows DLLs, Category C partial parity, natural Climate Control
+scheduling, playing a Caravan hand to natural resolution rather than forfeit, pixel-exact
+iron-sight alignment and unexercised interactive mods on Base; TTW has no disposable live
+fixture.
