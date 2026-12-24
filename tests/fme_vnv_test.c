@@ -396,6 +396,17 @@ static void test_vnv_phase1(void) {
         assert(!strcmp(fme_cached_string(NULL, "Sec:Key", "..\\NVSE\\Plugins\\test_save", ""), "hello"));
         assert(!strcmp(fme_cached_string(NULL, "Sec:Key", "../NVSE/Plugins/../test_save", "blocked"), "blocked"));
         assert(!strcmp(fme_cached_string(NULL, "Sec:Key", "../NVSE/Plugins/test_save.dll", "blocked"), "blocked"));
+        char trans[1500];
+        snprintf(trans, sizeof trans, "%s/Data/MCM/Translations", tmp);
+        mkdir_p(trans);
+        snprintf(trans, sizeof trans, "%s/Data/MCM/Translations/EnhancedMovement.ini", tmp);
+        write_text_file(trans, "[Translations]\n$modDisplayName=Enhanced Movement\n");
+        assert(!strcmp(fme_cached_string(NULL, "Translations:$modDisplayName",
+                                         "..\\MCM\\Translations\\EnhancedMovement.ini", "fallback"),
+                       "Enhanced Movement"));
+        assert(!strcmp(fme_cached_string(NULL, "Translations:$modDisplayName",
+                                         "../MCM/Translations/../secret.ini", "blocked"),
+                       "blocked"));
     }
     fme_clear_ini("../NVSE/Plugins/test_save.ini");
 
@@ -654,6 +665,7 @@ static void test_vnv_phase1(void) {
     nprefabs = -1;
     free(prefabs); prefabs = NULL; prefab_capacity = 0;
     fme_clear_ini("../NVSE/Plugins/test_save.ini");
+    fme_clear_ini("../MCM/Translations/EnhancedMovement.ini");
     fme_clear_ini(stewie_path);
     stewie_overrides_loaded = 0;
     assert(!nini && !nloaded);
@@ -1822,9 +1834,29 @@ static void test_vnv_phase3_configs_and_shaders(void) {
     fme_shader_cache_clear();
     assert(fme_shader_get(phase3_guest_str("GDECAL.pso")) != 0);
 
+    /* LOD Flicker Fix's staged pack enables Reverse-Z by default (per profile), with opt-out. */
+    snprintf(path, sizeof path, "%s/GRASS2000.vso", loose_dir);
+    write_text_file(path, "");
+    snprintf(path, sizeof path, "%s/Data/Config/MacBethVNV.ini", tmp);
+    write_text_file(path, "[Fixes]\n");
+    early_render_loaded = 0;
+    assert(fme_lff_active() && fme_render_depth_reversed());
+    write_text_file(path, "[Fixes]\nLODFlickerFix=0\n");
+    early_render_loaded = 0;
+    assert(!fme_lff_active() && !fme_render_depth_reversed());
     write_text_file(path, "[Fixes]\nLODFlickerFix=1\n");
     early_render_loaded = 0;
-    // The presentation thread may query depth before guest initialization.
+    assert(fme_lff_active() && fme_render_depth_reversed());
+    snprintf(path, sizeof path, "%s/GRASS2000.vso", loose_dir);
+    assert(!unlink(path));
+    snprintf(path, sizeof path, "%s/Data/Config/MacBethVNV.ini", tmp);
+    write_text_file(path, "[Fixes]\n");
+    early_render_loaded = 0;
+    assert(!fme_lff_active() && !fme_render_depth_reversed());
+
+    write_text_file(path, "[Fixes]\nLODFlickerFix=1\n");
+    early_render_loaded = 0;
+    /* The presentation thread may query depth before guest initialization. */
     assert(!fme_render_depth_reversed() && !early_render_loaded);
     assert(fme_lff_active() && fme_render_depth_reversed());
     assert(fme_depth_resolve == 1 && fme_vp_terrain == 1 && fme_vp_particles == 1);
@@ -5354,6 +5386,7 @@ static void test_vnv_phase4_engine_gameplay(void) {
     uint32_t old_b2_recent = fme_recent_combat_ms;
     int old_b2_under = fme_breath_underwater, old_b2_vmp = fme_vats_menu_pressed;
     int old_b2_vcl = fme_vats_controller_lt;
+    int old_stewie_compat = fme_stewie_compat;
     test_vnv_itr_handlers();
     test_vnv_jip_jg_handlers();
     test_vnv_stewie_fixes_handlers();
@@ -5813,6 +5846,38 @@ static void test_vnv_phase4_engine_gameplay(void) {
                fme_lightstep_companions == 0 && fme_reload_no_ammo_swap == 0 && fme_vats_exit_key == 0 &&
                fme_delay_levelup == 0 && fme_delay_reputation == 0 && fme_keep_stuck_proj == 0 &&
                fme_pa_no_screen_blood == 0 && fme_armor_no_blood_decals == 0);
+        /* (i) Stewie AP regen fallback at the Action Point Regen entry point. */
+        {
+            uint32_t ap_heap = heap;
+            uint32_t old_fists = rds32(0x011ca278u);
+            int old_compat = fme_stewie_compat;
+            uint32_t fists = fixture_alloc(0x10), weapon = fixture_alloc(0x10);
+            uint32_t wrong = fixture_alloc(0x10);
+            wrs8(fists + 4, 40);
+            wrs8(weapon + 4, 40);
+            wrs8(wrong + 4, 24);
+            wrs32(0x011ca278u, fists);
+            assert(fme_stewie_compat == 1);
+            assert(fme_ap_regen_weapon(weapon) == weapon);
+            assert(fme_ap_regen_weapon(0) == fists);
+            wrs32(0x011ca278u, 0);
+            assert(fme_ap_regen_weapon(0) == 0);
+            wrs32(0x011ca278u, 0x1000);
+            assert(fme_ap_regen_weapon(0) == 0);
+            wrs32(0x011ca278u, 0xff000000u);
+            assert(fme_ap_regen_weapon(0) == 0);
+            wrs32(0x011ca278u, wrong);
+            assert(fme_ap_regen_weapon(0) == 0);
+            assert(!unlink(path));
+            fme_load_native_fixes();
+            assert(fme_stewie_compat == 0);
+            wrs32(0x011ca278u, fists);
+            assert(fme_ap_regen_weapon(0) == 0);
+            assert(fme_ap_regen_weapon(weapon) == weapon);
+            wrs32(0x011ca278u, old_fists);
+            fme_stewie_compat = old_compat;
+            heap = ap_heap;
+        }
         for (size_t i = 0; i < sizeof clear_names / sizeof clear_names[0]; i++)
             fme_clear_ini(clear_names[i]);
         rm_rf(tmp);
@@ -5902,6 +5967,7 @@ static void test_vnv_phase4_engine_gameplay(void) {
     fme_breath_underwater = old_b2_under;
     fme_vats_menu_pressed = old_b2_vmp;
     fme_vats_controller_lt = old_b2_vcl;
+    fme_stewie_compat = old_stewie_compat;
     snprintf(vfs_test_root, sizeof vfs_test_root, "%s", old_vfs);
     snprintf(rt_game_dir, sizeof rt_game_dir, "%s", old_rt);
     fx = old_fx;
@@ -8039,6 +8105,42 @@ static void test_vnv_phase5_particles_constants(void) {
     fx = saved_fx;
 }
 
+void fme_test_add_file_script(uint32_t script);
+uint32_t fme_test_form_or_lambda(uint32_t id);
+static void test_vnv_menu_events_and_file_scripts(void) {
+    // CompileScript file-script ids (0xFD) must resolve when passed to form/reference parameters.
+    uint32_t script = fixture_alloc(0x54);
+    wrs32(script + 0xc, 0xfd001234);
+    fme_test_add_file_script(script);
+    assert(fme_test_form_or_lambda(0xfd001234) == script);
+    assert(fme_test_form_or_lambda(0xfd009999) == 0);
+    // Menu-open handlers run on the next frame hook after InterfaceManager attaches the menu tile tree.
+    nevh[EV_MENU_OPEN] = 0;
+    nevq = 0;
+    ev_set(EV_MENU_OPEN, 0xfd001235, 1013, 1);
+    pthread_t saved_thread = fme_game_thread;
+    int saved_set = fme_game_thread_set;
+    fme_game_thread = pthread_self();
+    fme_game_thread_set = 1;
+    CPU cpu = {0};
+    fme_ev_menu_open(&cpu, 1013);
+    assert(nevq == 1 && evq[0].kind == EV_MENU_OPEN && evq[0].other == 1013);
+    // A close before the queued open is dispatched must queue after it, for that menu only.
+    ev_set(EV_MENU_CLOSE, 0xfd001236, 1013, 1);
+    fme_ev_menu_close(&cpu, 1013);
+    assert(nevq == 2 && evq[0].kind == EV_MENU_OPEN && evq[0].other == 1013 &&
+           evq[1].kind == EV_MENU_CLOSE && evq[1].other == 1013);
+    nevq = 0;
+    fme_ev_menu_open(&cpu, 1013);
+    fme_ev_menu_close(&cpu, 1014);
+    assert(nevq == 1 && evq[0].kind == EV_MENU_OPEN && evq[0].other == 1013);
+    nevq = 0;
+    nevh[EV_MENU_OPEN] = 0;
+    nevh[EV_MENU_CLOSE] = 0;
+    fme_game_thread = saved_thread;
+    fme_game_thread_set = saved_set;
+}
+
 void test_vnv_handlers(void) {
     test_vnv_phase1();
     test_render_fixes();
@@ -8046,6 +8148,7 @@ void test_vnv_handlers(void) {
     test_alpha_fixes();
     test_native_profile();
     test_native_utilities();
+    test_vnv_menu_events_and_file_scripts();
     const FMEInterface *old = fx;
     FMEInterface api = {.alloc = fixture_alloc, .free = fixture_free, .extract_args = fixture_args, .call_this = fixture_this};
     fx = &api;

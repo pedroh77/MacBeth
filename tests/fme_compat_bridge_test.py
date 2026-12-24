@@ -80,6 +80,7 @@ def build_fme_objects(work, test_handlers=False):
             '-Wno-pointer-bool-conversion',   # upstream/fme/fme_jip.c checks an array's address
             '-DWITH_FME',
             '-DMACBETH_HOST',
+            '-DTEST_VNV',
             '-I', str(host / 'fme_shim'),
             '-I', str(fme),
             '-I', str(fme_inc),
