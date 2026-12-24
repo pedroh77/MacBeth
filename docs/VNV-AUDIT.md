@@ -1,7 +1,33 @@
 # Viva New Vegas compatibility audit
 
-For current rendering coverage and remaining work, see [Phase 5A](#phase-5a).
+For current clean-install and runtime coverage, see [Phase 5B](#phase-5b) and
+[VNV-PHASE5B-INSTALLATION-AUDIT.md](VNV-PHASE5B-INSTALLATION-AUDIT.md).
+For Phase 5A rendering coverage, see [Phase 5A](#phase-5a).
 Earlier sections record the behavior of the builds tested at the time.
+
+<a id="phase-5b"></a>
+## Phase 5B — clean Wabbajack installation and compatibility audit, 2026-12-24
+
+Phase 5B installed Viva New Vegas 11.8.26 Base and Extended cleanly through the shared production
+Objective-C installer/profile backend in isolated disposable environments. Base staged 46 mods
+(8,455 files, 22 plugins) and Extended staged 123 mods (15,644 files, 43 plugins); all 153 package
+sources matched, independent hash/priority/plugin/INI verification passed, and 0 plugins were
+missing staged files. Clean profiles launched without manual config, loading 252/268 loose
+shaders with Reverse-Z, Depth Resolve and Vanilla Plus Terrain auto-defaults. The full skipped
+component audit classified every omitted item A–G: Base A=12, B=8, C=7, D=0, E=5, F=4, G=4;
+Extended A=12, B=11, C=7, D=0, E=5, F=10, G=4. Category F functional gaps remain explicitly
+listed in the Phase 5B audit.
+
+Live clean-profile checks passed the gameplay exercise, combat, partial clip, VATS and
+`GPCombat` save/reload on Base and Extended, the four render projection combinations
+(37/252/73/268 loose shaders), four lighting replays, four depth replays, and Extended MCM
+open/settings/persistence. Three live FME bugs found during validation were fixed in the
+uncommitted working tree: `CompileScript` file-script ids are now resolved as form arguments,
+menu-open events are dispatched on the next frame after the menu tile tree is attached, and
+read-only `../MCM/Translations/<leaf>.ini` cached-INI reads are allowed. LOD Flicker Fix now
+follows the staged LOD pack by default. Phase 5B application/code changes remain uncommitted;
+see [VNV-PHASE5B-INSTALLATION-AUDIT.md](VNV-PHASE5B-INSTALLATION-AUDIT.md) for commands,
+evidence, limitations and remaining work.
 
 ## Extended profile before the Base runtime changes, 2026-12-18
 
