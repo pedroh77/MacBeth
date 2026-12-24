@@ -5,8 +5,10 @@ quest state and writes GPStart. The exercise spawns a creature in the saloon.
 See docs/VNV-AUDIT.md for the host environment and command order.
 """
 import argparse
+import math
 from pathlib import Path
 import re
+import subprocess
 
 
 def setup():
@@ -172,6 +174,8 @@ VATS_INPUTS = ('1750 tap 19\n' +
 
 
 def verify_vats(log):
+    if 'R6025' in log or 'pure virtual function call' in log:
+        raise SystemExit('Pure virtual function call during VATS (check DoF texture dimensions)')
     after = log.partition('autorun: load GPStart -> ran')[2]
     for token in ('player.placeatme 104f02 3 160 0 -> ran', 'script quit at frame 3250'):
         if token not in after:
@@ -263,29 +267,219 @@ def verify(log):
     print('Health', health, 'item counts', ammo)
 
 
-def render(extended):
-    """Replay a disposable Goodsprings save, then enter the saloon."""
-    # Base can queue DLC messages several seconds after a new game.
+def render_start(extended):
     dismiss = ['@t ClickMenuButton "MessageMenu/MM_Button"', '@wait 35']
+    return ['@keydown 57', '@wait 5', '@keyup 57', '@wait 90', 'load GPStart', '@wait 100',
+            *(dismiss * (0 if extended else 32)), 'tdetect']
+
+
+def depth_replay(extended):
+    """Use VATScamDOFCloseBlur and move the camera through the lake off Callville Bay."""
     return [
-        '@keydown 57', '@wait 5', '@keyup 57', '@wait 90', 'load GPStart', '@wait 100',
-        *(dismiss * (0 if extended else 32)),
-        '@t GetActiveMenuMode', 'player.getav health', 'player.getpos x', 'player.getpos y',
-        'player.getpos z', 'player.getangle z', 'player.getangle x', '@wait 120', '@shot',
-        '@wait 100', 'player.setangle z 180', '@wait 120', '@shot',
-        '@wait 100', 'player.setangle z 270', '@wait 100', '@shot',
-        '@wait 100', 'player.moveto 0010618E', '@wait 150',
-        # Some COC markers face the wall. Use the open floor near Sunny's
-        # starting position and verify the player remains inside the room.
-        'player.getpos z', 'player.setpos x -195', 'player.setpos y -460',
-        'player.setpos z 3462', 'player.setangle z 270', 'player.setangle x 0',
-        '@wait 160', 'player.getpos z', '@shot',
-        '@wait 260', '@t GetActiveMenuMode',
+        *render_start(extended), 'tgm', 'set gamehour to 12', 'coc CallvilleBay', '@wait 300',
+        'player.setangle x 12', 'player.setangle z 90', '@wait 160', 'player.getpos z', '@shot',
+        'imod 00053bcd', '@wait 180', '@shot', 'rimod 00053bcd', '@wait 150', '@shot',
+        'tcl', 'player.setpos x 69800', 'player.setpos y 66950', 'player.setpos z 2920',
+        '@wait 210', 'player.getpos x', 'player.getpos y', 'player.getpos z', '@shot',
+        'player.setpos z 2370', '@wait 280', 'player.getpos z', '@shot',
+        'player.setpos z 2920', '@wait 220', 'player.getpos z', '@shot',
+        'player.setpos x 67391', 'player.setpos y 68741', 'player.setpos z 2740', 'tcl',
+        '@wait 190', 'player.getpos z', '@t GetActiveMenuMode', '@shot',
     ]
 
 
-def verify_render(log, extended, reverse_z):
-    """Check the replay and shader trace. Inspect the recorded frames separately."""
+def render(extended):
+    """Visit three exteriors from the saloon save, then return to the saloon."""
+    sample = ['player.IsInInterior', 'player.getpos x', 'player.getpos y', 'player.getpos z',
+              '@t GetActiveMenuMode']
+    return [
+        *render_start(extended), 'set gamehour to 12', 'player.moveto 0010636F', '@wait 250',
+        *sample, 'player.getav health', 'player.setangle x 0', 'player.setangle z 180',
+        '@wait 160', '@shot', 'player.setangle z 270', '@wait 140', '@shot',
+        'coc CallvilleBay', '@wait 270', *sample, 'player.setangle x 12', 'player.setangle z 90',
+        '@wait 160', '@shot', 'player.setangle z 190', '@wait 170', '@shot',
+        'coc GoodspringsSource', '@wait 260', *sample, 'player.setangle x 12',
+        'player.setangle z 235', 'player.additem 432d 1', 'player.additem 29371 200',
+        'player.equipitem 432d 0 1', '@wait 120', '@t player.GetEqObj 5',
+        'player.getitemcount 29371', '@shot', '@wait 520', '@shot', 'player.getitemcount 29371',
+        'player.moveto 0010618E', '@wait 150',
+        # Keep the camera on the open floor, away from the COC marker.
+        'player.setpos x -195', 'player.setpos y -460', 'player.setpos z 3462',
+        'player.setangle z 270', 'player.setangle x 0', '@wait 160', *sample, '@shot', '@wait 200',
+    ]
+
+
+def render_inputs(extended):
+    # Account for Base's DLC message queue before firing the Flamer.
+    offset = 0 if extended else 1120
+    return ''.join(f'{frame + offset} {action}\n' for frame, action in (
+        (2950, 'tap 19'), (3150, 'button 0 down'), (3300, 'button 0 up'), (4500, 'quit')))
+
+
+LIGHTING_SPAWN = (
+    'player.placeatme 3D5B0 1 100 90', '@wait 8',
+    'player.placeatme E89EA 1 120 180', '@wait 8',
+    'player.placeatme E849C 1 140 270', '@wait 8',
+    'player.placeatme 9213D 1 100 0', '@wait 8',
+    'player.placeatme 76D9E 1 120 45', '@wait 8',
+)
+
+
+def lighting(extended):
+    """Night exterior scenes with actual spawned LIGH scene point lights."""
+    dismiss = ['@t ClickMenuButton "MessageMenu/MM_Button"', '@wait 35']
+    sample = ['player.IsInInterior', 'player.getpos x', 'player.getpos y', 'player.getpos z',
+              '@t GetActiveMenuMode']
+    return [
+        '@keydown 57', '@wait 5', '@keyup 57', '@wait 90', 'load GPStart', '@wait 100',
+        *(dismiss * (0 if extended else 32)),
+        'tdetect', 'set gamehour to 22', 'player.moveto 0010636F', '@wait 210',
+        *sample, 'player.setangle x 0', 'player.setangle z 180', '@wait 140', '@shot',
+        *LIGHTING_SPAWN, '@wait 160', '@shot',
+        'player.setangle z 270', '@wait 140', '@shot',
+        'coc GoodspringsSource', '@wait 230', *sample,
+        'player.setangle x 12', 'player.setangle z 235', '@wait 140', '@shot',
+        *LIGHTING_SPAWN[:8], '@wait 150', '@shot',
+        'player.setangle z 55', '@wait 130', '@shot',
+        'player.getav health',
+    ]
+
+
+def lighting_inputs(extended):
+    lines = lighting(extended)
+    wait = sum(int(m.group(1)) for m in (re.match(r'@wait (\d+)', line) for line in lines) if m)
+    return f'{600 + wait + 1145} quit\n'
+
+
+def verify_render_scenes(log, extended):
+    stages = [
+        ('player.moveto 0010636F', 'not', (-67722, 3619, 8394), 2),
+        ('coc CallvilleBay', 'not', (67391, 68741, 2740), 2),
+        ('coc GoodspringsSource', 'not', (-63157, -16491, 6804), 2),
+        ('player.moveto 0010618E', 'in', (-195, -460, 3462), 1),
+    ]
+    rest = log.partition('autorun: load GPStart -> ran')[2]
+    for i, (command, location, expected, shots) in enumerate(stages):
+        rest = rest.partition(f'autorun: {command} -> ran')[2]
+        scene = rest.partition(f'autorun: {stages[i+1][0]} -> ran')[0] if i + 1 < len(stages) else rest
+        if f'is {location} an Interior' not in scene or 'T GetActiveMenuMode = 0\n' not in scene:
+            raise SystemExit(f'Missing or blocked render location after {command}')
+        coords = dict(re.findall(r'GetPos: ([XYZ]) >> ([-.0-9]+)', scene))
+        tolerance = 12 if location == 'in' else 256
+        if any(k not in coords or abs(float(coords[k]) - v) > tolerance for k, v in zip('XYZ', expected)):
+            raise SystemExit(f'Unexpected position after {command}: {coords}')
+        if scene.count('autorun: screenshot requested') != shots:
+            raise SystemExit(f'Incomplete capture sequence after {command}')
+        if command == 'coc GoodspringsSource':
+            fuel = [float(x) for x in re.findall(
+                r'GetItemCount >> ([\d.]+)\s*\[fme\] autorun: player.getitemcount 29371 -> ran', scene)]
+            if 'player.GetEqObj 5 = form 0000432D' not in scene or len(fuel) != 2 or fuel[0] <= fuel[1]:
+                raise SystemExit(f'Flamer did not fire at Goodsprings Source. Fuel samples {fuel}')
+            print('Flamer fuel', fuel)
+    if f'script quit at frame {4500 if extended else 5620}' not in rest:
+        raise SystemExit('Incomplete render replay')
+
+
+VPP_SOFT_SHADERS = {
+    'nolighttexsoft.pso', 'nolightvconlysoft.pso', 'nolighttexvcsoft.pso',
+    'nolighttexvcpmasoft.pso', 'nolightmatsoft.pso',
+}
+VPP_BASE_SHADERS = {
+    'nolightmat.pso', 'nolighttex.pso', 'nolighttexvc.pso',
+    'nolighttexvcpma.pso', 'nolightvconly.pso',
+}
+VPP_SHADERS = ({f'nolight{i:03d}.vso' for i in range(20)} | VPP_BASE_SHADERS |
+               VPP_SOFT_SHADERS)
+
+
+def verify_particle_load_and_trace(log, loaded, extended, reverse_z, particles_on,
+                                   require_trace=False):
+    soft = {name for name in loaded if name in VPP_SOFT_SHADERS}
+    particle = set(loaded) & VPP_SHADERS
+    pso = soft | (set(loaded) & VPP_BASE_SHADERS)
+    if extended and particles_on:
+        if soft != VPP_SOFT_SHADERS:
+            raise SystemExit(f'Missing particle soft pixel shaders: {sorted(VPP_SOFT_SHADERS - soft)}')
+        if particle != VPP_SHADERS:
+            raise SystemExit(f'Missing particle shaders: {sorted(VPP_SHADERS - particle)}')
+    elif not extended:
+        if pso:
+            raise SystemExit(f'Particle pixel shaders loaded on Base: {sorted(pso)}')
+        if not reverse_z and particle:
+            raise SystemExit(f'Particle vertex shaders loaded on Base Forward-Z: {sorted(particle)}')
+    else:
+        if particle:
+            raise SystemExit(f'Particle shaders loaded with VanillaPlusParticles=0: {sorted(particle)}')
+    vpp = re.findall(r'\[fme\] vpp: ([^\r\n]*)', log)
+    if not vpp:
+        if require_trace:
+            raise SystemExit('Missing FME_VPP_TRACE=1 output')
+        return
+    if not (extended and particles_on):
+        raise SystemExit(f'Particle trace emitted with the provider off: {vpp[:3]}')
+    loads = [line for line in vpp if line.startswith('shaders loaded=')]
+    if not loads or any(line != 'shaders loaded=5 failed=0' for line in loads):
+        raise SystemExit(f'Unexpected particle shader load trace: {loads[:5]}')
+    expected_rev = '1' if reverse_z else '0'
+    updates = [line for line in vpp if line.startswith('update ')]
+    for line in updates:
+        match = re.search(r'\brev=([01])\b', line)
+        if not match or match.group(1) != expected_rev or 'soft=1' not in line:
+            raise SystemExit(f'Particle update trace disagrees with depth convention: {line}')
+    bound = set()
+    swapped = set()
+    locked = packed = False
+    for line in vpp:
+        if line.startswith('setup '):
+            match = re.search(r'pass=(\d+) stage=(\d+) depth=1', line)
+            if not match or not 66 <= int(match[1]) <= 87 or int(match[2]) == 0:
+                raise SystemExit(f'Bad particle setup trace: {line}')
+            bound.add(int(match[1]))
+        elif line.startswith('update '):
+            match = re.match(r'update pass=(\d+) soft=1 swap=([0-4])\b', line)
+            if match and int(match[1]) in bound:
+                swapped.add(int(match[1]))
+        elif line.startswith('lock '):
+            match = re.match(r'lock tex=([01]) in=(\d+) out=(\d+)', line)
+            if not match:
+                raise SystemExit(f'Bad particle lock trace: {line}')
+            tex, size, out = (int(x) for x in match.groups())
+            expected = (size // 40) * 44 if tex else (size // 36) * 40
+            if size % (40 if tex else 36) or out != expected:
+                raise SystemExit(f'Bad particle lock scaling: {line}')
+            locked |= size > 0
+        elif line.startswith('pack points '):
+            match = re.match(r'pack points mode=([01]) count=\d+ stride=(\d+)', line)
+            if not match or int(match.group(2)) != (44 if match.group(1) == '1' else 40):
+                raise SystemExit(f'Bad particle point pack trace: {line}')
+            packed |= 'count=0 ' not in line
+        elif line.startswith('pack strips '):
+            match = re.match(r'pack strips strips=\d+ verts=\d+ indices=\d+ stride=(\d+)', line)
+            if not match or int(match.group(1)) not in (40, 44):
+                raise SystemExit(f'Bad particle strip pack trace: {line}')
+            packed |= 'verts=0 ' not in line
+    if require_trace:
+        if 'stages passes=22' not in vpp:
+            raise SystemExit('Missing particle stages')
+        if not swapped:
+            raise SystemExit('No successful soft shader swap following depth setup for the same pass')
+        if not (locked and packed):
+            raise SystemExit('Missing nonempty particle lock or packed vertices')
+    print('Particle trace', len(updates), 'updates',
+          sum(line.startswith('setup ') for line in vpp), 'setups',
+          sum(line.startswith('lock ') for line in vpp), 'locks',
+          sum(line.startswith('pack ') for line in vpp), 'packs')
+
+
+def verify_render_config(log, extended, reverse_z, particles_on):
+    if re.search(r'\[trap\]|\bTRAP (?:\(thread|at )|\bCRASH\b|\bR6025\b|FD000021|ExitProcess\(3\)', log, re.I):
+        raise SystemExit('Runtime failure marker present in render log')
+    expected_particles = 1 if particles_on else 0
+    expected_phase5 = (f'DepthResolve=1, VanillaPlusTerrain=1, '
+                       f'VanillaPlusParticles={expected_particles}')
+    phase5 = re.findall(r'native phase5:\s*([^\r\n]*)', log)
+    if phase5 != [expected_phase5]:
+        raise SystemExit(f'Expected native phase5 {expected_phase5}. Saw {phase5}')
     # A headless launch can mount all mod folders while still using a vanilla
     # plugins.txt. Verify both the VFS order and the files actually read by FME.
     profile = 'Viva New Vegas Extended' if extended else 'Viva New Vegas'
@@ -294,20 +488,6 @@ def verify_render(log, extended, reverse_z):
     scanned = re.findall(r'source scripts: \d+ editor IDs from (\d+) plugins', log)
     if active != [(profile, str(count))] or str(count) not in scanned:
         raise SystemExit(f'Expected {profile} with {count} plugins. Active {active}, scanned {scanned}')
-    for marker in ('autorun: load GPStart -> ran', 'GetActorValue: Health >>',
-                   'autorun: player.setangle z 180 -> ran', 'autorun: player.setangle z 270 -> ran',
-                   'autorun: player.moveto 0010618E -> ran'):
-        if marker not in log:
-            raise SystemExit(f'Missing render replay step {marker}')
-    menus = re.findall(r'T GetActiveMenuMode = (\d+)', log)
-    if log.count('autorun: screenshot requested') < 4 or len(menus) < 2 or menus[0] != '0':
-        raise SystemExit('Incomplete render replay or blocked exterior')
-    if menus[-1] != '0':
-        raise SystemExit(f'Interior interrupted by menu {menus[-1]}. Inspect the recording.')
-    interior = log.split('autorun: player.moveto 0010618E -> ran')[-1]
-    heights = re.findall(r'GetPos: Z >> ([-.0-9]+)', interior)
-    if not heights or not 3450 <= float(heights[-1]) <= 3500:
-        raise SystemExit('Missing or out-of-room saloon position. Inspect the transition.')
     phase3 = re.search(
         r'native phase3: shader loader (\d+), LODFlickerFix (\d+), '
         r'unsafe shaders (\d+), local map res (\d+)', log)
@@ -326,6 +506,78 @@ def verify_render(log, extended, reverse_z):
     expected_maps = 512 if extended else 0
     if maps != expected_maps:
         raise SystemExit(f'Expected local map res {expected_maps}, saw {maps}')
+
+
+def verify_depth(log, extended, reverse_z):
+    verify_render_config(log, extended, reverse_z, extended)
+    rev = int(reverse_z)
+    rest = log.partition('autorun: load GPStart -> ran')[2]
+    shots = 'autorun: screenshot requested'
+    if f'depth: underwater=0 first_alpha=1 rev={rev} intz=1' not in log.partition('autorun: coc CallvilleBay')[0]:
+        raise SystemExit('Missing initial dry depth sample (enable FME_DEPTH_TRACE=1)')
+    segments = []
+    for command in ('coc CallvilleBay', 'imod 00053bcd', 'rimod 00053bcd',
+                    'player.setpos z 2920', 'player.setpos z 2370', 'player.setpos z 2920',
+                    'player.setpos z 2740'):
+        before, marker, rest = rest.partition(f'autorun: {command} -> ran')
+        if not marker:
+            raise SystemExit(f'Missing depth replay command {command}')
+        segments.append(before)
+    _, pier, focus, restored, surface, submerged, emerged = segments
+    samples = re.findall(r'depth: ISDOF rev=(\d) near=(\S+) far=(\S+) c2=(\S+)', focus)
+    if not samples or any(s.count(shots) != 1 for s in (pier, focus, restored, surface, submerged, emerged, rest)):
+        raise SystemExit('Missing ISDOF samples or shot during depth replay')
+    if 'GetPos: X >> 69800.00' not in surface or 'GetPos: Y >> 66950.00' not in surface:
+        raise SystemExit('Camera did not reach the lake')
+    for flag, near, far, values in samples:
+        n, f = float(near), float(far)
+        c2 = list(map(float, values.split(',')))
+        expected = [-1e8, n if rev else f, f - n if rev else n - f, n * f]
+        if (int(flag) != rev or not 0 < n < f or len(c2) != 4 or
+                not all(math.isclose(x, y, rel_tol=2e-5) for x, y in zip(c2, expected))):
+            raise SystemExit(f'Invalid ISDOF depth parameters {flag, n, f, c2}')
+    for scene, z in ((surface, 2920), (submerged, 2370), (emerged, 2920), (rest, 2740)):
+        if f'GetPos: Z >> {z}.00' not in scene:
+            raise SystemExit(f'Missing camera position sample at z={z}')
+    for scene, wet in ((submerged, 1), (emerged, 0)):
+        if f'depth: underwater={wet} first_alpha={1-wet} rev={rev} intz=1' not in scene:
+            raise SystemExit(f'Missing depth transition to underwater={wet}')
+    if 'T GetActiveMenuMode = 0\n' not in rest or f'script quit at frame {3400 if extended else 4520}' not in rest:
+        raise SystemExit('Failed to return to gameplay on the pier')
+    print(f'ISDOF samples={len(samples)} reverse_z={rev}, submerged and returned to the pier')
+
+
+def verify_flamer_recording(path):
+    """Catch the UBYTE4 white flare in the Extended Goodsprings Source replay."""
+    # The input script holds fire from frame 3150 to 3300. Sample the burst and
+    # its immediate tail. This deliberately tests gross clipping, not exact RGB.
+    stream = subprocess.check_output([
+        'ffmpeg', '-nostdin', '-loglevel', 'error', '-threads', '2', '-i', str(path),
+        '-vf', "select='between(n,3180,3320)*not(mod(n,10))',scale=160:90:flags=area",
+        '-frames:v', '15', '-fps_mode', 'passthrough', '-pix_fmt', 'rgb24', '-f', 'rawvideo', '-',
+    ])
+    pixels = 160 * 90
+    stride = pixels * 3
+    if len(stream) != 15 * stride:
+        raise SystemExit('Incomplete Flamer recording')
+    warm = white = 0
+    for offset in range(0, len(stream), stride):
+        frame = stream[offset:offset + stride]
+        colors = list(zip(frame[0::3], frame[1::3], frame[2::3]))
+        warm = max(warm, sum(r > 220 and g >= 90 and b < 150 and r - b > 70 for r, g, b in colors))
+        white = max(white, sum(min(rgb) > 245 for rgb in colors))
+    print(f'Flamer peak warm={warm} white={white} of {pixels} pixels')
+    if white > pixels // 10 or warm < pixels // 100:
+        raise SystemExit('Check the Flamer recording for clipping or a missing flame')
+
+
+def verify_render(log, extended, reverse_z, particles_expected=True, require_trace=False):
+    """Check the replay and shader trace. Inspect the recorded frames separately."""
+    particles_on = extended and particles_expected
+    verify_render_config(log, extended, reverse_z, particles_on)
+    verify_render_scenes(log, extended)
+    if 'GetActorValue: Health >>' not in log:
+        raise SystemExit('Missing health sample in exterior')
     loaded = sorted({name.lower() for name in re.findall(
         r'shader loader: loaded Data/Shaders/Loose/([^\s/]+)\s+\(\d+ bytes\)', log, re.I)})
     gdecal = [name for name in loaded if name.startswith('gdecal')]
@@ -335,41 +587,207 @@ def verify_render(log, extended, reverse_z):
     if extended and set(hdr) != {f'ishdrblendinshader{variant}.{stage}'
                                  for variant in ('', 'cin', 'cinam') for stage in ('vso', 'pso')}:
         raise SystemExit(f'Incomplete Extended HDR blend overrides {hdr}')
-    for name in loaded:
-        stem = name.rsplit('.', 1)[0]
-        if stem == 'isdof':
-            raise SystemExit(f'ISDOF loose shader should be deferred: {name}')
-        if name.startswith('nolight') and name.endswith('soft.pso'):
-            raise SystemExit(f'Dependent NOLIGHT*SOFT.pso loaded: {name}')
     if not extended and hdr:
         raise SystemExit(f'HDR blend override loaded in Base: {hdr}')
+    # Phase 5A: the native Depth Resolve, Vanilla Plus Terrain and Vanilla Plus Particles providers
+    # unlock their shaders in both conventions; Base keeps the particle provider off.
+    isdof = sorted(n for n in loaded if n.startswith('isdof'))
+    if isdof != ['isdof.pso', 'isdof.vso']:
+        raise SystemExit(f'Incomplete Depth Resolve shaders: {isdof}')
+    terrain = {n for n in loaded if n.startswith('sls2')}
+    expected_terrain = {
+        'sls2002.vso', 'sls2003.pso', 'sls2080.vso', 'sls2082.pso',
+        'sls2100.vso', *(f'sls{n}.pso' for n in range(2092, 2147, 2)),
+    }
+    missing_terrain = expected_terrain - terrain
+    if missing_terrain:
+        raise SystemExit(f'Missing terrain shaders: {sorted(missing_terrain)}')
+    if not reverse_z and terrain - expected_terrain:
+        raise SystemExit(f'Unexpected terrain shaders: {sorted(terrain - expected_terrain)}')
+    verify_particle_load_and_trace(log, loaded, extended, reverse_z, particles_expected, require_trace)
+    if not extended:
+        expected_loaded = 252 if reverse_z else 37
+    elif particles_expected:
+        expected_loaded = 268 if reverse_z else 73
+    else:
+        expected_loaded = 238 if reverse_z else 43
+    if len(loaded) != expected_loaded:
+        raise SystemExit(f'Expected {expected_loaded} loose shaders, saw {len(loaded)}')
     non_standalone = [name for name in loaded
                       if not (name.startswith('gdecal') or name.startswith('ishdrblendinshader'))]
-    if not reverse_z and non_standalone:
-        raise SystemExit(f'Non-standalone shaders loaded without Reverse-Z: {non_standalone[:5]}')
-    if reverse_z and not non_standalone:
-        raise SystemExit('No non-standalone shaders loaded with Reverse-Z')
+    allowed_forward = ('isdof', 'sls2') if not particles_on else ('isdof', 'sls2', 'nolight')
+    if not reverse_z and any(not n.startswith(allowed_forward) for n in non_standalone):
+        raise SystemExit(f'Unexpected non-standalone shaders loaded without Reverse-Z: {non_standalone[:5]}')
     print('Loaded loose shaders', len(loaded))
     print('GDECAL shaders', gdecal)
     print('ISHDRBLENDINSHADER shaders', hdr)
     print('Non-standalone shaders', len(non_standalone))
 
 
+def verify_lighting(log, extended, reverse_z, terrain, particles_expected=True):
+    """Validate a night exterior point-light replay and its bounded trace."""
+    if re.search(r'\[trap\]|\bTRAP (?:\(thread|at )|\bCRASH\b|\bR6025\b', log, re.I):
+        raise SystemExit('Runtime failure marker present in lighting log')
+    particles_on = extended and particles_expected
+    expected_phase5 = (f'DepthResolve=1, VanillaPlusTerrain={1 if terrain else 0}, '
+                       f'VanillaPlusParticles={1 if particles_on else 0}')
+    phase5 = re.findall(r'native phase5:\s*([^\r\n]*)', log)
+    if phase5 != [expected_phase5]:
+        raise SystemExit(f'Expected native phase5 {expected_phase5}, saw {phase5}')
+    profile = 'Viva New Vegas Extended' if extended else 'Viva New Vegas'
+    count = 43 if extended else 22
+    active = re.findall(r'\[modmgr\] game=FalloutNV profile=(.*?) mods=\d+ plugins=(\d+)', log)
+    if active != [(profile, str(count))]:
+        raise SystemExit(f'Expected {profile} with {count} plugins, saw {active}')
+    phase3 = re.search(
+        r'native phase3: shader loader (\d+), LODFlickerFix (\d+), '
+        r'unsafe shaders (\d+), local map res (\d+)', log)
+    if not phase3:
+        raise SystemExit('Missing native phase3 render configuration line')
+    loader, lod, unsafe, maps = (int(x) for x in phase3.groups())
+    if loader != 1 or lod != int(reverse_z) or unsafe != 0 or maps != (512 if extended else 0):
+        raise SystemExit(f'Unexpected phase3 config {phase3.groups()}')
+    if re.findall(r'\[scene-fx\] frame=.*?reverse_z=(\d+)', log) and \
+            set(re.findall(r'\[scene-fx\] frame=.*?reverse_z=(\d+)', log)) != {str(int(reverse_z))}:
+        raise SystemExit('SceneFX depth convention disagrees with LODFlickerFix')
+
+    rest = log.partition('autorun: load GPStart -> ran')[2]
+    if 'autorun: set gamehour to 22 -> ran' not in rest:
+        raise SystemExit('Missing night-time gamehour setting')
+    for command, expected in (
+        ('player.moveto 0010636F', (-67722, 3619, 8394)),
+        ('coc GoodspringsSource', (-63157, -16491, 6804)),
+    ):
+        if f'autorun: {command} -> ran' not in rest:
+            raise SystemExit(f'Missing lighting location {command}')
+        section = rest.partition(f'autorun: {command} -> ran')[2]
+        next_cmd = 'coc GoodspringsSource' if command.startswith('player.moveto') else 'player.getav health'
+        section = section.partition(f'autorun: {next_cmd} -> ran')[0]
+        if ' is not an Interior' not in section or 'T GetActiveMenuMode = 0\n' not in section:
+            raise SystemExit(f'Lighting scene after {command} was not exterior gameplay')
+        coords = dict(re.findall(r'GetPos: ([XYZ]) >> ([-.0-9]+)', section))
+        if any(k not in coords or abs(float(coords[k]) - v) > 256 for k, v in zip('XYZ', expected)):
+            raise SystemExit(f'Unexpected position after {command}: {coords}')
+    if rest.count('autorun: screenshot requested') != 6:
+        raise SystemExit('Incomplete lighting capture sequence')
+    if 'script quit at frame ' not in log:
+        raise SystemExit('Incomplete lighting replay')
+    placed = re.findall(r'autorun: player\.placeatme ([0-9A-Fa-f]+) .* -> ran', rest)
+    if len(placed) != 9 or any(x.upper() not in
+                               {'3D5B0', 'E89EA', 'E849C', '9213D', '76D9E'} for x in placed):
+        raise SystemExit(f'Missing spawned exterior LIGH scene lights: {placed}')
+
+    loaded = sorted({name.lower() for name in re.findall(
+        r'shader loader: loaded Data/Shaders/Loose/([^\s/]+)\s+\(\d+ bytes\)', log, re.I)})
+    expected_terrain = {
+        'sls2002.vso', 'sls2003.pso', 'sls2080.vso', 'sls2082.pso',
+        'sls2100.vso', *(f'sls{n}.pso' for n in range(2092, 2147, 2)),
+    }
+    terrain_names = {n for n in loaded if n.startswith('sls2')}
+    if terrain:
+        missing = expected_terrain - terrain_names
+        if missing:
+            raise SystemExit(f'Missing terrain shaders: {sorted(missing)}')
+        if not reverse_z and terrain_names - expected_terrain:
+            raise SystemExit(f'Unexpected terrain shaders: {sorted(terrain_names - expected_terrain)}')
+        if not extended:
+            expected_loaded = 252 if reverse_z else 37
+        elif particles_expected:
+            expected_loaded = 268 if reverse_z else 73
+        else:
+            expected_loaded = 238 if reverse_z else 43
+    else:
+        terrain_loaded = expected_terrain & set(loaded)
+        if terrain_loaded:
+            raise SystemExit(f'Terrain shaders loaded with VanillaPlusTerrain=0: {sorted(terrain_loaded)}')
+        if not extended:
+            expected_loaded = 219 if reverse_z else 4
+        elif particles_expected:
+            expected_loaded = 235 if reverse_z else 40
+        else:
+            expected_loaded = 205 if reverse_z else 10
+    if len(loaded) != expected_loaded:
+        raise SystemExit(f'Expected {expected_loaded} loose shaders, saw {len(loaded)}')
+    isdof = sorted(n for n in loaded if n.startswith('isdof'))
+    if isdof != ['isdof.pso', 'isdof.vso']:
+        raise SystemExit(f'Incomplete Depth Resolve shaders: {isdof}')
+    verify_particle_load_and_trace(log, loaded, extended, reverse_z, particles_expected)
+
+    vpt = re.findall(r'\[fme\] vpt: ([^\r\n]*)', log)
+    if not terrain:
+        if vpt:
+            raise SystemExit(f'Terrain disabled but vpt trace was emitted: {vpt[:3]}')
+    else:
+        addpass = [line for line in vpt if line.startswith('addpass ')]
+        native = [line for line in vpt if line.startswith('update path=native ')]
+        if len(addpass) < 2 or len(native) < 2:
+            raise SystemExit(f'Missing terrain lighting trace: addpass={addpass[:2]} native={native[:2]}')
+        for line in addpass:
+            for key in ('pass=', 'eligible=', 'selected=', 'uploaded=', 'points='):
+                if key not in line:
+                    raise SystemExit(f'AddPass trace missing {key}: {line}')
+        max_points = 0
+        max_lights = 0
+        for line in native:
+            m = re.search(r'pass=(\d+)', line)
+            if not m or not 503 <= int(m.group(1)) <= 558:
+                raise SystemExit(f'Native lighting on non-landscape pass: {line}')
+            for key in ('eligible=', 'selected=', 'uploaded=', 'points=', 'regs2=', 'regs7=',
+                        'colors=', 'positions=', 'count=', 'max_points=', 'max_lights='):
+                if key not in line:
+                    raise SystemExit(f'Native trace missing {key}: {line}')
+            max_points = max(max_points, int(re.search(r'max_points=(\d+)', line).group(1)))
+            max_lights = max(max_lights, int(re.search(r'max_lights=(\d+)', line).group(1)))
+            point_count = int(re.search(r'\bpoints=(\d+)', line).group(1))
+            if point_count > 24:
+                raise SystemExit(f'Native pointlight count exceeds 24: {line}')
+        if max_points < 4 or max_lights < 5:
+            raise SystemExit(f'Live scene did not exercise >3 point lights: max_points={max_points} '
+                             f'max_lights={max_lights}')
+        if not any('path=original pass=560' in line for line in vpt):
+            raise SystemExit('LOD blend pass 560 did not fall back to the original UpdateLights')
+        print('Lighting trace', len(addpass), 'AddPass', len(native), 'native updates;',
+              'max_points', max_points, 'max_lights', max_lights)
+
+
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('mode', choices=('prepare', 'verify', 'verify-roundtrip', 'verify-vats', 'verify-combat', 'verify-clip', 'verify-render'))
+    parser.add_argument('mode', choices=('prepare', 'verify', 'verify-roundtrip', 'verify-vats',
+                                         'verify-combat', 'verify-clip', 'verify-render',
+                                         'verify-lighting', 'verify-depth'))
     parser.add_argument('path', type=Path)
     parser.add_argument('--extended', action='store_true', help='check the Extended profile')
     parser.add_argument('--reverse-z', action='store_true', help='check the Reverse-Z policy')
+    parser.add_argument('--no-terrain', action='store_true',
+                        help='check the VanillaPlusTerrain=0 lighting replay')
+    parser.add_argument('--particles-off', action='store_true',
+                        help='check a render/lighting replay with VanillaPlusParticles=0')
+    parser.add_argument('--require-particle-trace', action='store_true',
+                        help='require depth binding, shader swap and vertex packing on Extended')
+    parser.add_argument('--recording', type=Path, help='check the Extended Flamer burst using ffmpeg')
+    parser.add_argument('--mtld3d-log', type=Path, help='also require a RESZ transfer in the driver log')
     args = parser.parse_args()
+    if args.recording and (args.mode != 'verify-render' or not args.extended):
+        parser.error('--recording needs verify-render --extended')
+    if args.require_particle_trace and (args.mode != 'verify-render' or not args.extended or args.particles_off):
+        parser.error('--require-particle-trace needs verify-render --extended with particles enabled')
     if args.mode == 'prepare':
         args.path.mkdir(parents=True, exist_ok=True)
         for name, lines in [('setup', setup()), ('exercise', exercise()), ('roundtrip', roundtrip()),
                             ('vats', vats()), ('combat', combat()), ('render-base', render(False)),
-                            ('render-extended', render(True))]:
+                            ('render-extended', render(True)),
+                            ('lighting-base', lighting(False)), ('lighting-extended', lighting(True))]:
             (args.path / name).write_text('\n'.join(lines))
+        for profile, extended in [('base', False), ('extended', True)]:
+            (args.path / f'depth-{profile}').write_text('\n'.join(depth_replay(extended)) + '\n')
+            (args.path / f'depth-{profile}-inputs').write_text(f'{3400 if extended else 4520} quit\n')
         (args.path / 'inputs').write_text(INPUTS)
         (args.path / 'vats-inputs').write_text(VATS_INPUTS)
+        (args.path / 'roundtrip-inputs').write_text('2700 quit\n')
+        (args.path / 'render-base-inputs').write_text(render_inputs(False))
+        (args.path / 'render-extended-inputs').write_text(render_inputs(True))
+        (args.path / 'lighting-base-inputs').write_text(lighting_inputs(False))
+        (args.path / 'lighting-extended-inputs').write_text(lighting_inputs(True))
         (args.path / 'combat-inputs').write_text(COMBAT_INPUTS)
         script = args.path / 'clip.txt'
         script.write_text(CLIP_SCRIPT)
@@ -383,7 +801,22 @@ if __name__ == '__main__':
         verify_vats(args.path.read_text(errors='replace'))
     elif args.mode == 'verify-roundtrip':
         verify_roundtrip(args.path.read_text(errors='replace'))
-    elif args.mode == 'verify-render':
-        verify_render(args.path.read_text(errors='replace'), args.extended, args.reverse_z)
+    elif args.mode in ('verify-lighting', 'verify-render', 'verify-depth'):
+        log = args.path.read_text(errors='replace')
+        if args.mode == 'verify-lighting':
+            verify_lighting(log, args.extended, args.reverse_z, not args.no_terrain, not args.particles_off)
+        elif args.mode == 'verify-depth':
+            verify_depth(log, args.extended, args.reverse_z)
+        else:
+            verify_render(log, args.extended, args.reverse_z, not args.particles_off, args.require_particle_trace)
+            if args.recording:
+                verify_flamer_recording(args.recording)
+        if args.mtld3d_log:
+            driver = args.mtld3d_log.read_text(errors='replace')
+            transfer = re.search(r'RESZ resolve: (?:resolving|copying) the bound .*?depth attachment '
+                                 r'\(\d+x\d+\) into the stage-0 texture', driver)
+            if not transfer:
+                raise SystemExit('No RESZ depth transfer found in the mtld3d log')
+            print(transfer.group())
     else:
         verify(args.path.read_text(errors='replace'))

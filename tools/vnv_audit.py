@@ -236,17 +236,32 @@ def check_render_profile(binary, work, slug, enabled, mods, z, sources):
         materialize(z, row, sources, dest)
         if key.startswith('shaders/'):
             shaders[dest.name] = mod
-    expected = {name for name, mod in shaders.items()
-                if mod in ('Blood Decal Flashing Fix', 'Vanilla Plus Tonemapper')}
+    standalone = {name for name, mod in shaders.items()
+                  if mod in ('Blood Decal Flashing Fix', 'Vanilla Plus Tonemapper')}
+    depth = {name for name, mod in shaders.items() if mod == 'Depth Resolve - NVSE'}
+    terrain = {name for name, mod in shaders.items() if mod == 'Vanilla Plus Terrain'}
+    particles = {name for name, mod in shaders.items() if mod == 'Vanilla Plus Particles'}
+    expected = standalone | depth | terrain | particles
     lod = {name for name, mod in shaders.items() if mod == 'LOD Flicker Fix - NVSE'}
-    if (len(shaders), len(expected), len(lod)) != {'base': (276, 2, 239), 'extended': (292, 8, 219)}[slug]:
+    if (len(shaders), len(expected), len(particles), len(lod)) != {
+            'base': (276, 37, 0, 239), 'extended': (292, 73, 30, 219)}[slug]:
         raise ValueError(f'{slug} shader inventory differs from VNV 11.8.26')
     config = data / 'Config' / 'MacBethVNV.ini'
     config.parent.mkdir(exist_ok=True)
-    for mode, toggle, wanted in [('default', '', expected), ('reverse-z', 'LODFlickerFix', expected | lod),
-                                 ('diagnostic', 'AllowUnsafeLooseShaders', set(shaders))]:
-        if toggle:
-            config.write_text(f'[Fixes]\n{toggle}=1\n')
+    # Compare actual filenames for each provider independently. Particle soft shaders need both
+    # their staged pack and the native Depth Resolve texture provider.
+    for mode, settings, wanted in [
+        ('default', '', expected),
+        ('no-depth', 'DepthResolve=0', standalone | terrain),
+        ('no-terrain', 'VanillaPlusTerrain=0', standalone | depth | particles),
+        ('particles-disabled', 'VanillaPlusParticles=0', standalone | depth | terrain),
+        ('particles-requested-no-depth', 'DepthResolve=0\nVanillaPlusParticles=1',
+         standalone | terrain),
+        ('reverse-z', 'LODFlickerFix=1', expected | lod),
+        ('diagnostic', 'AllowUnsafeLooseShaders=1', set(shaders)),
+    ]:
+        if settings:
+            config.write_text(f'[Fixes]\n{settings}\n')
         result = subprocess.check_output([binary, '--render', root], text=True).splitlines()
         loaded = {line[7:] for line in result if line.startswith('loaded ')}
         if (loaded != wanted or f'skipped {len(shaders) - len(wanted)}' not in result or

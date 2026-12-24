@@ -1,5 +1,8 @@
 # Viva New Vegas compatibility audit
 
+For current rendering coverage and remaining work, see [Phase 5A](#phase-5a).
+Earlier sections record the behavior of the builds tested at the time.
+
 ## Extended profile before the Base runtime changes, 2026-12-18
 
 The active Viva New Vegas Extended profile has 101 enabled mods and 42 plugins including the game and DLC. The manager's scanner now reports 25 Vanilla, 17 Ready, zero Partial and zero Not yet. Its verdict rules are unchanged. The package snapshot below records an earlier, different installation.
@@ -238,7 +241,7 @@ The last two rows are a source review by mod. One implemented behavior qualifies
 * **Seven more Base mods** have partial equivalents. FME implements commands and runtime behavior for JIP LN, JohnnyGuitar, ShowOff and kNVSE, selected Stewie switches, and itr message quick-close. The landscape specular fix covers one part of LOD Fixes and Improvements.
 * **Extended adds MCM** through the imported ESP, UI and configuration files plus FME commands. The earlier run loaded eight mod menus. Per-menu editing and persistence still need validation.
 * **Eleven Base mods need dedicated review or implementation.** Engine and utilities include hNVSE, Engine Optimizations, Console Paste and Cell Offset Generator. Rendering and gameplay include Shader Loader, Depth Resolve, LOD Flicker Fix, Vanilla Plus Terrain, Climate Control, Viewmodel Shading Fix and Third Person Aim Fix.
-* **Eight further Extended mods need dedicated review or implementation.** They are High Res Local Maps, High Resolution Screens (HDPipboy), Better Caravan, Vanilla Plus Particles, MoonlightNVSE, High Resolution Water Fog, DiaMoveNVSE Patched and Cloud Upgrade.
+* **Seven further Extended mods still need dedicated review or implementation.** They are High Res Local Maps, High Resolution Screens (HDPipboy), Better Caravan, MoonlightNVSE, High Resolution Water Fog, DiaMoveNVSE Patched and Cloud Upgrade. Vanilla Plus Particles was completed in Phase 5A below.
 
 ### Data and settings missed by a plugin scan
 
@@ -302,7 +305,7 @@ FME now consumes the native plugin configurations and loose shaders staged by Ph
 | Phase 3 native INI loading (`jip_nvse.ini`, `JohnnyGuitar.ini`, `HighResLocalMaps.ini`, `FART.ini`, `uio/settings.ini`, `itr-nvse.ini`, companion INIs) | Done (uncommitted) | Covered by `test_vnv_phase3_configs_and_shaders()`; pending runtime smoke test after rebuild. |
 | Phase 3 loose shader loader (`0x00b7fac0`) + CTAB compatibility filter | Verified in the FME bridge | Standalone overrides load by default. The original lookup handles deferred names. Visual verification is pending. |
 | Native `LODFlickerFix` Reverse-Z hooks | Implemented, gated off | Enable via `Data/Config/MacBethVNV.ini` `[Fixes] LODFlickerFix=1` for visual validation. |
-| Companion-DLL shader constants (`DepthResolve`, `VanillaPlusTerrain`, `VanillaPlusParticles`) & remaining companion DLLs (`MoonlightNVSE`, `CloudUpgrade`, `BetterCaravan`, `DiaMoveNVSE`, `HDPipboy`, `HighResWaterFog`, `ViewmodelShadingFix`, `ClimateControl`, `ConsolePaste`) | Pending | INIs are parsed where present; engine/rendering behavior still needs dedicated implementation or verification. (`hNVSE`, `ThirdPersonAimFix`, and `EngineOptimizations` resolved in Phase 4 below.) |
+| Companion-DLL shader constants (`DepthResolve`, `VanillaPlusTerrain`, `VanillaPlusParticles`) & remaining companion DLLs (`MoonlightNVSE`, `CloudUpgrade`, `BetterCaravan`, `DiaMoveNVSE`, `HDPipboy`, `HighResWaterFog`, `ViewmodelShadingFix`, `ClimateControl`, `ConsolePaste`) | Constants and particles implemented in Phase 5A | Depth Resolve, Vanilla Plus Terrain and Vanilla Plus Particles have native providers in Phase 5A below. The remaining companion DLLs still need dedicated implementation or verification (`hNVSE`, `ThirdPersonAimFix`, and `EngineOptimizations` resolved in Phase 4 below). |
 
 Verification:
 
@@ -540,3 +543,324 @@ implemented; `bPartialReloads` is documented as blocked below.**
   | --- | --- | --- | --- | --- |
   | Base | rounds 240 → 234, casings 0 → 1 | 2 rounds, 2 casings, clock 5.51214075 → 5.51674414 | `[(0, 0), (1059, 2), (1056, 2), (0, 0)]` | `GPCombat` caps/stage/weapon/HUD restored |
   | Extended | rounds 240 → 234, casings 0 → 0 | 2 rounds, 2 casings, clock 5.51542425 → 5.52002716 | `[(0, 0), (1059, 2), (1056, 2), (0, 0)]` | `GPCombat` caps/stage/weapon/HUD restored |
+
+<a id="phase-5a"></a>
+
+### Phase 5A — Depth Resolve, Vanilla Plus Terrain and Vanilla Plus Particles, 2026-12-23
+
+Continue Phase 5A. The Phase 4 gameplay matrix is a useful regression baseline. Its remaining
+Stewie switches and TTW cases are still open. The first Phase 5A handoff describes the earlier
+368-hook build. Its four successful shader checks did not establish outdoor coverage. In these
+copies, `GPStart` loads inside the saloon.
+
+* **Depth Resolve 1.3.1.** The native RESZ path owns a reference to an INTZ texture, supplies
+  ISDOF c2 for both projection conventions and detaches its own texture from DoF slot 4 before
+  borrowed textures return to the pool. The getter accounts for the guest return address.
+  Skip obsolete depth geometry and aiming blur. Move the first alpha group after the first
+  depth snapshot, retain the engine's refraction copy and water batches, then take the second
+  snapshot before releasing the water target. The engine still draws the second alpha group.
+  The resolve reads POINTSIZE and binds the texture before disabling writes. A failed point
+  draw restores the render states and skips the RESZ token.
+* **Vanilla Plus Terrain 1.0.1.** LandSpec, LandHeight, LandLODSpec, standard fog, EyePosition and
+  the 24-pointlight terrain pass extension are implemented. The earlier 372-hook build wired
+  the constants and kept PointlightCount at zero; the final build replaces AddPass_Landscape
+  and the landscape UpdateLights call. Results are below.
+* **Vanilla Plus Particles 1.0.3.** Native particle support covers the wider vertex layouts,
+  packing, lock scaling, soft pixel shaders, depth stage binding and size/depth constants. The
+  engine's `GetDecl_Particles` (`0xE69790`) and `GetDecl_ParticlesSubTexture` (`0xE696A0`) now
+  declare the extra TEXCOORD1 float2/float1 at offset 36 and cache the declarations in the
+  renderer at `+0x284`/`+0x280`. `PackPoints` (`0xE6AB40`, stride 44), `PackPointsSubTexture`
+  (`0xE69EA0`, stride 40) and `PackParticleStrips` (`0xE6D3A0`) reproduce the reference camera
+  axes, color conversion, rotation, white fallback, texcoord/index and strip topology. Four
+  stride immediate patches (`0xE704DB`, `0xE70580`, `0xE708BA`, `0xE708FB`) replace the
+  engine's 36/40 stride constants; the three `LockVBParticles` call sites
+  (`0xE7052D`, `0xE705D0`, `0xE709F3`) scale lock sizes `40→44` with texture indices and
+  `36→40` without them on the same thread-local declaration state.
+* **Soft particle shaders and constants.** `BSShaderNoLighting::LoadShaders` call sites
+  (`0xBC8D33`, `0xBC9A06`) load `NOLIGHTTEXSOFT.pso`, `NOLIGHTVCONLYSOFT.pso`,
+  `NOLIGHTTEXVCSOFT.pso`, `NOLIGHTTEXVCPMASOFT.pso` and `NOLIGHTMATSOFT.pso` through the loose
+  shader loader, create `NiD3DPixelShader` objects through the device
+  `CreatePixelShader`/`SetShaderHandle`/`SetName` path with one reference, and release replaced
+  wrappers via `DeleteThis`. The two `LoadStagesAndPasses` paths (`0xBC8D3B`, `0xBC9A0D`)
+  append twenty-two `NiD3DTextureStage` objects per pass (stage index `m_uiCurrentStage`,
+  `CLAMP_S_CLAMP_T`, `D3DTEXF_POINT`). `SetupTextures` (`0xBC8D40`, pass types `66..87`)
+  binds the Depth Resolve INTZ texture to the pass's last stage with nearest filtering and
+  configures the stage. `UpdateConstants` (`0xBC9A50`) selects the matching soft shader when
+  the pass is soft (shader property `BSSP_UNK9` bit 62 or particle pass types `82..87`) and
+  alpha blending is enabled, uploads geometry radius to vertex c41, `(soft scale, 0,
+  1/width, 1/height)` to pixel c8, and `DepthConstants` to pixel c9 using Reverse-Z
+  `(near, far, far-near, near*far)` or Forward-Z `(far, near, near-far, near*far)` for
+  `viewZ = w / (depth*z + x)`. `VPSoftScale` `NiFloatExtraData` overrides the 0.25 default.
+  `PostRenderSetup` (`0xBC8D90`) restores the matching base pixel shader handle after a pass.
+  The particle provider is gated on `ShaderLoader`, its staged `NOLIGHTTEXSOFT.pso`/
+  `NOLIGHT000.vso` pack and native `DepthResolve`; `[Fixes] VanillaPlusParticles=0/1` controls
+  it, while Base has no soft pack and stays off. Offline traces stay silent unless
+  `FME_VPP_TRACE=1`; the bounded 256-line deduplicated trace reports declarations, packing,
+  shader loads, stage creation, stage setup, lock scaling and update constants.
+* **Shader policy.** With the loader enabled and the corresponding loose assets present,
+  `[Fixes]` accepts `DepthResolve=0`, `VanillaPlusTerrain=0` and `VanillaPlusParticles=0/1`
+  independently. The CTAB scan checks each unmet dependency, even after a satisfied one.
+  `AllowUnsafeLooseShaders=0` remains required for normal gameplay.
+
+`uv run tools/vnv_audit.py --check-render` verified 153/153 sources and compared the filenames
+in each case against the VNV 11.8.26 manifest. The diagnostic column bypasses safety checks;
+the explicit `VanillaPlusParticles=1` case with `DepthResolve=0` stays at the Depth-off counts
+because particle soft shaders require the native depth texture provider.
+
+| Manifest | Default | Depth off | Terrain off | Particles off | Reverse-Z | Diagnostic |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Base (276 shaders) | 37 | 35 | 4 | 37 | 276 | 276 |
+| Extended (292 shaders) | 73 | 41 | 40 | 43 | 292 | 292 |
+
+**Replay procedure.** Use disposable game, home, profile and save copies with `GPStart`.
+Run `python3 tests/vnv_gameplay.py prepare <dir>`. Pair `FME_AUTORUN_FILE=<dir>/render-<profile>`
+with `FNV_INPUT_SCRIPT=<dir>/render-<profile>-inputs`, using `base` or `extended`. Set
+`FME_AUTORUN_FRAME=600`, `FME_SHADER_TRACE=1`, `RUST_LOG=info`, `FNV_MTLD3D_LOG_DIR=<run>`
+and `FNV_RECORD=<run>/rec.mov`. Run both values of `LODFlickerFix` with `ShaderLoader=1`.
+These Extended tests enable the four rendering mods in the disposable copy and override
+`HighResLocalMaps=512` for comparison with earlier runs.
+
+Run `python3 tests/vnv_gameplay.py verify-render <run>/fnv.log --mtld3d-log <run>/FalloutNewVegas-*.log`
+with `--extended` and/or `--reverse-z` as appropriate. The verifier checks actual plugin scans,
+the three native flags, shader names and counts, scene depth convention, player positions,
+interior state, menus, seven shot requests, Flamer equipment and fuel use, and scripted exit.
+The driver log adds evidence of a RESZ transfer. Inspect the recording separately. The headless
+shot requests alone do not produce evidence of the rendered image.
+
+**Live results.** The GOG input in `build/vnv-review/all.jsonl` emitted 86,062 functions,
+six unchanged skips and 372 hook sites. The build reused 378 objects and compiled 74.
+The final app is in the `fixed/` subdirectory. Logs and recordings are under `build/vnv5-review/` (ignored by Git).
+The table shows the post-VATS-fix replays. These are the unique loose overrides requested at runtime, which can be a subset of
+the manifest's eligible shaders.
+
+| Replay directory | Mods / plugins | Loose shaders loaded | Flamer fuel | Driver |
+| --- | ---: | ---: | ---: | --- |
+| `validated-base-0` | 46 / 22 | 37 | 200 → 182 | RESZ 4× |
+| `validated-base-1` | 46 / 22 | 252 | 200 → 182 | RESZ 4× |
+| `validated-extended-0` | 107 / 43 | 43 | 200 → 177 | RESZ 4× |
+| `validated-extended-1` | 107 / 43 | 238 | 200 → 177 | RESZ 4× |
+
+All four game processes and verifiers exited successfully. Each driver reported a transfer
+from the 1088×612 multisampled depth attachment to the stage-0 texture. No trap or
+`FD000021` was found. Eight sampled frames per recording show the Goodsprings exterior,
+Callville Bay water and pier, Goodsprings Source rocks and Flamer burst, then the saloon.
+One Goodsprings angle can face a wall. There was no obvious missing terrain, water or
+Flamer effect in the samples. These views do not measure per-pixel depth accuracy,
+prove soft-particle blending or exercise the underwater camera. The earlier indoor-only
+replay now fails verification, as do test log mutations for a wrong position, unchanged
+fuel, missing terrain shader, disabled provider and trap.
+
+**VATS regression and fix.** The first 372-hook app (`final-*` directories) passed the outdoor checks but both VATS
+runs aborted with MSVC `R6025` on entering menu 1056. The return address `0xC03CD5` follows
+the image-space code's virtual height call. The base NiTexture table at `0x109B944` points
+both dimension slots at the pure-call handler. The INTZ wrapper now has a private copy of the
+41 slots. Slots 37 and 38 use the engine's width and height accessors at `0xA5F940` and
+`0xA5F970`, reading the bound renderer data. Their optional fallback pointers remain null.
+No global vtable or shader bypass is needed.
+
+The bridge test checks the private table, the other 39 entries, the two depth passes and the
+error paths. The VATS verifier diagnoses the runtime error explicitly. The corrected app in
+`build/vnv5-review/fixed/` reused 451 objects and rebuilt one. Both `fix-base-vats` and
+`fix-extended-vats` ran to frame 3250 with depth, terrain and Reverse-Z enabled. The menu
+and mode sequence in both was `(0,0) → (1059,2) → (1056,2) → (0,0)`.
+
+**Regression checks.** Both disposable profiles passed combat (240 → 234 rounds), partial
+clip (two rounds and two casings), VATS and the `GPCombat` reload (caps, quest stage, weapon
+and HUD). Combat and clip ran on the first 372-hook build. VATS and reload ran on the corrected
+build. All eight passing logs have Reverse-Z, Depth Resolve and Terrain on, unsafe shaders and
+Vanilla Plus Particles off, and no trap, `R6025` or `FD000021`. Keep the failed `game-*-vats`
+logs distinct from the successful `fix-*-vats` replays.
+
+The two translations produced identical generated trees. The bridge, hook emission, tick
+fix, heap diagnostics, mod list I/O (200 checks), FNV host compilation (70 sources) and both
+Git whitespace checks passed. A fresh post-fix manifest audit reproduced the table above.
+
+**Terrain lighting completion (2026-12-23).**
+
+* **Pass generation.** The seven `BSShaderPPLightingProperty::AddPasses` vtable entries route
+  through `0xBDF790` to capture the camera world translation (`NiCamera::m_kWorld.m_Translate`)
+  and radius 70 in the camera bound. `AddPass_Landscape` (`0xBDF3E0`, `ret 0x1c`, hook
+  advances `R_esp += 0x20`) is replaced for valid landscape arguments. It calls `ResortLights`
+  (`0xB70390`), walks the active light iterator (`0xB70600`/`0xB70700`) up to 24 lit, in-bound
+  point lights (`0xC382B0`), clamps the runtime landscape pass count to 0..6 and emits pass
+  numbers 503–558 with the canopy and >6/>12-light offsets. The engine's landscape texture
+  loaders read index 0 plus a 1..6 loop, so the reference's 7 clamp could emit 561–566 and
+  collide with unrelated engine passes; this implementation never emits a landscape pass above
+  558. The separate LOD blend pass 560 follows its own flag and is added afterward. Non-empty passes call `RenderPass::SetLights`
+  (`0xBA8C50`) with the selected scene lights; empty passes create the original empty pass.
+  LOD blend pass 560 follows the reference flag/pass-number rules, including the
+  `*apusPassCount` increment when no pass is added. Invalid arguments return 0 so the original
+  engine function runs.
+* **Lighting update.** The `ShadowLightShader::UpdateLights` call at `0xB7DBAC` (`0xB78A90`,
+  `ret 0x54`) is intercepted for pass types 503–558. The native path transforms up to 24
+  point/directional lights through the stack matrix, applies radius/scale, dimmer, fade, LOD
+  dimmer, HDR/non-HDR capping, forced darkness, exterior sunlight dimmer and magic night-eye
+  ambient, then fills `PointlightColors` c39–c62, `PointlightPositions` c63–c86 and
+  `PointlightCount` c88. Sun/directional constants c27 keep the engine's single-sun behavior.
+  `PointlightColors` registration is enabled with `pix2`; `PointlightPositions` is enabled
+  when `(pix2 || pix7)` because the SLS2 terrain shaders use PointLightPosition without the
+  engine's PSLightPosition entry 7. Non-landscape passes (including the LOD pass 560),
+  initialization and reinitialization clear the 24-slot state and disable the two array
+  entries, then fall back to the original `0xB78A90` call. Pointer/size, finite-value,
+  positive-scale and stale-state guards prevent writes outside the allocated 24-entry buffers.
+* **Gate and trace.** All terrain hooks are gated by `fme_vp_terrain` and all particle hooks
+  by `fme_vp_particles`. `ShaderLoader=0` forces all native providers off;
+  `AllowUnsafeLooseShaders=0` remains required for normal gameplay and non-VNV/vanilla
+  fallback behavior is unchanged. `FME_VPT_TRACE=1` enables an opt-in 256-line trace with
+  signature deduplication covering pass type, eligible/selected/uploaded counts, registers,
+  maximum simultaneous point lights and native vs original path; when unset no trace is
+  emitted.
+
+**Deterministic and live coverage.** `tests/fme_vnv_test.c` adds fifteen Phase 5A suites
+(six depth/terrain suites plus nine particle suites for declarations/stride, point packing,
+lock scaling, strip packing, soft shader load/reload/release, stage creation, texture setup,
+post-render restore and update constants), run by `tests/fme_compat_bridge_test.py`. The
+terrain tests cover pass counts 0/1/3/4/6/7/12/13/24/27, canopy and pass-count/LOD-560
+semantics, bounds/sorting/eligibility, invalid light records, null/NaN/zero-scale pointers,
+full-matrix transforms and radius/scale, HDR/forced darkness, directional last-wins, magic
+ambient, register enable combinations, 24→0/3 stale-state clearing, 502/559/560 fallback,
+503/558 boundaries, reinitialize reset, guard bytes, and bounded/deduplicated/opt-in trace.
+The particle tests cover D3D vertex elements and declaration caching/failure, the 44/40-byte
+vertex layouts, colors, rotations, UVs, strip indices and sentinel bytes, 40→44/36→40 lock
+sizes, five soft shader objects with reload/release/driver-failure paths, 22-stage creation
+and property calls, pass-type/last-stage/depth-texture/filter selection, base-shader restore
+on post-render setup, both depth conventions and all missing-renderer/device/geometry/camera/
+screen/extra-data paths, plus bounded/deduplicated/opt-in `FME_VPP_TRACE`. `tests/vnv_gameplay.py`
+adds the night exterior `lighting()` replay (`gamehour 22`, 9 spawned `LIGH` scene lights,
+6 shot requests), `verify-lighting`, particle shader/trace verification and the
+`--particles-off` check; `tools/vnv_audit.py` checks the independent DepthResolve,
+VanillaPlusTerrain, particle-default and particle-disabled shader cases.
+
+The revised translation emits 86,062 functions, 6 unchanged skips and 375 hook sites; the
+final app is in `build/vnv5-terrain/app/Fallout New Vegas.app`.
+
+| Run (`build/vnv5-terrain/`) | Profile | Depth convention | Terrain | Loose shaders | `verify-lighting` |
+| --- | --- | --- | ---: | ---: | --- |
+| `light-base-0-on` | Base | Forward-Z | 1 | 37 | pass |
+| `light-base-0-off` | Base | Forward-Z | 0 | 4 | pass |
+| `light-base-1-on` | Base | Reverse-Z | 1 | 252 | pass |
+| `light-base-1-off` | Base | Reverse-Z | 0 | 219 | pass |
+| `light-extended-0-on` | Extended | Forward-Z | 1 | 43 | pass |
+| `light-extended-0-off` | Extended | Forward-Z | 0 | 10 | pass |
+| `light-extended-1-on` | Extended | Reverse-Z | 1 | 238 | pass |
+| `light-extended-1-off` | Extended | Reverse-Z | 0 | 205 | pass |
+
+All eight runs exited normally with no trap, `R6025` or `FD000021`; each driver log had a
+RESZ transfer from the 1088×612 depth attachment. All eight logs verified with
+`verify-lighting` (including `--extended`, `--reverse-z` or `--no-terrain` as applicable).
+Each Terrain=1 replay showed 22 AddPass trace entries, 41 native lighting updates,
+`max_points=6 max_lights=7`, colors/positions register counts matching the uploaded 6
+point lights, both sun registers set, and `path=original pass=560` fallback for the LOD blend
+pass. Each Terrain=0 replay loaded no `SLS2` shaders and emitted no `vpt` trace.
+
+The 1280×720 night recordings were compared with `ffmpeg` at steady frames matched before and
+after spawning scene lights (frames near camera/scene transitions were excluded because the
+recordings can differ by a frame or two around a transition). Difference metrics are mean
+absolute per-channel byte delta over all 921,600 pixels and percentage of pixels with RGB
+delta sum >12:
+
+| Profile / convention | Pre-spawn frames | Pre-spawn mean / changed | Post-spawn frames | Post-spawn mean / changed |
+| --- | --- | --- | --- | --- |
+| Base Forward-Z | 3100–3400 | 1.23–1.47 / 2.5–4.4% | 3700–3800 | 13.52–14.12 / 65.2–65.6% |
+| Base Reverse-Z | 3100–3400 | 1.13–1.36 / 1.8–3.1% | 3700–3800 | 14.49–15.48 / 65.6–67.9% |
+| Extended Forward-Z | 2300 | 1.25 / 1.8% | 2700–3300 | 8.69–10.21 / 58.0–60.5% |
+| Extended Reverse-Z | 2300 | 1.57 / 3.3% | 2700–3300 | 14.68–15.53 / 70.8–74.0% |
+
+Sampled Goodsprings Source frames show warm point-light pools across the rocky terrain with
+Terrain=1 and visibly less/absent illumination with Terrain=0 (for example Base Forward-Z
+frames 3600 and 3700, peak channel deltas 103 and 211). Peak deltas in the post-spawn table
+ranged from 201 to 251. No missing terrain, menu blockage, trap or visual corruption was
+observed in the sampled frames.
+
+**Final regression checks (2026-12-23).** The standard render matrix re-ran the updated
+three-exterior + saloon replay on the final 375-hook build with Terrain on:
+Base Forward-Z 37 loose shaders, Base Reverse-Z 252, Extended Forward-Z 43, Extended
+Reverse-Z 238. All four passed `verify-render` with a RESZ 4× transfer, Flamer fuel
+200→182/179 (Base) and 200→161/175 (Extended), and no trap markers. The bridge test
+(including the six Phase 5A deterministic suites), emit-hooks test, tickfix discovery test,
+heap diagnostics test, modlist I/O test (200 checks), FNV host compilation (70 sources),
+`uv run tools/vnv_audit.py --check-render` (153/153 sources, both profiles and all six
+provider cases) and both `git diff --check` whitespace checks passed.
+
+**Final particle validation and depth replays, 2026-12-23**
+
+The 394-hook build contains 86,063 emitted functions, including the secondary
+`g_bc8d40` entry for SetupTextures. The normal FNV installer passes the checked-in
+`symbols/fnv/extra_entries.json`, which already includes this entry. The smaller
+development translation used the single relevant pair documented in the handoff.
+
+The first trace with depth bound still produced an overexposed, speckled Flamer.
+Both particle declarations at byte offset 24 now use D3DDECLTYPE_D3DCOLOR (4,
+normalized BGRA). The old type UBYTE4 (5) fed raw bytes to the shader. The previous
+unit test had encoded the same wrong value. The soft shader is selected only after
+checking that the last stage holds this pass's INTZ texture and that the c41, c8
+and c9 uploads succeeded. The bridge tests cover stale depth, oversized stage counts
+and a failed upload at each register.
+
+Use `FME_VPP_TRACE=1` and `verify-render --extended --require-particle-trace` for
+positive Extended runs. It requires the shader loads, 22 stages, a nonempty lock and
+vertex pack, and a real soft shader swap on a pass with prior depth setup. The old
+zero-setup run would fail. Use `--particles-off` for controls. The optional
+`--recording <rec.mov>` check samples 15 frames (3180–3320) from the Extended
+Flamer replay at 160×90. It flags a missing warm burst or excessive white clipping.
+This is a scene-specific regression check, not a per-pixel comparison with Windows.
+
+| Extended replay | Loaded loose shaders | Peak warm pixels | Peak near-white pixels | Result |
+| --- | ---: | ---: | ---: | --- |
+| Reverse-Z before color fix | 268 | 694 | 3358 | Rejected |
+| Forward-Z, particles on | 73 | 905 | 0 | Pass |
+| Reverse-Z, particles on | 268 | 1056 | 2 | Pass |
+| Forward-Z, particles off | 43 | 1261 | 4 | Pass |
+| Reverse-Z, particles off | 238 | 1191 | 2 | Pass |
+
+Each corrected particle replay recorded 11 setup signatures, five updates, two lock
+formats and three packing paths. The selected shaders rendered a yellow-orange flame
+against the rocks. Both depth conventions passed the strict trace and driver checks.
+The opt-out recordings came from the preceding build with the particle path inactive.
+The manifest check verified 153/153 sources. Extended accepts 73/292 by default and
+292/292 under Reverse-Z. The 30 additional shaders are eligible with the provider.
+The Base manifest lacks the soft pack and remains at 37/276 and 276/276 respectively.
+
+An earlier Extended Forward-Z process trapped during the move to Goodsprings
+(`0xA5DC23`, stack return `0xC4EF05`, invalid indirect call). It overlapped with a
+second game process. The isolated replay passed. The cause is unconfirmed.
+Do not count the trapped process as a pass or mask the trap in the runtime.
+
+**Focused depth checks.** Use `python3 tests/vnv_gameplay.py prepare <dir>` and the
+same disposable launch settings as the render replay, with `FME_DEPTH_TRACE=1`,
+`FME_AUTORUN_FILE=<dir>/depth-<profile>` and `FNV_INPUT_SCRIPT=<dir>/depth-<profile>-inputs`.
+Use `verify-depth <run>/fnv.log --mtld3d-log <driver-log>` with `--extended` and/or
+`--reverse-z`. All four replays passed. Each recorded eight ISDOF samples during
+`VATScamDOFCloseBlur` (IMAD 00053BCD). Check the c2 tuple against the measured
+camera frustum for each projection. The driver recorded a 4× RESZ transfer in each
+run. On the Callville Bay pier the near boards blurred during the modifier and
+returned to focus on removal. At x=69800, y=66950, moving from z=2920 to 2370 and
+back produced underwater flags 0 → 1 → 0 with first alpha group 1 → 0 → 1.
+The four recordings agree on a pale horizontal band at the underside of the water.
+The replay uses collision-free camera movement. It verifies the renderer transition
+and recovery but does not establish swimming physics, underwater fog parity or
+a Windows visual match. The Base depth runs preceded the color correction, which
+only affects the Extended particle path. The verifier rejected 28 negative mutations.
+
+**Reproduction.** The original ignored `build/vnv-review/` tree disappeared during
+testing. The remaining runs used an APFS clone of the installed GameData and copies
+of `build/p4-val/{base,extended}` under `build/vnv5-particles/review/profiles/`.
+The disposable Extended list re-enables Depth Resolve, LOD Flicker Fix, Vanilla Plus
+Terrain and Vanilla Plus Particles. No real profile, save or application was edited.
+The corrected app is under `build/vnv5-particles/review/normalized/`. Use
+`retry-extended-{0,1}` and `depth-{base,extended}-{0,1}` for the passing recordings.
+The old `render-extended-1` is the negative color control. The earlier interrupted
+and unsuccessful runs have been retained separately.
+
+**Final terrain and Base controls.** The corrected build passed the Extended night
+stress test in both projections with 24 selected point lights and 25 total lights
+including the sun. Pass 560 retained the original path. The Base render replay
+passed with 37 and 252 loose shaders respectively and a 4× RESZ transfer.
+See `review/matrix_highlights.log` and `review/base-check.log`.
+
+All eight final gameplay regressions passed on the corrected build with no failure markers. Both profiles passed combat, partial clip, VATS and GPCombat reload (see `review/matrix_gameplay.log`).
+
+**Next work.** Preserve the rendering checks when moving to fresh Wabbajack installation
+tests for both profiles. Follow with MCM persistence, ISControl, Enhanced Movement, Bad
+Touch, rain, dialogue, quests and Caravan. External post-depth effect registration
+and a TTW regression remain separate. No claim of full native DLL parity is made.

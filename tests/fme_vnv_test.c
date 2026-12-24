@@ -1576,6 +1576,21 @@ static void test_vnv_phase3_configs_and_shaders(void) {
     fme_shader_cache_clear();
     fme_allow_unsafe_shaders = 0;
     assert(fme_shader_get(isdof) == 0);
+    /* Phase 5A: the Depth Resolve provider unlocks ISDOF, and the master loader switch still wins. */
+    fme_depth_resolve = 1;
+    fme_shader_cache_clear();
+    assert(fme_shader_get(isdof) != 0);
+    /* A supplied filename dependency cannot mask a missing CTAB provider. */
+    uint8_t mixed[512];
+    size_t mixed_len = phase3_build_shader(mixed, 0xffff, 0x0300, "DepthConstants", 0, 1);
+    const char *missing = NULL;
+    assert(!shader_check_compat("ISDOF.pso", mixed, mixed_len, &missing));
+    assert(missing && strstr(missing, "VanillaPlusParticles"));
+    fme_shader_loader = 0;
+    fme_shader_cache_clear();
+    assert(fme_shader_get(isdof) == 0);
+    fme_shader_loader = 1;
+    fme_depth_resolve = 0;
     fme_allow_unsafe_shaders = 1;
     fme_shader_cache_clear();
     assert(fme_shader_get(isdof) != 0);
@@ -1584,10 +1599,22 @@ static void test_vnv_phase3_configs_and_shaders(void) {
     fme_shader_cache_clear();
     phase3_write_shader(loose_dir, "SLS2003.pso", 0xffff, 0x0300, "LandLODSpec", 0, 1, NULL);
     assert(fme_shader_get(phase3_guest_str("SLS2003.pso")) == 0);
+    fme_depth_resolve = 1;   /* another provider's switch must not unlock terrain */
+    fme_shader_cache_clear();
+    assert(fme_shader_get(phase3_guest_str("SLS2003.pso")) == 0);
+    fme_depth_resolve = 0;
+    fme_vp_terrain = 1;
+    fme_shader_cache_clear();
+    assert(fme_shader_get(phase3_guest_str("SLS2003.pso")) != 0);
+    fme_vp_terrain = 0;
 
     fme_shader_cache_clear();
     phase3_write_shader(loose_dir, "NOLIGHT000.vso", 0xfffe, 0x0300, "Size", 41, 1, NULL);
     assert(fme_shader_get(phase3_guest_str("NOLIGHT000.vso")) == 0);
+    fme_vp_particles = 1;
+    fme_shader_cache_clear();
+    assert(fme_shader_get(phase3_guest_str("NOLIGHT000.vso")) != 0);
+    fme_vp_particles = 0;
 
     /* Tightened compatibility classification for DLL-dependent shaders. */
     fme_allow_unsafe_shaders = 0;
@@ -1607,22 +1634,42 @@ static void test_vnv_phase3_configs_and_shaders(void) {
     fme_shader_cache_clear();
     phase3_write_shader(loose_dir, "SLS2092.pso", 0xffff, 0x0300, "LandSpec", 0, 1, NULL);
     assert(fme_shader_get(phase3_guest_str("SLS2092.pso")) == 0);
+    fme_vp_terrain = 1;
+    fme_shader_cache_clear();
+    assert(fme_shader_get(phase3_guest_str("SLS2092.pso")) != 0);
+    fme_vp_terrain = 0;
 
     fme_shader_cache_clear();
     phase3_write_shader(loose_dir, "SLS2002.vso", 0xfffe, 0x0300, "EyePosition", 0, 1, NULL);
     assert(fme_shader_get(phase3_guest_str("SLS2002.vso")) == 0);
+    fme_vp_terrain = 1;
+    fme_shader_cache_clear();
+    assert(fme_shader_get(phase3_guest_str("SLS2002.vso")) != 0);
+    fme_vp_terrain = 0;
 
     fme_shader_cache_clear();
     phase3_write_shader(loose_dir, "NOLIGHTTEXSOFT.pso", 0xffff, 0x0300, "DepthConstants", 0, 1, NULL);
     assert(fme_shader_get(phase3_guest_str("NOLIGHTTEXSOFT.pso")) == 0);
+    fme_vp_particles = 1;
+    fme_shader_cache_clear();
+    assert(fme_shader_get(phase3_guest_str("NOLIGHTTEXSOFT.pso")) != 0);
+    fme_vp_particles = 0;
 
     fme_shader_cache_clear();
     phase3_write_shader(loose_dir, "NOLIGHTTEX.pso", 0xffff, 0x0300, NULL, 0, 0, NULL);
     assert(fme_shader_get(phase3_guest_str("NOLIGHTTEX.pso")) == 0);
+    fme_vp_particles = 1;
+    fme_shader_cache_clear();
+    assert(fme_shader_get(phase3_guest_str("NOLIGHTTEX.pso")) != 0);
+    fme_vp_particles = 0;
 
     fme_shader_cache_clear();
     phase3_write_shader(loose_dir, "NOLIGHT016.vso", 0xfffe, 0x0300, "WorldViewProjMatrix", 0, 1, NULL);
     assert(fme_shader_get(phase3_guest_str("NOLIGHT016.vso")) == 0);
+    fme_vp_particles = 1;
+    fme_shader_cache_clear();
+    assert(fme_shader_get(phase3_guest_str("NOLIGHT016.vso")) != 0);
+    fme_vp_particles = 0;
 
     fme_shader_cache_clear();
     phase3_write_shader(loose_dir, "ISHDRBLENDINSHADER.pso", 0xffff, 0x0300, "HDRParam", 0, 1, NULL);
@@ -1766,6 +1813,8 @@ static void test_vnv_phase3_configs_and_shaders(void) {
     assert(fme_plugin_version("HighResLocalMaps") == 12);
     assert(fme_local_map_size() == 512);
     assert(fme_shader_loader == 1);
+    /* Phase 5A defaults: each native provider follows its staged loose shader pack. */
+    assert(fme_depth_resolve == 1 && fme_vp_terrain == 1 && fme_vp_particles == 1);
     assert(fme_shader_get(phase3_guest_str("GDECAL.pso")) != 0);
 
     early_render_loaded = 0;
@@ -1778,9 +1827,55 @@ static void test_vnv_phase3_configs_and_shaders(void) {
     // The presentation thread may query depth before guest initialization.
     assert(!fme_render_depth_reversed() && !early_render_loaded);
     assert(fme_lff_active() && fme_render_depth_reversed());
+    assert(fme_depth_resolve == 1 && fme_vp_terrain == 1 && fme_vp_particles == 1);
+    write_text_file(path, "[Fixes]\nVanillaPlusParticles=0\n");
+    early_render_loaded = 0;
+    assert(fme_shader_loader_active());
+    assert(fme_shader_loader == 1 && fme_depth_resolve && fme_vp_terrain && !fme_vp_particles);
+    write_text_file(path, "[Fixes]\nVanillaPlusParticles=1\n");
+    early_render_loaded = 0;
+    assert(fme_shader_loader_active());
+    assert(fme_depth_resolve && fme_vp_terrain && fme_vp_particles);
+    /* The soft depth path needs DepthResolve; without it the particle pack is deferred. */
+    write_text_file(path, "[Fixes]\nDepthResolve=0\nVanillaPlusParticles=1\n");
+    early_render_loaded = 0;
+    assert(fme_shader_loader_active());
+    assert(!fme_depth_resolve && fme_vp_terrain && !fme_vp_particles);
+    /* A complete particle shader pack is required for the default provider. */
+    snprintf(path, sizeof path, "%s/Data/Shaders/Loose/NOLIGHTTEXSOFT.pso", tmp);
+    assert(!unlink(path));
+    snprintf(path, sizeof path, "%s/Data/Config/MacBethVNV.ini", tmp);
+    write_text_file(path, "[Fixes]\n");
+    early_render_loaded = 0;
+    fme_shader_cache_clear();
+    assert(fme_shader_loader_active());
+    assert(fme_shader_loader && fme_depth_resolve && fme_vp_terrain && !fme_vp_particles);
+    phase3_write_shader(loose_dir, "NOLIGHTTEXSOFT.pso", 0xffff, 0x0300, "DepthConstants", 0, 1, NULL);
+    early_render_loaded = 0;
+    fme_shader_cache_clear();
+    assert(fme_shader_loader_active());
+    assert(fme_vp_particles == 1);
+    /* The vertex pack companion is required too. */
+    snprintf(path, sizeof path, "%s/Data/Shaders/Loose/NOLIGHT000.vso", tmp);
+    assert(!unlink(path));
+    early_render_loaded = 0;
+    fme_shader_cache_clear();
+    assert(fme_shader_loader_active());
+    assert(fme_shader_loader && fme_depth_resolve && !fme_vp_particles);
+    phase3_write_shader(loose_dir, "NOLIGHT000.vso", 0xfffe, 0x0300, "Size", 41, 1, NULL);
+    early_render_loaded = 0;
+    fme_shader_cache_clear();
+    assert(fme_shader_loader_active());
+    assert(fme_vp_particles == 1);
+    snprintf(path, sizeof path, "%s/Data/Config/MacBethVNV.ini", tmp);
+    write_text_file(path, "[Fixes]\nDepthResolve=0\nVanillaPlusTerrain=0\nVanillaPlusParticles=0\n");
+    early_render_loaded = 0;
+    assert(fme_shader_loader_active());
+    assert(fme_shader_loader == 1 && !fme_depth_resolve && !fme_vp_terrain && !fme_vp_particles);
     write_text_file(path, "[Fixes]\nShaderLoader=0\nLODFlickerFix=1\nHighResLocalMaps=0\n");
     early_render_loaded = 0;
     assert(fme_plugin_version("Fallout Shader Loader") == -1);
+    assert(!fme_depth_resolve && !fme_vp_terrain && !fme_vp_particles);
     assert(!fme_lff_active() && !fme_render_depth_reversed() && !fme_local_map_size());
     assert(!fme_shader_get(gname));
 
@@ -1796,6 +1891,9 @@ static void test_vnv_phase3_configs_and_shaders(void) {
     fme_shader_loader = 0;
     fme_lod_flicker_fix = 0;
     fme_allow_unsafe_shaders = 0;
+    fme_depth_resolve = 0;
+    fme_vp_terrain = 0;
+    fme_vp_particles = 0;
     fme_local_map_res = 0;
     early_render_loaded = 0;
     fme_third_person_aim_blend = -1;
@@ -3847,6 +3945,1367 @@ static void test_vnv_stewie_batch2_handlers(void) {
     fx = saved_fx;
 }
 
+static void test_vnv_phase5_depth_params(void) {
+    const float n = 10.0f, f = 1000.0f;
+    float p[4];
+    /* Reverse-Z (LODFlickerFix=1): the reference Depth Resolve tuple. d=0 is the far plane, d=1 near. */
+    fme_depth_params(n, f, 1, p);
+    assert(p[0] == -100000000.0f && p[1] == n && p[2] == f - n && p[3] == n * f);
+    assert(fabsf(p[3] / (0.0f * p[2] + p[1]) - f) < 0.01f);
+    assert(fabsf(p[3] / (1.0f * p[2] + p[1]) - n) < 0.01f);
+    /* Standard Forward-Z (LODFlickerFix=0): same shader expression, flipped y/z so d=0 is near. */
+    fme_depth_params(n, f, 0, p);
+    assert(p[0] == -100000000.0f && p[1] == f && p[2] == n - f && p[3] == n * f);
+    assert(fabsf(p[3] / (0.0f * p[2] + p[1]) - n) < 0.01f);
+    assert(fabsf(p[3] / (1.0f * p[2] + p[1]) - f) < 0.01f);
+}
+
+static uint32_t dr_device, dr_data, dr_gf, dr_settex, dr_draw, dr_getstate, dr_setstate, dr_d3dtex;
+static uint32_t dr_orig_ps = 0x42c80000u, dr_fail_fn;
+static uint32_t dr_call_fn[16], dr_call_args[16][5], dr_seq[32];
+static unsigned dr_call_nargs[16], dr_call_n, dr_seq_n;
+static uint32_t dr_this_fn[8], dr_this_obj[8], dr_this_arg[8];
+static unsigned dr_this_nargs[8], dr_this_n;
+
+static void dr_reset(void) {
+    dr_call_n = dr_this_n = dr_seq_n = 0;
+    dr_fail_fn = 0;
+}
+static uint32_t dr_test_call(uint32_t fn, int nargs, const uint32_t *args) {
+    assert(dr_call_n < 16 && dr_seq_n < 32 && nargs > 0 && nargs <= 5 && args);
+    unsigned i = dr_call_n++;
+    dr_call_fn[i] = fn;
+    dr_call_nargs[i] = (unsigned)nargs;
+    dr_seq[dr_seq_n++] = fn;
+    for (int j = 0; j < nargs; j++) dr_call_args[i][j] = args[j];
+    if (fn == dr_fail_fn) return 0x80004005u;
+    if (fn == dr_getstate) {
+        assert(nargs == 3 && args[0] == dr_device && args[1] == 0x9au && args[2] == fme_dr_scratch + 12);
+        wrs32(args[2], dr_orig_ps);
+        return 0;
+    }
+    if (fn == dr_settex) {
+        assert(nargs == 3 && args[0] == dr_device && args[1] == 0 && args[2] == dr_d3dtex);
+        return 0;
+    }
+    if (fn == dr_draw) {
+        assert(nargs == 5 && args[0] == dr_device && args[1] == 1 && args[2] == 1 &&
+               args[3] == fme_dr_scratch && args[4] == 12);
+        return 0;
+    }
+    if (fn == dr_setstate)
+        assert(nargs == 3 && args[0] == dr_device && args[1] == 0x9au);
+    return 0;
+}
+static uint32_t dr_test_this(uint32_t fn, uint32_t self, int nargs, const uint32_t *args) {
+    assert(dr_this_n < 8 && dr_seq_n < 32 && nargs >= 0);
+    unsigned i = dr_this_n++;
+    dr_this_fn[i] = fn;
+    dr_this_obj[i] = self;
+    dr_this_nargs[i] = (unsigned)nargs;
+    dr_this_arg[i] = nargs ? args[0] : 0;
+    dr_seq[dr_seq_n++] = 0x80000000u | fn;
+    if (fn == 0xa5c200u || fn == 0xa5f7b0u) {
+        assert(nargs == 0 && !args);
+        return self;
+    }
+    if (fn == dr_gf) {
+        assert(self == dr_data && nargs == 0 && !args);
+        return dr_d3dtex;
+    }
+    if (fn == 0x66b0d0u) {
+        assert(self >= 0x90000 && self < heap && nargs == 1 && args && args[0] == 0);
+        wrs32(self, args[0]);
+        return 0;
+    }
+    assert(fn == 0xb650c0u && nargs == 1 && args);
+    return 0;
+}
+static void dr_check_resolve_calls(uint32_t device, uint32_t d3dtex, int complete) {
+    unsigned n = complete ? 11 : 9;
+    assert(dr_call_n == n);
+    assert(dr_call_fn[0] == dr_getstate && dr_call_nargs[0] == 3 &&
+           dr_call_args[0][0] == device && dr_call_args[0][1] == 0x9au &&
+           dr_call_args[0][2] == fme_dr_scratch + 12);
+    assert(dr_call_fn[1] == dr_settex && dr_call_nargs[1] == 3 &&
+           dr_call_args[1][0] == device && dr_call_args[1][1] == 0 && dr_call_args[1][2] == d3dtex);
+    const uint32_t states[] = {0xb97de0u, 0xb97e30u, 0xb98380u};
+    for (unsigned i = 0; i < 3; i++) {
+        assert(dr_call_fn[2 + i] == states[i] && dr_call_nargs[2 + i] == 2 &&
+               dr_call_args[2 + i][0] == 0 && dr_call_args[2 + i][1] == 0);
+    }
+    assert(dr_call_fn[5] == dr_draw && dr_call_nargs[5] == 5 &&
+           dr_call_args[5][0] == device && dr_call_args[5][1] == 1 && dr_call_args[5][2] == 1 &&
+           dr_call_args[5][3] == fme_dr_scratch && dr_call_args[5][4] == 12);
+    const uint32_t restores[] = {0x4eced0u, 0x714a60u, 0x714a40u};
+    for (unsigned i = 0; i < 3; i++) {
+        assert(dr_call_fn[6 + i] == restores[i] && dr_call_nargs[6 + i] == 1 &&
+               dr_call_args[6 + i][0] == 0);
+    }
+    if (!complete) return;
+    assert(dr_call_fn[9] == dr_setstate && dr_call_nargs[9] == 3 &&
+           dr_call_args[9][0] == device && dr_call_args[9][1] == 0x9au &&
+           dr_call_args[9][2] == 0x7fa05000u);
+    assert(dr_call_fn[10] == dr_setstate && dr_call_nargs[10] == 3 &&
+           dr_call_args[10][0] == device && dr_call_args[10][1] == 0x9au &&
+           dr_call_args[10][2] == dr_orig_ps);
+}
+
+static void test_vnv_phase5_depth_passes(void) {
+    const FMEInterface *saved_fx = fx;
+    uint32_t saved_heap = heap;
+    uint32_t saved_intz = fme_dr_intz, saved_scratch = fme_dr_scratch;
+    uint32_t saved_renderer = rds32(0x11c73b4u), saved_target = rds32(0x11f9438u);
+
+    uint32_t renderer = fixture_alloc(0x290), device = fixture_alloc(8), vt = fixture_alloc(0x160);
+    FMEInterface api = {.call = dr_test_call, .call_this = dr_test_this, .alloc = fixture_alloc};
+    fx = &api;
+    dr_reset();
+    uint32_t tex = fme_dr_new_texture();
+    uint32_t tex_vt = rds32(tex);
+    assert(dr_this_n == 2 && dr_this_fn[0] == 0xa5c200u && dr_this_fn[1] == 0xa5f7b0u);
+    assert(tex_vt != 0x109b944u && tex_vt >= tex + 0x40 && tex_vt + 41 * 4 <= heap);
+    assert(!rds32(tex + 0x38) && !rds32(tex + 0x3c));
+    for (unsigned i = 0; i < 41; i++) {
+        uint32_t expected = i == 37 ? 0xa5f940u : i == 38 ? 0xa5f970u : rds32(0x109b944u + 4 * i);
+        assert(rds32(tex_vt + 4 * i) == expected);
+    }
+    uint32_t data = fixture_alloc(8), dvt = fixture_alloc(0xa0);
+    dr_settex = 0x700001u; dr_draw = 0x700002u; dr_getstate = 0x700003u;
+    dr_setstate = 0x700004u; dr_gf = 0x700010u; dr_d3dtex = 0x700020u;
+    dr_device = device; dr_data = data;
+    wrs32(vt + 0x104, dr_settex);
+    wrs32(vt + 0x14c, dr_draw);
+    wrs32(vt + 0xe8, dr_getstate);
+    wrs32(vt + 0xe4, dr_setstate);
+    wrs32(device, vt);
+    wrs32(renderer + 0x288, device);
+    wrs32(0x11c73b4u, renderer);
+    wrs32(tex + 0x24, data);
+    wrs32(data, dvt);
+    wrs32(dvt + 0x9c, dr_gf);
+    fme_dr_intz = tex;
+    fme_dr_scratch = fixture_alloc(16);
+    wrs32(0x11f9438u, 0x700030u);
+
+    uint32_t acc = fixture_alloc(0x168);
+    wrs8(acc + 0x38, 1);
+    wrs8(acc + 0x167, 0);
+    /* Entry: cached INTZ, POINTSIZE save through RESZ restore, then RenderAlphaGeometry(!underwater). */
+    dr_reset();
+    fme_dr_accum_entry(acc);
+    dr_check_resolve_calls(device, dr_d3dtex, 1);
+    assert(dr_this_n == 2 && dr_this_fn[0] == dr_gf && dr_this_obj[0] == data && dr_this_nargs[0] == 0);
+    assert(dr_this_fn[1] == 0xb650c0u && dr_this_obj[1] == acc && dr_this_nargs[1] == 1 &&
+           dr_this_arg[1] == 1);
+    assert(dr_seq_n == 13 && dr_seq[0] == (0x80000000u | dr_gf) &&
+           dr_seq[12] == (0x80000000u | 0xb650c0u));
+    for (unsigned i = 1; i <= 11; i++) assert(dr_seq[i] == dr_call_fn[i - 1]);
+    assert(rds32(fme_dr_scratch + 12) == dr_orig_ps);
+
+    /* Post: the second resolve, without an alpha group. */
+    dr_reset();
+    fme_dr_accum_post(acc);
+    dr_check_resolve_calls(device, dr_d3dtex, 1);
+    assert(dr_this_n == 1 && dr_this_fn[0] == dr_gf && dr_seq_n == 12);
+    assert(dr_seq[0] == (0x80000000u | dr_gf));
+    for (unsigned i = 1; i <= 11; i++) assert(dr_seq[i] == dr_call_fn[i - 1]);
+
+    /* No current RT: both resolves stop, but entry still submits the first alpha group. */
+    wrs32(0x11f9438u, 0);
+    dr_reset();
+    fme_dr_accum_entry(acc);
+    assert(dr_call_n == 0 && dr_seq_n == 1 && dr_this_n == 1 && dr_this_fn[0] == 0xb650c0u &&
+           dr_this_obj[0] == acc && dr_this_arg[0] == 1);
+    dr_reset();
+    fme_dr_accum_post(acc);
+    assert(dr_call_n == 0 && dr_this_n == 0 && dr_seq_n == 0);
+
+    /* Flag 0 is the same skip while the entry alpha argument tracks !underwater. */
+    wrs32(0x11f9438u, 0x700030u);
+    wrs8(acc + 0x38, 0);
+    wrs8(acc + 0x167, 1);
+    dr_reset();
+    fme_dr_accum_entry(acc);
+    assert(dr_call_n == 0 && dr_seq_n == 1 && dr_this_n == 1 && dr_this_fn[0] == 0xb650c0u &&
+           dr_this_obj[0] == acc && dr_this_arg[0] == 0);
+    dr_reset();
+    fme_dr_accum_post(acc);
+    assert(dr_call_n == 0 && dr_this_n == 0 && dr_seq_n == 0);
+    wrs8(acc + 0x167, 0);
+
+    wrs8(acc + 0x38, 1);
+    /* Failed state read or texture binding must not disable any writes. */
+    for (unsigned i = 0; i < 2; i++) {
+        dr_reset();
+        dr_fail_fn = i ? dr_settex : dr_getstate;
+        fme_dr_accum_entry(acc);
+        assert(dr_call_n == i + 1 && dr_call_fn[i] == dr_fail_fn);
+        assert(dr_this_n == 2 && dr_this_fn[1] == 0xb650c0u && dr_this_arg[1] == 1);
+    }
+    /* Failed point draw still restores color/depth writes and skips the RESZ state pair. */
+    dr_reset();
+    dr_fail_fn = dr_draw;
+    fme_dr_accum_entry(acc);
+    dr_check_resolve_calls(device, dr_d3dtex, 0);
+    assert(dr_this_n == 2 && dr_this_fn[0] == dr_gf && dr_this_fn[1] == 0xb650c0u &&
+           dr_this_arg[1] == 1 && dr_seq_n == 11);
+    assert(dr_seq[0] == (0x80000000u | dr_gf));
+    for (unsigned i = 1; i <= 9; i++) assert(dr_seq[i] == dr_call_fn[i - 1]);
+    assert(dr_seq[10] == (0x80000000u | 0xb650c0u));
+    assert(rds32(fme_dr_scratch + 12) == dr_orig_ps);
+
+    /* ClearDepth detaches only slot 4 when it borrows the cached INTZ; other bindings stay. */
+    uint32_t effect = fixture_alloc(0x40), textures = fixture_alloc(6 * 4), slots[6];
+    for (unsigned i = 0; i < 6; i++) {
+        slots[i] = fixture_alloc(16);
+        wrs32(textures + 4 * i, slots[i]);
+        wrs8(slots[i] + 1, 1);
+        wrs32(slots[i] + 4, 0x700040u + i);
+        wrs32(slots[i] + 8, 0x100u + i);
+        wrs32(slots[i] + 12, 0x200u + i);
+    }
+    wrs32(slots[2] + 4, fme_dr_intz);
+    wrs32(slots[4] + 4, fme_dr_intz);
+    wrs32(effect + 0x2c, textures);
+    dr_reset();
+    fme_dr_clear_depth(effect);
+    assert(dr_call_n == 0 && dr_this_n == 1 && dr_seq_n == 1);
+    assert(dr_this_fn[0] == 0x66b0d0u && dr_this_obj[0] == slots[4] + 4 &&
+           dr_this_nargs[0] == 1 && dr_this_arg[0] == 0);
+    assert(rds32(slots[4] + 4) == 0 && rds8(slots[4] + 1) == 0 &&
+           rds32(slots[4] + 8) == 0 && rds32(slots[4] + 12) == 0);
+    assert(rds32(slots[2] + 4) == fme_dr_intz && rds8(slots[2] + 1) == 1 &&
+           rds32(slots[2] + 8) == 0x102u && rds32(slots[2] + 12) == 0x202u);
+    for (unsigned i = 0; i < 6; i++) {
+        if (i == 2 || i == 4) continue;
+        assert(rds8(slots[i] + 1) == 1 && rds32(slots[i] + 4) == 0x700040u + i &&
+               rds32(slots[i] + 8) == 0x100u + i && rds32(slots[i] + 12) == 0x200u + i);
+    }
+    wrs32(slots[4] + 4, 0x7000aau);
+    wrs8(slots[4] + 1, 1);
+    wrs32(slots[4] + 8, 0x333u);
+    wrs32(slots[4] + 12, 0x444u);
+    dr_reset();
+    fme_dr_clear_depth(effect);
+    assert(dr_call_n == 0 && dr_this_n == 0 && dr_seq_n == 0);
+    assert(rds32(slots[4] + 4) == 0x7000aau && rds8(slots[4] + 1) == 1 &&
+           rds32(slots[4] + 8) == 0x333u && rds32(slots[4] + 12) == 0x444u);
+
+    fx = saved_fx;
+    fme_dr_intz = saved_intz;
+    fme_dr_scratch = saved_scratch;
+    wrs32(0x11c73b4u, saved_renderer);
+    wrs32(0x11f9438u, saved_target);
+    heap = saved_heap;
+}
+
+static uint32_t vpt_test_addr;
+static uint32_t vpt_test_args[6];
+static uint32_t vpt_test_this(uint32_t addr, uint32_t th, int n, const uint32_t *a) {
+    (void)th;
+    assert(n == 6);
+    vpt_test_addr = addr;
+    for (int i = 0; i < 6; i++) vpt_test_args[i] = a[i];
+    return 0x71;
+}
+static void test_vnv_phase5_terrain_helpers(void) {
+    const FMEInterface *old_fx = fx;
+    uint32_t tex = fixture_alloc(0x30), data = fixture_alloc(0x20);
+    wrs32(tex + 0x24, data);
+    wrs32(data + 0x18, 5);
+    assert(fme_vpt_isalpha(tex));
+    wrs32(data + 0x18, 4);
+    assert(!fme_vpt_isalpha(tex));
+    wrs32(data + 0x18, 1);
+    assert(fme_vpt_isalpha(tex));
+
+    uint32_t prop = fixture_alloc(0x100), ex = fixture_alloc(16), sp = fixture_alloc(44);
+    wrs16(prop + 0xa8, 3);
+    wrs32(prop + 0xc4, ex);
+    for (uint32_t i = 0; i < 10; i++) wrs32(sp + 4 + 4 * i, 10 + i);
+    fme_vpt_set_specular(prop, sp);
+    for (uint32_t i = 0; i < 3; i++) assert(rds8(ex + i) == 10 + i);
+
+    uint32_t diffarr = fixture_alloc(32), normarr = fixture_alloc(32);
+    uint32_t difftex = fixture_alloc(0x30), normtex = fixture_alloc(0x30);
+    uint32_t diffdata = fixture_alloc(0x20), normdata = fixture_alloc(0x20);
+    wrs32(difftex + 0x24, diffdata); wrs32(diffdata + 0x18, 5);
+    wrs32(normtex + 0x24, normdata); wrs32(normdata + 0x18, 5);
+    wrs32(diffarr, difftex); wrs32(normarr, normtex);
+    wrs16(prop + 0xa8, 1);
+    wrs32(prop + 0xac, diffarr); wrs32(prop + 0xb0, normarr);
+    uint32_t st = fixture_alloc(8);
+    wrs8(st, 1); wrs8(ex, 4);
+    wrs32(prop + 0xcc, st);
+    uint32_t e_land = fixture_alloc(16), e_height = fixture_alloc(16), e_fp = fixture_alloc(16);
+    uint32_t e_fc = fixture_alloc(16), e_lod = fixture_alloc(16);
+    fme_vpt_e_landspec = e_land; fme_vpt_e_landheight = e_height; fme_vpt_e_fogparams = e_fp;
+    fme_vpt_e_fogcolor = e_fc; fme_vpt_e_lodspec = e_lod;
+    fme_vpt_landspec = fixture_alloc(32); fme_vpt_landheight = fixture_alloc(32);
+    fme_vpt_lodspeccell = fixture_alloc(4);
+
+    FMEInterface api = {.call_this = vpt_test_this};
+    fx = &api;
+    uint32_t args = fixture_alloc(28);
+    wrs32(args + 4, 503); wrs32(args + 8, 0); wrs32(args + 12, prop);
+    wrs32(args + 16, 0); wrs32(args + 20, 0); wrs32(args + 24, 0);
+    uint32_t r = fme_vpt_update_toggles(0x20000, args);
+    (void)r;
+    assert(r == 0x71 && vpt_test_addr == 0xb795b0u && vpt_test_args[2] == prop);
+    assert(fabsf(rdsf(fme_vpt_landspec) - 4.0f) < 1e-6f);
+    assert(rdsf(fme_vpt_landheight) == 1.0f);
+    assert(rds8(e_land + 8) == 1 && rds8(e_height + 8) == 1 && rds8(e_fp + 8) == 1);
+    assert(rds8(e_fc + 8) == 1 && rds8(e_lod + 8) == 0);
+    wrs32(args + 4, 254);
+    fme_vpt_update_toggles(0x20000, args);
+    assert(fabsf(rdsf(fme_vpt_lodspeccell) - 30.0f) < 1e-6f && rds8(e_lod + 8) == 1);
+    assert(rds8(e_land + 8) == 0);
+    fx = old_fx;
+}
+
+// ---- Phase 5A terrain lighting deterministic fixtures -----------------------------------------
+#define VPT_MOCK_MAX_CALLS 160
+#define VPT_MOCK_MAX_ARGS 32
+#define VPT_MOCK_FN_ISMB 0x123450u
+
+typedef struct {
+    int is_call;
+    uint32_t addr, th;
+    int n;
+    uint32_t a[VPT_MOCK_MAX_ARGS];
+} VptMockCall;
+
+static VptMockCall vpt_mock_calls[VPT_MOCK_MAX_CALLS];
+static int vpt_mock_ncalls;
+static uint32_t vpt_mock_rpa, vpt_mock_passes[8];
+static uint32_t vpt_mock_seq[32];
+static int vpt_mock_seq_n, vpt_mock_seq_i;
+static uint32_t vpt_mock_mbnode, vpt_mock_shape;
+static int (*vpt_mock_bound_fn)(uint32_t, uint32_t);
+static char vpt_mock_logbuf[4096];
+static int vpt_mock_logn;
+
+static void vpt_mock_reset(void) {
+    vpt_mock_ncalls = 0;
+    vpt_mock_rpa = 0;
+    vpt_mock_seq_n = vpt_mock_seq_i = 0;
+    vpt_mock_mbnode = vpt_mock_shape = 0;
+    vpt_mock_bound_fn = 0;
+    vpt_mock_logbuf[0] = 0;
+    vpt_mock_logn = 0;
+}
+static void vpt_mock_set_seq(const uint32_t *seq, int n) {
+    assert(n <= 32);
+    vpt_mock_seq_n = n;
+    vpt_mock_seq_i = 0;
+    for (int i = 0; i < n; i++) vpt_mock_seq[i] = seq[i];
+}
+static VptMockCall *vpt_mock_find(uint32_t addr) {
+    for (int i = 0; i < vpt_mock_ncalls; i++)
+        if (vpt_mock_calls[i].addr == addr) return &vpt_mock_calls[i];
+    return 0;
+}
+static int vpt_mock_count(uint32_t addr) {
+    int n = 0;
+    for (int i = 0; i < vpt_mock_ncalls; i++) n += vpt_mock_calls[i].addr == addr;
+    return n;
+}
+static void vpt_mock_record(int is_call, uint32_t addr, uint32_t th, int n, const uint32_t *a) {
+    assert(vpt_mock_ncalls < VPT_MOCK_MAX_CALLS && n >= 0 && n <= VPT_MOCK_MAX_ARGS);
+    VptMockCall *c = &vpt_mock_calls[vpt_mock_ncalls++];
+    memset(c, 0, sizeof *c);
+    c->is_call = is_call;
+    c->addr = addr;
+    c->th = th;
+    c->n = n;
+    for (int i = 0; i < n; i++) c->a[i] = a ? a[i] : 0;
+}
+static uint32_t vpt_mock_call_this(uint32_t addr, uint32_t th, int n, const uint32_t *a) {
+    vpt_mock_record(0, addr, th, n, a);
+    if (addr == 0xb70390u) return 0;
+    if (addr == 0xb70600u) {
+        vpt_mock_seq_i = 0;
+        return vpt_mock_seq_i < vpt_mock_seq_n ? vpt_mock_seq[vpt_mock_seq_i++] : 0;
+    }
+    if (addr == 0xb70700u)
+        return vpt_mock_seq_i < vpt_mock_seq_n ? vpt_mock_seq[vpt_mock_seq_i++] : 0;
+    if (addr == VPT_MOCK_FN_ISMB) return vpt_mock_mbnode;
+    if (addr == 0xc382b0u) {
+        assert(n == 1);
+        return vpt_mock_bound_fn ? (uint32_t)vpt_mock_bound_fn(th, a[0]) : 1;
+    }
+    if (addr == 0xba9ee0u) {
+        assert(n == 8);
+        if (vpt_mock_rpa) {
+            uint32_t base = rds32(vpt_mock_rpa + 4u);
+            uint32_t count = rds32(vpt_mock_rpa + 0x10u);
+            if (base && count < 8u) {
+                wrs32(base + 4u * count, vpt_mock_passes[count]);
+                wrs32(vpt_mock_rpa + 0x10u, count + 1u);
+            }
+        }
+        return 0;
+    }
+    return 0;
+}
+static uint32_t vpt_mock_call(uint32_t addr, int n, const uint32_t *a) {
+    vpt_mock_record(1, addr, 0, n, a);
+    return 0;
+}
+static void vpt_mock_log(const char *fmt, ...) {
+    char b[512];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    size_t n = strlen(vpt_mock_logbuf);
+    if (n + strlen(b) + 2 < sizeof vpt_mock_logbuf) {
+        memcpy(vpt_mock_logbuf + n, b, strlen(b));
+        vpt_mock_logbuf[n + strlen(b)] = ';';
+        vpt_mock_logbuf[n + strlen(b) + 1] = 0;
+    }
+    vpt_mock_logn++;
+}
+
+static uint32_t vpt_make_light_fixture(uint32_t *sl_out, int point) {
+    uint32_t sl = fixture_alloc(0x100), l = fixture_alloc(0x100);
+    wrs32(sl + 0xf8u, l);
+    wrs8(sl + 0xf4u, point ? 1 : 0);
+    wrsf(sl + 0xd0u, 1.0f);
+    wrsf(sl + 0xd4u, 1.0f);
+    wrsf(l + 0xc4u, 1.0f);
+    wrsf(l + 0xc8u, 0.25f); wrsf(l + 0xccu, 0.25f); wrsf(l + 0xd0u, 0.25f);
+    wrsf(l + 0xd4u, 1.0f); wrsf(l + 0xd8u, 1.0f); wrsf(l + 0xdcu, 1.0f);
+    wrsf(l + 0xe0u, 10.0f);
+    *sl_out = sl;
+    return l;
+}
+static void vpt_set_point(uint32_t sl, float x, float y, float z, float radius,
+                          float r, float g, float b, float dimmer, float fade, float lod) {
+    uint32_t l = rds32(sl + 0xf8u);
+    wrs8(sl + 0xf4u, 1);
+    wrsf(l + 0x8cu, x); wrsf(l + 0x90u, y); wrsf(l + 0x94u, z);
+    wrsf(l + 0xe0u, radius);
+    wrsf(l + 0xd4u, r); wrsf(l + 0xd8u, g); wrsf(l + 0xdcu, b);
+    wrsf(l + 0xc4u, dimmer);
+    wrsf(sl + 0xd4u, fade);
+    wrsf(sl + 0xd0u, lod);
+}
+static void vpt_set_directional(uint32_t sl, float dx, float dy, float dz,
+                                float r, float g, float b, float dimmer, float fade, float lod,
+                                float ar, float ag, float ab) {
+    uint32_t l = rds32(sl + 0xf8u);
+    wrs8(sl + 0xf4u, 0);
+    wrsf(l + 0xf0u, dx); wrsf(l + 0xf4u, dy); wrsf(l + 0xf8u, dz);
+    wrsf(l + 0xd4u, r); wrsf(l + 0xd8u, g); wrsf(l + 0xdcu, b);
+    wrsf(l + 0xc4u, dimmer);
+    wrsf(l + 0xc8u, ar); wrsf(l + 0xccu, ag); wrsf(l + 0xd0u, ab);
+    wrsf(sl + 0xd4u, fade);
+    wrsf(sl + 0xd0u, lod);
+}
+static void vpt_write_matrix(uint32_t sp, const float m[16]) {
+    for (int i = 0; i < 16; i++) wrsf(sp + 8u + 4u * i, m[i]);
+}
+static void vpt_identity(float m[16]) {
+    memset(m, 0, 16 * sizeof(float));
+    m[0] = m[5] = m[10] = m[15] = 1.0f;
+}
+static void vpt_set_update_stack(uint32_t sp, uint32_t prop, uint32_t pass, uint32_t transform,
+                                 const float m[16], uint32_t pass_type) {
+    wrs32(sp, prop);
+    wrs32(sp + 4u, pass);
+    vpt_write_matrix(sp, m);
+    wrs32(sp + 0x48u, transform);
+    wrs32(sp + 0x4cu, pass_type);
+    wrs32(sp + 0x50u, 0);
+}
+static void vpt_set_pass_list(uint32_t pass, uint32_t arr, const uint32_t *list, uint32_t n) {
+    assert(n <= 32);
+    wrs8(pass + 9u, (uint8_t)n);
+    wrs32(pass + 0xcu, arr);
+    for (uint32_t i = 0; i < n; i++) wrs32(arr + 4u * i, list[i]);
+}
+static void vpt_set_stack_args(uint32_t sp, uint32_t geom, uint32_t sun, uint32_t count_p,
+                               int add, uint32_t enable_p, int canopy) {
+    wrs32(sp + 4u, geom);
+    wrs32(sp + 8u, sun);
+    wrs32(sp + 12u, count_p);
+    wrs8(sp + 16u, add ? 1 : 0);
+    wrs32(sp + 20u, enable_p);
+    wrs8(sp + 24u, 0);
+    wrs8(sp + 28u, canopy ? 1 : 0);
+}
+
+static int vpt_accept_selected(uint32_t shape, uint32_t bound) {
+    assert(shape == vpt_mock_shape);
+    float x = rdsf(bound);
+    if (x == 10.0f) return 2;
+    if (x == 11.0f || x == 12.0f) return 1;
+    return 0;
+}
+
+static void test_vnv_phase5_terrain_passes(void) {
+    const FMEInterface *old_fx = fx;
+    uint32_t saved_heap = heap;
+    uint32_t old_cb = fme_vpt_cambound, old_lb = fme_vpt_lightbound, old_it = fme_vpt_lightiter;
+    uint32_t old_lod = rds32(0x11f94abu);
+    unsetenv("FME_VPT_TRACE");
+    fme_vpt_trace_state = -1;
+    fme_vpt_trace_lines = 0;
+    vpt_mock_reset();
+    FMEInterface api = {.call = vpt_mock_call, .call_this = vpt_mock_call_this, .log = vpt_mock_log};
+    fx = &api;
+
+    uint32_t prop = fixture_alloc(0x100), geom = fixture_alloc(0x20), sun = fixture_alloc(0x20);
+    uint32_t rpa = fixture_alloc(0x20), rpa_base = fixture_alloc(8 * 4);
+    uint32_t passes[8];
+    for (int i = 0; i < 8; i++) passes[i] = fixture_alloc(0x20);
+    memcpy(vpt_mock_passes, passes, sizeof passes);
+    wrs32(prop + 0x3c, rpa);
+    wrs32(rpa + 4, rpa_base);
+    wrs32(rpa + 0x10, 0);
+    wrs16(prop + 0xc8, 5);
+
+    uint32_t camblock = fixture_alloc(0x40), cambound = camblock + 8;
+    wrs32(camblock, 0x11223344u);
+    wrs32(camblock + 4, 0x55667788u);
+    wrs32(cambound + 16, 0x99aabbccu);
+    wrs32(cambound + 20, 0xddeeff00u);
+    fme_vpt_cambound = cambound;
+    uint32_t lblk = fixture_alloc(0x40), lbound = lblk + 8;
+    wrs32(lblk, 0x01020304u);
+    wrs32(lbound + 16, 0x05060708u);
+    fme_vpt_lightbound = lbound;
+    uint32_t iblk = fixture_alloc(16), iter = iblk + 4;
+    wrs32(iblk, 0x0a0b0c0du);
+    wrs32(iblk + 8, 0x0e0f1011u);
+    fme_vpt_lightiter = iter;
+
+    uint32_t cam = fixture_alloc(0xa0), acc = fixture_alloc(0x10), csp = fixture_alloc(0x20);
+    wrs32(acc + 8, cam);
+    wrsf(cam + 0x8c, 12.5f);
+    wrsf(cam + 0x90, -3.25f);
+    wrsf(cam + 0x94, 44.0f);
+    wrs32(csp + 0x14, acc);
+    fme_vpt_add_passes_capture(prop, csp);
+    assert(fabsf(rdsf(cambound) - 12.5f) < 1e-6f);
+    assert(fabsf(rdsf(cambound + 4) - -3.25f) < 1e-6f);
+    assert(fabsf(rdsf(cambound + 8) - 44.0f) < 1e-6f);
+    assert(fabsf(rdsf(cambound + 12) - 70.0f) < 1e-6f);
+    assert(rds32(camblock) == 0x11223344u && rds32(camblock + 4) == 0x55667788u);
+    assert(rds32(cambound + 16) == 0x99aabbccu && rds32(cambound + 20) == 0xddeeff00u);
+    /* Invalid camera and accumulator are handled without writing outside the bound buffer. */
+    wrsf(cam + 0x8c, NAN);
+    fme_vpt_add_passes_capture(prop, csp);
+    assert(rdsf(cambound) == 0.0f && isfinite(rdsf(cambound + 4)) && rdsf(cambound + 12) == 70.0f);
+    wrs32(csp + 0x14, 0);
+    fme_vpt_add_passes_capture(prop, csp);
+    assert(rdsf(cambound) == 0.0f && rdsf(cambound + 12) == 70.0f);
+    wrs32(csp + 0x14, acc);
+    wrsf(cam + 0x8c, 12.5f);
+    fme_vpt_add_passes_capture(prop, csp);
+
+    uint32_t sc[27], li[27];
+    for (int i = 0; i < 27; i++) {
+        li[i] = vpt_make_light_fixture(&sc[i], 1);
+        vpt_set_point(sc[i], (float)(i + 1), 0.0f, 0.0f, 5.0f, 1, 1, 1, 1, 1, 1);
+    }
+    uint32_t sp = fixture_alloc(0x30), count_p = fixture_alloc(4), enable_p = fixture_alloc(4);
+    const int counts[] = {0, 1, 3, 4, 6, 7, 12, 13, 24, 27};
+    for (size_t ci = 0; ci < sizeof counts / sizeof counts[0]; ci++) {
+        int n = counts[ci];
+        vpt_mock_reset();
+        memcpy(vpt_mock_passes, passes, sizeof passes);
+        vpt_mock_rpa = rpa;
+        wrs32(rpa + 0x10, 0);
+        vpt_mock_set_seq(sc, n);
+        wrs16(prop + 0xc8, 5);
+        wrs16(count_p, 5);
+        wrs8(enable_p, 1);
+        vpt_set_stack_args(sp, geom, sun, count_p, 1, enable_p, 0);
+        assert(fme_vpt_add_pass_landscape(prop, sp) == 1);
+        uint32_t used = n > 24 ? 24 : (uint32_t)n;
+        uint32_t passnum = (used ? 505u : 503u) + 8u * 5u;
+        if (used > 6) passnum += 2;
+        if (used > 12) passnum += 2;
+        assert(rds8(enable_p) == 0);
+        assert(rds16(count_p) == 6);
+        assert(vpt_mock_count(0xb70390u) == 1);
+        assert(vpt_mock_calls[0].addr == 0xb70390u && vpt_mock_calls[0].a[0] == cambound);
+        assert(vpt_mock_count(0xc382b0u) == 0);
+        assert(vpt_mock_count(0xba9ee0u) == 1);
+        VptMockCall *ap = vpt_mock_find(0xba9ee0u);
+        assert(ap && ap->th == rpa && ap->n == 8 && ap->a[0] == geom && ap->a[1] == passnum &&
+               ap->a[2] == 1 && ap->a[3] == (used ? 0u : 1u));
+        if (used) {
+            assert(ap->a[4] == 0 && ap->a[5] == 0 && ap->a[6] == 0 && ap->a[7] == 0);
+            assert(vpt_mock_count(0xba8c50u) == 1);
+            VptMockCall *sl = vpt_mock_find(0xba8c50u);
+            assert(sl && sl->is_call && sl->n == 27 && sl->a[0] == passes[0] &&
+                   sl->a[1] == (uint8_t)(1u + used) && sl->a[2] == sun);
+            for (uint32_t i = 0; i < used; i++) assert(sl->a[3 + i] == sc[i]);
+            for (uint32_t i = used; i < 24; i++) assert(sl->a[3 + i] == 0);
+        } else {
+            assert(ap->a[4] == sun && ap->a[5] == 0 && ap->a[6] == 0 && ap->a[7] == 0);
+            assert(vpt_mock_count(0xba8c50u) == 0);
+        }
+    }
+    /* Count clamp, canopy, and pass-count increment when no AddPass is requested. */
+    vpt_mock_reset();
+    memcpy(vpt_mock_passes, passes, sizeof passes);
+    vpt_mock_rpa = rpa;
+    wrs32(rpa + 0x10, 0);
+    vpt_mock_set_seq(sc, 3);
+    wrs16(prop + 0xc8, 99);
+    wrs16(count_p, 5);
+    vpt_set_stack_args(sp, geom, sun, count_p, 1, enable_p, 1);
+    assert(fme_vpt_add_pass_landscape(prop, sp) == 1);
+    assert(vpt_mock_find(0xba9ee0u)->a[1] == 505u + 8u * 6u + 1u);
+    assert(rds16(count_p) == 6);
+    /* Valid runtime landscape counts are 0..6: the engine loaders read index 0 and a 1..6 loop.
+       A 7-layer property must not generate 561..566 (other engine passes, including 560 LOD). */
+    const unsigned clamp_counts[] = {5, 6, 7, 99, 65535};
+    for (size_t ci = 0; ci < sizeof clamp_counts / sizeof clamp_counts[0]; ci++) {
+        vpt_mock_reset();
+        memcpy(vpt_mock_passes, passes, sizeof passes);
+        vpt_mock_rpa = rpa;
+        wrs32(rpa + 0x10, 0);
+        vpt_mock_set_seq(sc, 24);
+        wrs16(prop + 0xc8, (uint16_t)clamp_counts[ci]);
+        wrs16(count_p, 5);
+        wrs8(enable_p, 1);
+        vpt_set_stack_args(sp, geom, sun, count_p, 1, enable_p, 1);
+        assert(fme_vpt_add_pass_landscape(prop, sp) == 1);
+        unsigned expected_count = clamp_counts[ci] >= 6 ? 6 : clamp_counts[ci];
+        unsigned expected_pass = 505u + 8u * expected_count + 1u + 2u + 2u;
+        assert(expected_pass <= 558u);
+        assert(vpt_mock_find(0xba9ee0u)->a[1] == expected_pass);
+    }
+    vpt_mock_reset();
+    memcpy(vpt_mock_passes, passes, sizeof passes);
+    vpt_mock_rpa = rpa;
+    wrs32(rpa + 0x10, 0);
+    wrs16(prop + 0xc8, 5);
+    wrs16(count_p, 5);
+    vpt_set_stack_args(sp, geom, sun, count_p, 0, enable_p, 0);
+    assert(fme_vpt_add_pass_landscape(prop, sp) == 1);
+    assert(vpt_mock_count(0xba9ee0u) == 0 && vpt_mock_count(0xba8c50u) == 0);
+    assert(rds16(count_p) == 7 && rds8(enable_p) == 0);
+
+    /* LOD world adds pass 560 with the sun and sets cCurrLandTexture=9. */
+    wrs8(0x11f94abu, 1);
+    wrs32(prop + 0x24, 0);
+    for (int ncase = 0; ncase < 2; ncase++) {
+        vpt_mock_reset();
+        memcpy(vpt_mock_passes, passes, sizeof passes);
+        vpt_mock_rpa = rpa;
+        wrs32(rpa + 0x10, 0);
+        vpt_mock_set_seq(sc, ncase ? 3 : 0);
+        wrs16(count_p, 4);
+        wrs8(passes[1] + 0xbu, 0);
+        vpt_set_stack_args(sp, geom, sun, count_p, 1, enable_p, 0);
+        assert(fme_vpt_add_pass_landscape(prop, sp) == 1);
+        assert(vpt_mock_count(0xba9ee0u) == 2);
+        VptMockCall *lod = 0;
+        int apn = 0;
+        for (int i = 0; i < vpt_mock_ncalls; i++)
+            if (vpt_mock_calls[i].addr == 0xba9ee0u && apn++ == 1) lod = &vpt_mock_calls[i];
+        assert(lod && lod->th == rpa && lod->a[0] == geom && lod->a[1] == 560u &&
+               lod->a[2] == 0u && lod->a[3] == 1u && lod->a[4] == sun &&
+               lod->a[5] == 0 && lod->a[6] == 0 && lod->a[7] == 0);
+        assert(rds8(passes[1] + 0xbu) == 9);
+        assert(rds16(count_p) == 4);
+    }
+    /* flags[1] & 0x4000 disables the LOD pass and takes the count increment branch. */
+    wrs32(prop + 0x24, 0x4000u);
+    vpt_mock_reset();
+    memcpy(vpt_mock_passes, passes, sizeof passes);
+    vpt_mock_rpa = rpa;
+    wrs32(rpa + 0x10, 0);
+    vpt_mock_set_seq(sc, 3);
+    wrs16(count_p, 4);
+    vpt_set_stack_args(sp, geom, sun, count_p, 1, enable_p, 0);
+    assert(fme_vpt_add_pass_landscape(prop, sp) == 1);
+    assert(vpt_mock_count(0xba9ee0u) == 1 && rds16(count_p) == 5);
+    wrs32(prop + 0x24, 0);
+    wrs8(0x11f94abu, 0);
+
+    /* Invalid pointers: helper declines before touching guest state or calling the engine. */
+    vpt_mock_reset();
+    assert(fme_vpt_add_pass_landscape(0, sp) == 0);
+    assert(fme_vpt_add_pass_landscape(prop, 0) == 0);
+    vpt_set_stack_args(sp, 0, sun, count_p, 1, enable_p, 0);
+    assert(fme_vpt_add_pass_landscape(prop, sp) == 0);
+    vpt_set_stack_args(sp, geom, sun, 0, 1, enable_p, 0);
+    assert(fme_vpt_add_pass_landscape(prop, sp) == 0);
+    vpt_mock_reset();
+    memcpy(vpt_mock_passes, passes, sizeof passes);
+    vpt_mock_rpa = rpa;
+    wrs32(rpa + 0x10, 0);
+    vpt_mock_set_seq(sc, 1);
+    vpt_set_stack_args(sp, geom, sun, count_p, 1, 0, 0);
+    wrs16(count_p, 3);
+    assert(fme_vpt_add_pass_landscape(prop, sp) == 1);
+    assert(rds16(count_p) == 4);
+    assert(vpt_mock_ncalls > 0);
+    vpt_mock_reset();
+
+    /* Sorting, shape/multibound filtering and lit/NaN eligibility. */
+    uint32_t parent = fixture_alloc(0x20), vt = fixture_alloc(0x20);
+    uint32_t mbnode = fixture_alloc(0xb0), mb = fixture_alloc(0x10), shape = fixture_alloc(0x10);
+    wrs32(parent, vt);
+    wrs32(vt + 0x14, VPT_MOCK_FN_ISMB);
+    wrs32(geom + 0x18, parent);
+    wrs32(mbnode + 0xac, mb);
+    wrs32(mb + 0xc, shape);
+    for (int i = 0; i < 7; i++) {
+        vpt_set_point(sc[i], 10.0f + (float)i, 0.0f, 0.0f, 5.0f, 1, 1, 1, 1, 1, 1);
+        wrs32(sc[i] + 0xf8u, li[i]);
+    }
+    wrs32(sc[2] + 0xf8u, 0);                         /* null spLight */
+    wrsf(li[3] + 0xc4u, 0.0f);                       /* black/not lit */
+    wrsf(li[4] + 0x8cu, 12.0f);                      /* accepted by the shape bound */
+    wrsf(li[5] + 0x8cu, NAN);                        /* invalid translate */
+    uint32_t seq[] = {sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], sc[6]};
+    vpt_mock_reset();
+    vpt_mock_mbnode = mbnode;
+    vpt_mock_shape = shape;
+    vpt_mock_bound_fn = vpt_accept_selected;
+    vpt_mock_rpa = rpa;
+    wrs32(rpa + 0x10, 0);
+    memcpy(vpt_mock_passes, passes, sizeof passes);
+    vpt_mock_set_seq(seq, (int)(sizeof seq / sizeof seq[0]));
+    wrs16(prop + 0xc8, 5);
+    wrs16(count_p, 0);
+    vpt_set_stack_args(sp, geom, sun, count_p, 1, enable_p, 0);
+    assert(fme_vpt_add_pass_landscape(prop, sp) == 1);
+    assert(vpt_mock_calls[0].addr == 0xb70390u && vpt_mock_calls[0].a[0] == cambound);
+    assert(vpt_mock_calls[1].addr == VPT_MOCK_FN_ISMB && vpt_mock_calls[1].th == parent);
+    assert(vpt_mock_count(0xc382b0u) == 4);
+    VptMockCall *slcall = vpt_mock_find(0xba8c50u);
+    assert(slcall && slcall->a[1] == 4 && slcall->a[2] == sun);
+    assert(slcall->a[3] == sc[0] && slcall->a[4] == sc[1] && slcall->a[5] == sc[4] &&
+           slcall->a[6] == 0 && slcall->a[7] == 0);
+    assert(vpt_mock_find(0xba9ee0u)->a[1] == 505u + 8u * 5u);
+    /* Backing stores were not overrun by the bound checks. */
+    assert(rds32(iblk) == 0x0a0b0c0du && rds32(iblk + 8) == 0x0e0f1011u);
+    /* No shape: every lit active light qualifies, including the light rejected by AABB. */
+    vpt_mock_reset();
+    vpt_mock_set_seq(seq, (int)(sizeof seq / sizeof seq[0]));
+    vpt_mock_rpa = rpa;
+    wrs32(rpa + 0x10, 0);
+    memcpy(vpt_mock_passes, passes, sizeof passes);
+    wrs16(count_p, 0);
+    assert(fme_vpt_add_pass_landscape(prop, sp) == 1);
+    assert(vpt_mock_calls[0].addr == 0xb70390u && vpt_mock_calls[2].addr == 0xb70600u);
+    assert(vpt_mock_count(0xc382b0u) == 0);
+    slcall = vpt_mock_find(0xba8c50u);
+    assert(slcall && slcall->a[1] == 6 && slcall->a[3] == sc[0] && slcall->a[4] == sc[1] &&
+           slcall->a[5] == sc[4] && slcall->a[6] == sc[5] && slcall->a[7] == sc[6] &&
+           slcall->a[8] == 0);
+
+    wrs32(0x11f94abu, old_lod);
+    fme_vpt_cambound = old_cb;
+    fme_vpt_lightbound = old_lb;
+    fme_vpt_lightiter = old_it;
+    fx = old_fx;
+    heap = saved_heap;
+}
+
+static void test_vnv_phase5_terrain_lights(void) {
+    const FMEInterface *old_fx = fx;
+    uint32_t saved_heap = heap;
+    uint32_t old_plc = fme_vpt_plcolors, old_plp = fme_vpt_plpositions, old_pln = fme_vpt_plcount;
+    uint32_t old_ec = fme_vpt_e_plcolors, old_ep = fme_vpt_e_plpositions, old_en = fme_vpt_e_plcount;
+    uint32_t old_cb = fme_vpt_cambound;
+    unsigned old_maxp = fme_vpt_max_pointlights, old_maxl = fme_vpt_max_lights;
+    unsigned old_tlines = fme_vpt_trace_lines;
+    int old_tstate = fme_vpt_trace_state;
+    uint32_t old_scene = rds32(0x11f91c8u);
+    uint8_t old_hdr = rds8(0x11f941eu), old_interior = rds8(0x11f9427u);
+    float old_sun = rdsf(0x11f9190u), old_magic = rdsf(0x11f947cu);
+    float old_lp[4], old_lc[4], old_amb[4];
+    for (int i = 0; i < 4; i++) {
+        old_lp[i] = rdsf(0x11fd9a8u + 4u * i);
+        old_lc[i] = rdsf(0x11fa0d0u + 4u * i);
+        old_amb[i] = rdsf(0x11fa0c0u + 4u * i);
+    }
+    uint32_t old_pe[8];
+    for (int i = 0; i < 8; i++) old_pe[i] = rds32(0x11fec30u + 4u * i);
+    unsetenv("FME_VPT_TRACE");
+    fme_vpt_trace_state = -1;
+    vpt_mock_reset();
+    FMEInterface api = {.call = vpt_mock_call, .call_this = vpt_mock_call_this, .log = vpt_mock_log};
+    fx = &api;
+
+    uint32_t cblk = fixture_alloc(24u * 16u + 16u), pblk = fixture_alloc(24u * 16u + 16u);
+    uint32_t colors = cblk + 8, positions = pblk + 8;
+    wrs32(cblk, 0x12345678u);
+    wrs32(cblk + 4, 0x9abcdef0u);
+    wrs32(colors + 24u * 16u, 0x0badf00du);
+    wrs32(pblk, 0x0f1e2d3cu);
+    wrs32(pblk + 4, 0x4b5a6978u);
+    wrs32(positions + 24u * 16u, 0x88776655u);
+    fme_vpt_plcolors = colors;
+    fme_vpt_plpositions = positions;
+    fme_vpt_plcount = fixture_alloc(4);
+    uint32_t pe[8], entry_colors = fixture_alloc(0x28), entry_positions = fixture_alloc(0x28),
+             entry_count = fixture_alloc(0x28);
+    for (int i = 0; i < 8; i++) {
+        pe[i] = fixture_alloc(0x28);
+        wrs8(pe[i] + 8u, (i == 2 || i == 7) ? 1 : 0);
+        wrs32(pe[i] + 0x20u, 0x55u);
+        wrs32(0x11fec30u + 4u * i, pe[i]);
+    }
+    fme_vpt_e_plcolors = entry_colors;
+    fme_vpt_e_plpositions = entry_positions;
+    fme_vpt_e_plcount = entry_count;
+    wrs8(entry_colors + 8u, 0); wrs32(entry_colors + 0x20u, 0x66u);
+    wrs8(entry_positions + 8u, 0); wrs32(entry_positions + 0x20u, 0x77u);
+    wrs8(entry_count + 8u, 1); wrs32(entry_count + 0x20u, 1);
+
+    uint32_t scene = fixture_alloc(0x1f0);
+    wrs32(0x11f91c8u, scene);
+    wrsf(scene + 0x1e4u, 10.0f); wrsf(scene + 0x1e8u, 20.0f); wrsf(scene + 0x1ecu, 30.0f);
+    wrs8(0x11f941eu, 0); wrs8(0x11f9427u, 0);
+    wrsf(0x11f9190u, 1.0f); wrsf(0x11f947cu, 0.0f);
+    for (int i = 0; i < 4; i++) {
+        wrsf(0x11fd9a8u + 4u * i, 9000.0f + i);
+        wrsf(0x11fa0d0u + 4u * i, 8000.0f + i);
+        wrsf(0x11fa0c0u + 4u * i, 7000.0f + i);
+    }
+    uint32_t prop = fixture_alloc(0x100), pass = fixture_alloc(0x40), stack = fixture_alloc(0x60);
+    uint32_t transform = fixture_alloc(0x40), arr = fixture_alloc(32 * 4);
+    vpt_mock_rpa = 0;
+    wrsf(prop + 0x6cu, 1.0f);
+    wrsf(transform + 0x30u, 2.0f);
+
+    uint32_t sl[32], ll[32];
+    for (int i = 0; i < 32; i++) ll[i] = vpt_make_light_fixture(&sl[i], 1);
+    for (int i = 0; i < 27; i++) {
+        float r = 0.01f * (float)(i + 1), g = 0.02f * (float)(i + 1),
+              b = 0.03f * (float)(i + 1);
+        vpt_set_point(sl[i], (float)(i + 1), (float)(i + 2), (float)(i + 3),
+                      4.0f + (float)i, r, g, b, 1.0f, 0.5f + 0.01f * (float)i, 1.0f);
+    }
+    float id[16];
+    vpt_identity(id);
+    vpt_set_update_stack(stack, prop, pass, transform, id, 503u);
+
+    const int counts[] = {0, 1, 3, 4, 6, 7, 12, 13, 24, 27};
+    for (size_t ci = 0; ci < sizeof counts / sizeof counts[0]; ci++) {
+        int n = counts[ci];
+        uint32_t used = n > 24 ? 24 : (uint32_t)n;
+        vpt_set_pass_list(pass, arr, sl, (uint32_t)n);
+        wrs8(pe[2] + 8u, 1); wrs8(pe[7] + 8u, 1);
+        wrs32(pe[2] + 0x20u, 0x55u); wrs32(pe[7] + 0x20u, 0x55u);
+        wrs8(entry_colors + 8u, 0); wrs32(entry_colors + 0x20u, 0x66u);
+        wrs8(entry_positions + 8u, 0); wrs32(entry_positions + 0x20u, 0x77u);
+        wrsf(fme_vpt_plcount, 99.0f);
+        assert(fme_vpt_update_lights_call(0x20000, stack) == 1);
+        assert(rdsf(fme_vpt_plcount) == (float)used);
+        assert(rds8(entry_colors + 8u) == 1 && rds32(entry_colors + 0x20u) == used);
+        assert(rds8(entry_positions + 8u) == 1 && rds32(entry_positions + 0x20u) == used);
+        assert(rds8(entry_count + 8u) == 1 && rds32(entry_count + 0x20u) == 1);
+        assert(rds32(pe[2] + 0x20u) == 0 && rds32(pe[7] + 0x20u) == 0);
+        for (uint32_t i = 0; i < 24; i++) {
+            uint32_t cp = colors + 16u * i, pp = positions + 16u * i;
+            if (i < used) {
+                float r = 0.01f * (float)(i + 1), g = 0.02f * (float)(i + 1),
+                      b = 0.03f * (float)(i + 1);
+                assert(fabsf(rdsf(cp) - r) < 1e-5f && fabsf(rdsf(cp + 4u) - g) < 1e-5f &&
+                       fabsf(rdsf(cp + 8u) - b) < 1e-5f &&
+                       fabsf(rdsf(cp + 12u) - (0.5f + 0.01f * (float)i)) < 1e-5f);
+                assert(fabsf(rdsf(pp) - ((float)i + 11.0f)) < 1e-5f &&
+                       fabsf(rdsf(pp + 4u) - ((float)i + 22.0f)) < 1e-5f &&
+                       fabsf(rdsf(pp + 8u) - ((float)i + 33.0f)) < 1e-5f &&
+                       fabsf(rdsf(pp + 12u) - ((4.0f + (float)i) / 2.0f)) < 1e-5f);
+            } else {
+                for (int j = 0; j < 4; j++)
+                    assert(rdsf(cp + 4u * j) == 0.0f && rdsf(pp + 4u * j) == 0.0f);
+            }
+        }
+    }
+    assert(rds32(cblk) == 0x12345678u && rds32(cblk + 4) == 0x9abcdef0u);
+    assert(rds32(colors + 24u * 16u) == 0x0badf00du);
+    assert(rds32(pblk) == 0x0f1e2d3cu && rds32(pblk + 4) == 0x4b5a6978u);
+    assert(rds32(positions + 24u * 16u) == 0x88776655u);
+
+    /* Full matrix transform (including perspective divide) and radius/scale. */
+    wrsf(scene + 0x1e4u, 0.0f); wrsf(scene + 0x1e8u, 0.0f); wrsf(scene + 0x1ecu, 0.0f);
+    float m16[16];
+    for (int i = 0; i < 16; i++) m16[i] = (float)(i + 1);
+    vpt_set_point(sl[0], 1.0f, 2.0f, 3.0f, 8.0f, 0.5f, 0.25f, 0.75f, 1.0f, 0.8f, 1.0f);
+    vpt_set_update_stack(stack, prop, pass, transform, m16, 503u);
+    vpt_set_pass_list(pass, arr, sl, 1);
+    wrsf(transform + 0x30u, 4.0f);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1);
+    assert(rdsf(fme_vpt_plcount) == 1.0f);
+    {
+        uint32_t pp = positions, cp = colors;
+        assert(fabsf(rdsf(pp) - 51.0f / 72.0f) < 1e-5f);
+        assert(fabsf(rdsf(pp + 4u) - 58.0f / 72.0f) < 1e-5f);
+        assert(fabsf(rdsf(pp + 8u) - 65.0f / 72.0f) < 1e-5f);
+        assert(fabsf(rdsf(pp + 12u) - 2.0f) < 1e-5f);
+        assert(fabsf(rdsf(cp) - 0.5f) < 1e-5f && fabsf(rdsf(cp + 4u) - 0.25f) < 1e-5f &&
+               fabsf(rdsf(cp + 8u) - 0.75f) < 1e-5f && fabsf(rdsf(cp + 12u) - 0.8f) < 1e-5f);
+    }
+
+    /* Directional light transform, sun constants and magic night-eye ambient. */
+    uint32_t dsl[4], dli[4];
+    for (int i = 0; i < 4; i++) dli[i] = vpt_make_light_fixture(&dsl[i], 0);
+    float rot[16] = {
+        0, 1, 0, 0,
+        -1, 0, 0, 0,
+        0, 0, 2, 0,
+        0, 0, 0, 1
+    };
+    vpt_set_directional(dsl[0], 3.0f, 4.0f, 0.0f, 0.4f, 0.5f, 0.6f, 1.0f, 0.7f, 0.5f,
+                        0.2f, 0.4f, 0.6f);
+    vpt_set_update_stack(stack, prop, pass, transform, rot, 503u);
+    wrsf(transform + 0x30u, 2.0f);
+    vpt_set_pass_list(pass, arr, dsl, 1);
+    wrsf(prop + 0x6cu, 1.0f);
+    wrs8(0x11f941eu, 0); wrs8(0x11f9427u, 0); wrsf(0x11f947cu, 0.0f);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1);
+    assert(fabsf(rdsf(0x11fd9a8u) - 0.8f) < 1e-5f);
+    assert(fabsf(rdsf(0x11fd9acu) - -0.6f) < 1e-5f);
+    assert(fabsf(rdsf(0x11fd9b0u)) < 1e-5f && fabsf(rdsf(0x11fd9b4u) - 1.0f) < 1e-5f);
+    assert(fabsf(rdsf(0x11fa0d0u) - 0.2f) < 1e-5f && fabsf(rdsf(0x11fa0d4u) - 0.25f) < 1e-5f &&
+           fabsf(rdsf(0x11fa0d8u) - 0.3f) < 1e-5f && fabsf(rdsf(0x11fa0dcu) - 0.7f) < 1e-5f);
+    assert(fabsf(rdsf(0x11fa0c0u) - 0.2f) < 1e-5f && fabsf(rdsf(0x11fa0c4u) - 0.4f) < 1e-5f &&
+           fabsf(rdsf(0x11fa0c8u) - 0.6f) < 1e-5f && fabsf(rdsf(0x11fa0ccu) - 1.0f) < 1e-5f);
+    assert(rds32(pe[2] + 0x20u) == 1 && rds32(pe[7] + 0x20u) == 1);
+    assert(rdsf(fme_vpt_plcount) == 0.0f &&
+           rds8(entry_colors + 8u) == 1 && rds32(entry_colors + 0x20u) == 0 &&
+           rds8(entry_positions + 8u) == 1 && rds32(entry_positions + 0x20u) == 0);
+    /* Magic night-eye: luminance <= magic scales (ambient + 0.1). */
+    wrsf(0x11f947cu, 0.5f);
+    wrsf(dli[0] + 0xc8u, 0.1f); wrsf(dli[0] + 0xccu, 0.1f); wrsf(dli[0] + 0xd0u, 0.1f);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1);
+    {
+        float base = 0.1f;
+        float lum = base * 0.33f + base * 0.34f + base + 0.33f;
+        float mult = 0.5f / lum;
+        float expect = (base + 0.1f) * mult;
+        assert(fabsf(rdsf(0x11fa0c0u) - expect) < 1e-4f &&
+               fabsf(rdsf(0x11fa0c4u) - expect) < 1e-4f &&
+               fabsf(rdsf(0x11fa0c8u) - expect) < 1e-4f);
+    }
+    /* Magic night-eye: luminance > magic leaves mult=1 (still adds 0.1). */
+    wrsf(0x11f947cu, 0.2f);
+    wrsf(dli[0] + 0xc8u, 0.4f); wrsf(dli[0] + 0xccu, 0.4f); wrsf(dli[0] + 0xd0u, 0.4f);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1);
+    assert(fabsf(rdsf(0x11fa0c0u) - 0.5f) < 1e-4f &&
+           fabsf(rdsf(0x11fa0c4u) - 0.5f) < 1e-4f &&
+           fabsf(rdsf(0x11fa0c8u) - 0.5f) < 1e-4f);
+    /* Magic night-eye: non-positive luminance becomes the magic scalar * forced. */
+    wrsf(0x11f947cu, 0.5f);
+    wrsf(prop + 0x6cu, 0.5f);
+    wrsf(dli[0] + 0xc8u, -1.0f); wrsf(dli[0] + 0xccu, -1.0f); wrsf(dli[0] + 0xd0u, -1.0f);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1);
+    assert(fabsf(rdsf(0x11fa0c0u) - 0.25f) < 1e-5f &&
+           fabsf(rdsf(0x11fa0c4u) - 0.25f) < 1e-5f &&
+           fabsf(rdsf(0x11fa0c8u) - 0.25f) < 1e-5f);
+    /* Last directional light wins, including invalid trailing directional ignored. */
+    wrsf(prop + 0x6cu, 1.0f); wrsf(0x11f947cu, 0.0f);
+    vpt_set_directional(dsl[1], 0.0f, 0.0f, -2.0f, 0.7f, 0.1f, 0.2f, 1.0f, 0.9f, 1.0f,
+                        0.5f, 0.5f, 0.5f);
+    vpt_set_directional(dsl[2], 0.0f, 0.0f, 0.0f, 0.9f, 0.9f, 0.9f, 1.0f, 1.0f, 1.0f,
+                        0.9f, 0.9f, 0.9f);
+    uint32_t dlist[] = {dsl[0], dsl[1], dsl[2]};
+    vpt_set_pass_list(pass, arr, dlist, 3);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1);
+    assert(fabsf(rdsf(0x11fa0d0u) - 0.7f) < 1e-5f && fabsf(rdsf(0x11fa0d4u) - 0.1f) < 1e-5f &&
+           fabsf(rdsf(0x11fa0d8u) - 0.2f) < 1e-5f && fabsf(rdsf(0x11fa0dcu) - 0.9f) < 1e-5f);
+    assert(fabsf(rdsf(0x11fa0c0u) - 0.5f) < 1e-5f && fabsf(rdsf(0x11fa0dcu) - 0.9f) < 1e-5f);
+
+    /* HDR/non-HDR dimmer capping, forced darkness, interior sunlight dimmer. */
+    wrsf(scene + 0x1e4u, 0.0f); wrsf(scene + 0x1e8u, 0.0f); wrsf(scene + 0x1ecu, 0.0f);
+    vpt_set_update_stack(stack, prop, pass, transform, id, 503u);
+    vpt_set_point(sl[0], 1.0f, 2.0f, 3.0f, 4.0f, 0.5f, 0.25f, 0.1f, 2.0f, 0.6f, 0.75f);
+    vpt_set_directional(dsl[0], 0.0f, 0.0f, -1.0f, 0.2f, 0.4f, 0.8f, 2.0f, 0.3f, 0.75f,
+                        0.2f, 0.4f, 0.6f);
+    vpt_set_pass_list(pass, arr, sl, 1);
+    wrsf(prop + 0x6cu, 1.0f); wrsf(transform + 0x30u, 1.0f);
+    wrs8(0x11f941eu, 0); wrs8(0x11f9427u, 0);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1);
+    assert(fabsf(rdsf(colors) - 0.375f) < 1e-5f && fabsf(rdsf(colors + 4u) - 0.1875f) < 1e-5f &&
+           fabsf(rdsf(colors + 8u) - 0.075f) < 1e-5f);
+    wrs8(0x11f941eu, 1); wrs8(0x11f9427u, 0); wrsf(0x11f9190u, 0.25f);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1);
+    assert(fabsf(rdsf(colors) - 0.75f) < 1e-5f && fabsf(rdsf(colors + 4u) - 0.375f) < 1e-5f &&
+           fabsf(rdsf(colors + 8u) - 0.15f) < 1e-5f);
+    wrsf(prop + 0x6cu, 0.5f);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1);
+    assert(rdsf(colors) == 0.0f && rdsf(colors + 4u) == 0.0f && rdsf(colors + 8u) == 0.0f);
+    assert(rdsf(fme_vpt_plcount) == 1.0f);
+    /* Directional: HDR + exterior applies SunlightDimmer; interior/non-HDR does not. */
+    vpt_set_pass_list(pass, arr, dsl, 1);
+    wrsf(prop + 0x6cu, 0.5f);
+    wrs8(0x11f941eu, 1); wrs8(0x11f9427u, 0);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1);
+    assert(fabsf(rdsf(0x11fa0d0u) - 0.2f * 0.1875f) < 1e-5f &&
+           fabsf(rdsf(0x11fa0d4u) - 0.4f * 0.1875f) < 1e-5f &&
+           fabsf(rdsf(0x11fa0d8u) - 0.8f * 0.1875f) < 1e-5f);
+    assert(fabsf(rdsf(0x11fa0c0u) - 0.2f) < 1e-5f);
+    wrs8(0x11f9427u, 1);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1);
+    assert(fabsf(rdsf(0x11fa0d0u) - 0.2f * 0.75f) < 1e-5f &&
+           fabsf(rdsf(0x11fa0d4u) - 0.4f * 0.75f) < 1e-5f &&
+           fabsf(rdsf(0x11fa0d8u) - 0.8f * 0.75f) < 1e-5f);
+    assert(fabsf(rdsf(0x11fa0c0u) - 0.2f) < 1e-5f);
+    wrs8(0x11f941eu, 0); wrs8(0x11f9427u, 0);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1);
+    assert(fabsf(rdsf(0x11fa0d0u) - 0.2f * 0.375f) < 1e-5f &&
+           fabsf(rdsf(0x11fa0c0u) - 0.1f) < 1e-5f);
+
+    /* Eligibility: null/ambient/NaN/zero-scale/invalid-direction records are skipped. */
+    wrsf(prop + 0x6cu, 1.0f); wrsf(0x11f947cu, 0.0f); wrsf(0x11f9190u, 1.0f);
+    wrsf(transform + 0x30u, 1.0f);
+    uint32_t bad_null = fixture_alloc(0x100); /* spLight stays null */
+    uint32_t bad_amb = sl[1];
+    wrs8(bad_amb + 0xf5u, 1);
+    uint32_t bad_sl[8], bad_li[8];
+    for (int i = 0; i < 8; i++) bad_li[i] = vpt_make_light_fixture(&bad_sl[i], 1);
+    for (int i = 0; i < 8; i++)
+        vpt_set_point(bad_sl[i], 1.0f, 1.0f, 1.0f, 5.0f, 1, 1, 1, 1, 1, 1);
+    wrsf(bad_li[0] + 0xd4u, NAN);          /* NaN diff */
+    wrsf(bad_li[1] + 0xc4u, NAN);          /* NaN dimmer */
+    wrsf(bad_li[2] + 0xd4u, NAN);          /* NaN diff + NaN fade/LOD below */
+    wrsf(bad_sl[2] + 0xd0u, NAN);          /* NaN LOD dimmer */
+    wrsf(bad_sl[2] + 0xd4u, NAN);          /* NaN fade */
+    wrsf(bad_li[3] + 0xe0u, NAN);          /* NaN radius */
+    wrsf(bad_li[4] + 0xe0u, -1.0f);        /* negative radius */
+    wrsf(bad_li[5] + 0x8cu, NAN);          /* NaN translate */
+    wrsf(bad_li[6] + 0xf0u, NAN);          /* NaN direction */
+    wrs8(bad_sl[6] + 0xf4u, 0);            /* ...on a directional light */
+    wrsf(bad_li[7] + 0xf0u, 0.0f); wrsf(bad_li[7] + 0xf4u, 0.0f); wrsf(bad_li[7] + 0xf8u, 0.0f);
+    uint32_t bad_dir = bad_sl[7];
+    wrs8(bad_dir + 0xf4u, 0);              /* directional flag, zero direction */
+    uint32_t good_dir_sl, good_dir_l = vpt_make_light_fixture(&good_dir_sl, 0);
+    vpt_set_directional(good_dir_sl, 0.0f, 0.0f, -1.0f, 0.3f, 0.6f, 0.9f, 1.0f, 1.0f, 1.0f,
+                        0.1f, 0.2f, 0.3f);
+    vpt_set_point(sl[0], 1.0f, 2.0f, 3.0f, 5.0f, 0.5f, 0.5f, 0.5f, 1.0f, 0.4f, 1.0f);
+    uint32_t filter_list[] = {
+        0, sl[0], bad_null, bad_amb, bad_sl[0], bad_sl[1], bad_sl[2], bad_sl[3], bad_sl[4],
+        bad_sl[5], bad_sl[6], bad_dir, good_dir_sl, sl[2]
+    };
+    vpt_set_pass_list(pass, arr, filter_list, sizeof filter_list / sizeof filter_list[0]);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1);
+    assert(rdsf(fme_vpt_plcount) == 2.0f);
+    assert(rds32(pe[2] + 0x20u) == 1 && rds32(pe[7] + 0x20u) == 1);
+    assert(fabsf(rdsf(0x11fa0d0u) - 0.3f) < 1e-5f && fabsf(rdsf(0x11fa0d8u) - 0.9f) < 1e-5f);
+    assert(fabsf(rdsf(0x11fd9a8u)) < 1e-5f && fabsf(rdsf(0x11fd9acu)) < 1e-5f &&
+           fabsf(rdsf(0x11fd9b0u) - 1.0f) < 1e-5f);
+    assert(fabsf(rdsf(colors) - 0.5f) < 1e-5f && fabsf(rdsf(colors + 12u) - 0.4f) < 1e-5f);
+    /* Degenerate transform scale rejects point lights but not directional lights. */
+    wrsf(transform + 0x30u, 0.0f);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1);
+    assert(rdsf(fme_vpt_plcount) == 0.0f);
+    assert(fabsf(rdsf(0x11fa0d0u) - 0.3f) < 1e-5f);
+    wrsf(transform + 0x30u, 1.0f);
+    /* A zero/NaN perspective w rejects point lights. */
+    float zw[16]; vpt_identity(zw); zw[15] = 0.0f;
+    vpt_set_update_stack(stack, prop, pass, transform, zw, 503u);
+    vpt_set_pass_list(pass, arr, sl, 1);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1);
+    assert(rdsf(fme_vpt_plcount) == 0.0f);
+    vpt_set_update_stack(stack, prop, pass, transform, id, 503u);
+
+    /* Stale pointlight state: 24 -> 0, 24 -> 3, non-landscape fallback, boundaries. */
+    wrs8(sl[1] + 0xf5u, 0);
+    vpt_set_pass_list(pass, arr, sl, 24);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1 && rdsf(fme_vpt_plcount) == 24.0f);
+    vpt_set_pass_list(pass, arr, sl, 0);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1 && rdsf(fme_vpt_plcount) == 0.0f);
+    assert(rds8(entry_colors + 8u) == 1 && rds32(entry_colors + 0x20u) == 0);
+    assert(rds8(entry_positions + 8u) == 1 && rds32(entry_positions + 0x20u) == 0);
+    for (uint32_t i = 0; i < 24; i++)
+        for (int j = 0; j < 4; j++)
+            assert(rdsf(colors + 16u * i + 4u * j) == 0.0f &&
+                   rdsf(positions + 16u * i + 4u * j) == 0.0f);
+    vpt_set_pass_list(pass, arr, sl, 3);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1 && rdsf(fme_vpt_plcount) == 3.0f);
+    for (uint32_t i = 3; i < 24; i++)
+        assert(rdsf(colors + 16u * i) == 0.0f && rdsf(positions + 16u * i) == 0.0f);
+    /* Non-landscape / LOD pass clears pointlights and disables their entries, leaving sun sentinels. */
+    for (int i = 0; i < 4; i++) {
+        wrsf(0x11fd9a8u + 4u * i, 9100.0f + i);
+        wrsf(0x11fa0d0u + 4u * i, 8100.0f + i);
+        wrsf(0x11fa0c0u + 4u * i, 7100.0f + i);
+    }
+    wrs32(pe[2] + 0x20u, 0x21u); wrs32(pe[7] + 0x20u, 0x22u);
+    const uint32_t nonland[] = {502, 559, 560};
+    for (size_t i = 0; i < sizeof nonland / sizeof nonland[0]; i++) {
+        wrs32(stack + 0x4cu, nonland[i]);
+        assert(fme_vpt_update_lights_call(0x20000, stack) == 0);
+        assert(rdsf(fme_vpt_plcount) == 0.0f);
+        assert(rds8(entry_colors + 8u) == 0 && rds32(entry_colors + 0x20u) == 0);
+        assert(rds8(entry_positions + 8u) == 0 && rds32(entry_positions + 0x20u) == 0);
+        assert(rds8(entry_count + 8u) == 1 && rds32(entry_count + 0x20u) == 1);
+        assert(rds32(pe[2] + 0x20u) == 0x21u && rds32(pe[7] + 0x20u) == 0x22u);
+        assert(rdsf(0x11fa0d0u) == 8100.0f && rdsf(0x11fd9a8u) == 9100.0f &&
+               rdsf(0x11fa0c0u) == 7100.0f);
+    }
+    assert(rdsf(fme_vpt_plcount) == 0.0f && rdsf(colors) == 0.0f && rdsf(positions) == 0.0f);
+    /* Landscape boundaries 503..558 are native. */
+    vpt_set_pass_list(pass, arr, sl, 1);
+    const uint32_t land[] = {503, 558};
+    for (size_t i = 0; i < sizeof land / sizeof land[0]; i++) {
+        wrs32(stack + 0x4cu, land[i]);
+        assert(fme_vpt_update_lights_call(0x20000, stack) == 1 && rdsf(fme_vpt_plcount) == 1.0f);
+        assert(fabsf(rdsf(positions) - 1.0f) < 1e-5f);
+        wrs32(stack + 0x4cu, 503u);
+    }
+
+    /* Register enable combinations and pixel-entry gating. */
+    vpt_set_pass_list(pass, arr, sl, 3);
+    struct { uint8_t e2, e7, c_en, p_en; } combos[] = {
+        {0, 1, 0, 1}, {1, 0, 1, 1}, {0, 0, 0, 0}, {1, 1, 1, 1}
+    };
+    for (size_t i = 0; i < sizeof combos / sizeof combos[0]; i++) {
+        wrs8(pe[2] + 8u, combos[i].e2);
+        wrs8(pe[7] + 8u, combos[i].e7);
+        wrs32(pe[2] + 0x20u, 0x33u); wrs32(pe[7] + 0x20u, 0x44u);
+        assert(fme_vpt_update_lights_call(0x20000, stack) == 1);
+        assert(rds8(entry_colors + 8u) == combos[i].c_en &&
+               rds32(entry_colors + 0x20u) == (combos[i].c_en ? 3u : 0u));
+        assert(rds8(entry_positions + 8u) == combos[i].p_en &&
+               rds32(entry_positions + 0x20u) == (combos[i].p_en ? 3u : 0u));
+        assert(rds32(pe[2] + 0x20u) == 0 && rds32(pe[7] + 0x20u) == 0);
+    }
+    wrs8(pe[2] + 8u, 1); wrs8(pe[7] + 8u, 1);
+
+    /* Invalid pointer inputs decline without touching existing state. */
+    vpt_set_pass_list(pass, arr, sl, 2);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1 && rdsf(fme_vpt_plcount) == 2.0f);
+    wrs32(stack, 0);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 0 && rdsf(fme_vpt_plcount) == 2.0f);
+    wrs32(stack, prop); wrs32(stack + 4u, 0);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 0 && rdsf(fme_vpt_plcount) == 2.0f);
+    wrs32(stack + 4u, pass); wrs32(stack + 0x48u, 0);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 0 && rdsf(fme_vpt_plcount) == 2.0f);
+    wrs32(stack + 0x48u, transform);
+    assert(fme_vpt_update_lights_call(0x20000, 0) == 0 && rdsf(fme_vpt_plcount) == 2.0f);
+    /* Invalid scene-light array pointer is treated as no lights, not dereferenced. */
+    wrs8(pass + 9u, 3);
+    wrs32(pass + 0xcu, 0x1234u);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1 && rdsf(fme_vpt_plcount) == 0.0f);
+
+    /* Reinitialize clears pointlight state and resets the camera bound. */
+    vpt_set_pass_list(pass, arr, sl, 24);
+    wrs32(pass + 0xcu, arr);
+    assert(fme_vpt_update_lights_call(0x20000, stack) == 1 && rdsf(fme_vpt_plcount) == 24.0f);
+    uint32_t tmp_cb = fixture_alloc(0x10);
+    fme_vpt_cambound = tmp_cb;
+    for (int i = 0; i < 4; i++) wrsf(tmp_cb + 4u * i, 123.0f);
+    vpt_mock_reset();
+    fme_vpt_reinitialize(0x20000);
+    assert(vpt_mock_count(0xb78980u) == 1 && rdsf(fme_vpt_plcount) == 0.0f);
+    assert(rds8(entry_colors + 8u) == 0 && rds32(entry_colors + 0x20u) == 0);
+    assert(rds8(entry_positions + 8u) == 0 && rds32(entry_positions + 0x20u) == 0);
+    assert(rds8(entry_count + 8u) == 1 && rds32(entry_count + 0x20u) == 1);
+    assert(rdsf(colors) == 0.0f && rdsf(positions) == 0.0f);
+    assert(rdsf(tmp_cb) == 0.0f && rdsf(tmp_cb + 4u) == 0.0f && rdsf(tmp_cb + 8u) == 0.0f &&
+           fabsf(rdsf(tmp_cb + 12u) - 70.0f) < 1e-5f);
+
+    unsetenv("FME_VPT_TRACE");
+    fme_vpt_trace_state = old_tstate;
+    fme_vpt_trace_lines = old_tlines;
+    fme_vpt_max_pointlights = old_maxp;
+    fme_vpt_max_lights = old_maxl;
+    fme_vpt_plcolors = old_plc; fme_vpt_plpositions = old_plp; fme_vpt_plcount = old_pln;
+    fme_vpt_e_plcolors = old_ec; fme_vpt_e_plpositions = old_ep; fme_vpt_e_plcount = old_en;
+    fme_vpt_cambound = old_cb;
+    wrs32(0x11f91c8u, old_scene);
+    wrs8(0x11f941eu, old_hdr); wrs8(0x11f9427u, old_interior);
+    wrsf(0x11f9190u, old_sun); wrsf(0x11f947cu, old_magic);
+    for (int i = 0; i < 4; i++) {
+        wrsf(0x11fd9a8u + 4u * i, old_lp[i]);
+        wrsf(0x11fa0d0u + 4u * i, old_lc[i]);
+        wrsf(0x11fa0c0u + 4u * i, old_amb[i]);
+    }
+    for (int i = 0; i < 8; i++) wrs32(0x11fec30u + 4u * i, old_pe[i]);
+    fx = old_fx;
+    heap = saved_heap;
+}
+
+static void test_vnv_phase5_terrain_trace(void) {
+    const FMEInterface *old_fx = fx;
+    uint32_t saved_heap = heap;
+    uint32_t old_plc = fme_vpt_plcolors, old_plp = fme_vpt_plpositions, old_pln = fme_vpt_plcount;
+    uint32_t old_ec = fme_vpt_e_plcolors, old_ep = fme_vpt_e_plpositions, old_en = fme_vpt_e_plcount;
+    uint32_t old_cb = fme_vpt_cambound, old_lb = fme_vpt_lightbound, old_it = fme_vpt_lightiter;
+    unsigned old_maxp = fme_vpt_max_pointlights, old_maxl = fme_vpt_max_lights;
+    unsigned old_tlines = fme_vpt_trace_lines;
+    int old_tstate = fme_vpt_trace_state;
+    uint32_t old_scene = rds32(0x11f91c8u);
+    uint8_t old_hdr = rds8(0x11f941eu), old_interior = rds8(0x11f9427u);
+    float old_sun = rdsf(0x11f9190u), old_magic = rdsf(0x11f947cu);
+    uint32_t old_pe[8];
+    for (int i = 0; i < 8; i++) old_pe[i] = rds32(0x11fec30u + 4u * i);
+    float old_lp[4], old_lc[4], old_amb[4];
+    for (int i = 0; i < 4; i++) {
+        old_lp[i] = rdsf(0x11fd9a8u + 4u * i);
+        old_lc[i] = rdsf(0x11fa0d0u + 4u * i);
+        old_amb[i] = rdsf(0x11fa0c0u + 4u * i);
+    }
+    char old_trace[32] = "";
+    const char *tv = getenv("FME_VPT_TRACE");
+    if (tv) snprintf(old_trace, sizeof old_trace, "%s", tv);
+    unsetenv("FME_VPT_TRACE");
+    fme_vpt_trace_state = -1;
+    vpt_mock_reset();
+    FMEInterface api = {.call = vpt_mock_call, .call_this = vpt_mock_call_this, .log = vpt_mock_log};
+    fx = &api;
+
+    uint32_t prop = fixture_alloc(0x100), geom = fixture_alloc(0x20), sun = fixture_alloc(0x20);
+    uint32_t rpa = fixture_alloc(0x20), rpa_base = fixture_alloc(8 * 4), passes[8];
+    for (int i = 0; i < 8; i++) passes[i] = fixture_alloc(0x20);
+    memcpy(vpt_mock_passes, passes, sizeof passes);
+    wrs32(prop + 0x3c, rpa);
+    wrs32(rpa + 4, rpa_base);
+    wrs32(rpa + 0x10, 0);
+    wrs16(prop + 0xc8, 5);
+    fme_vpt_cambound = fixture_alloc(16);
+    fme_vpt_lightbound = fixture_alloc(16);
+    fme_vpt_lightiter = fixture_alloc(4);
+    wrs32(fme_vpt_cambound + 12, 70.0f);
+
+    uint32_t psl[4], pl[4];
+    for (int i = 0; i < 4; i++) pl[i] = vpt_make_light_fixture(&psl[i], 1);
+    vpt_set_point(psl[0], 1.0f, 2.0f, 3.0f, 6.0f, 0.5f, 0.4f, 0.3f, 1.0f, 0.9f, 1.0f);
+    vpt_set_point(psl[1], 4.0f, 5.0f, 6.0f, 8.0f, 0.2f, 0.3f, 0.4f, 1.0f, 0.8f, 1.0f);
+    uint32_t add_sp = fixture_alloc(0x30), count_p = fixture_alloc(4), enable_p = fixture_alloc(4);
+    vpt_mock_rpa = rpa;
+    vpt_mock_set_seq(psl, 2);
+    vpt_set_stack_args(add_sp, geom, sun, count_p, 1, enable_p, 1);
+    setenv("FME_VPT_TRACE", "1", 1);
+    fme_vpt_trace_state = -1;
+    fme_vpt_trace_lines = 0;
+    fme_vpt_trace_hist_n = 0;
+    vpt_mock_logbuf[0] = 0;
+    vpt_mock_logn = 0;
+    assert(fme_vpt_add_pass_landscape(prop, add_sp) == 1);
+    assert(strstr(vpt_mock_logbuf, "vpt: addpass pass="));
+    assert(strstr(vpt_mock_logbuf, "eligible=2"));
+    assert(strstr(vpt_mock_logbuf, "selected=2"));
+    assert(strstr(vpt_mock_logbuf, "uploaded=3"));
+    assert(strstr(vpt_mock_logbuf, "points=2"));
+    assert(strstr(vpt_mock_logbuf, "canopy=1"));
+    assert(strstr(vpt_mock_logbuf, "add=1"));
+
+    uint32_t colors = fixture_alloc(24u * 16u), positions = fixture_alloc(24u * 16u);
+    uint32_t count_buf = fixture_alloc(4);
+    uint32_t pe[8], ec = fixture_alloc(0x28), ep = fixture_alloc(0x28), en = fixture_alloc(0x28);
+    for (int i = 0; i < 8; i++) {
+        pe[i] = fixture_alloc(0x28);
+        wrs32(0x11fec30u + 4u * i, pe[i]);
+    }
+    wrs8(pe[2] + 8u, 1); wrs8(pe[7] + 8u, 1);
+    wrs32(pe[2] + 0x20u, 0); wrs32(pe[7] + 0x20u, 0);
+    fme_vpt_plcolors = colors; fme_vpt_plpositions = positions; fme_vpt_plcount = count_buf;
+    fme_vpt_e_plcolors = ec; fme_vpt_e_plpositions = ep; fme_vpt_e_plcount = en;
+    wrs8(ec + 8u, 0); wrs32(ec + 0x20u, 0);
+    wrs8(ep + 8u, 0); wrs32(ep + 0x20u, 0);
+    wrs8(en + 8u, 1); wrs32(en + 0x20u, 1);
+    uint32_t scene = fixture_alloc(0x1f0);
+    wrs32(0x11f91c8u, scene);
+    wrs8(0x11f941eu, 0); wrs8(0x11f9427u, 0);
+    wrsf(0x11f9190u, 1.0f); wrsf(0x11f947cu, 0.0f);
+    wrsf(prop + 0x6cu, 1.0f);
+    uint32_t pass = fixture_alloc(0x40), update_sp = fixture_alloc(0x60), arr = fixture_alloc(32 * 4);
+    uint32_t transform = fixture_alloc(0x40);
+    wrsf(transform + 0x30u, 1.0f);
+    float id[16]; vpt_identity(id);
+    vpt_set_update_stack(update_sp, prop, pass, transform, id, 503u);
+    uint32_t dirl, dirsl = 0;
+    dirl = vpt_make_light_fixture(&dirsl, 0);
+    vpt_set_directional(dirsl, 0.0f, 0.0f, -2.0f, 0.4f, 0.5f, 0.6f, 1.0f, 0.7f, 1.0f,
+                        0.2f, 0.3f, 0.4f);
+    uint32_t three[] = {psl[0], psl[1], dirsl};
+    vpt_set_pass_list(pass, arr, three, 3);
+    fme_vpt_trace_lines = 0;
+    fme_vpt_max_pointlights = 0; fme_vpt_max_lights = 0;
+    fme_vpt_trace_hist_n = 0;
+    vpt_mock_logbuf[0] = 0; vpt_mock_logn = 0;
+    assert(fme_vpt_update_lights_call(0x20000, update_sp) == 1);
+    assert(strstr(vpt_mock_logbuf, "vpt: update path=native pass=503"));
+    assert(strstr(vpt_mock_logbuf, "eligible=3"));
+    assert(strstr(vpt_mock_logbuf, "selected=3"));
+    assert(strstr(vpt_mock_logbuf, "uploaded=3"));
+    assert(strstr(vpt_mock_logbuf, "points=2"));
+    assert(strstr(vpt_mock_logbuf, "sun=1"));
+    assert(strstr(vpt_mock_logbuf, "regs2=1"));
+    assert(strstr(vpt_mock_logbuf, "regs7=1"));
+    assert(strstr(vpt_mock_logbuf, "colors=1/2"));
+    assert(strstr(vpt_mock_logbuf, "positions=1/2"));
+    assert(strstr(vpt_mock_logbuf, "count=2"));
+    assert(strstr(vpt_mock_logbuf, "max_points=2"));
+    assert(strstr(vpt_mock_logbuf, "max_lights=3"));
+    /* 24 slots in one pass, then bounded trace limit and original path line. */
+    for (int i = 0; i < 24; i++) wrs32(arr + 4u * i, psl[0]);
+    wrs8(pass + 9u, 24);
+    wrs32(pass + 0xcu, arr);
+    vpt_mock_logbuf[0] = 0; vpt_mock_logn = 0;
+    assert(fme_vpt_update_lights_call(0x20000, update_sp) == 1);
+    assert(strstr(vpt_mock_logbuf, "points=24"));
+    assert(strstr(vpt_mock_logbuf, "max_points=24"));
+    assert(strstr(vpt_mock_logbuf, "max_lights=24"));
+    assert(fme_vpt_max_pointlights == 24 && fme_vpt_max_lights == 24);
+    wrs32(update_sp + 0x4cu, 560u);
+    fme_vpt_trace_hist_n = 0;
+    vpt_mock_logbuf[0] = 0; vpt_mock_logn = 0;
+    assert(fme_vpt_update_lights_call(0x20000, update_sp) == 0);
+    assert(strstr(vpt_mock_logbuf, "vpt: update path=original pass=560 points=0"));
+    /* Identical signatures are suppressed so the bounded trace stays useful. */
+    assert(fme_vpt_update_lights_call(0x20000, update_sp) == 0);
+    assert(vpt_mock_logn == 1);
+    vpt_mock_logbuf[0] = 0; vpt_mock_logn = 0;
+    fme_vpt_trace_hist_n = 0;
+    fme_vpt_trace_lines = FME_VPT_TRACE_LIMIT - 1;
+    assert(fme_vpt_update_lights_call(0x20000, update_sp) == 0);
+    assert(fme_vpt_update_lights_call(0x20000, update_sp) == 0);
+    assert(vpt_mock_logn == 1 && fme_vpt_trace_lines == FME_VPT_TRACE_LIMIT);
+    fme_vpt_trace_lines = 0;
+    /* Disabled/0 trace must not log or mutate guest state. */
+    wrs32(update_sp + 0x4cu, 503u);
+    wrs32(pass + 0xcu, arr);
+    wrs8(pass + 9u, 1);
+    unsetenv("FME_VPT_TRACE");
+    fme_vpt_trace_state = -1;
+    vpt_mock_logbuf[0] = 0; vpt_mock_logn = 0;
+    assert(fme_vpt_update_lights_call(0x20000, update_sp) == 1);
+    assert(vpt_mock_logn == 0 && fme_vpt_trace_lines == 0 && rdsf(fme_vpt_plcount) == 1.0f);
+    setenv("FME_VPT_TRACE", "0", 1);
+    fme_vpt_trace_state = -1;
+    assert(fme_vpt_update_lights_call(0x20000, update_sp) == 1);
+    assert(vpt_mock_logn == 0 && fme_vpt_trace_lines == 0);
+
+    if (old_trace[0]) setenv("FME_VPT_TRACE", old_trace, 1);
+    else unsetenv("FME_VPT_TRACE");
+    fme_vpt_trace_state = old_tstate;
+    fme_vpt_trace_lines = old_tlines;
+    fme_vpt_max_pointlights = old_maxp;
+    fme_vpt_max_lights = old_maxl;
+    fme_vpt_plcolors = old_plc; fme_vpt_plpositions = old_plp; fme_vpt_plcount = old_pln;
+    fme_vpt_e_plcolors = old_ec; fme_vpt_e_plpositions = old_ep; fme_vpt_e_plcount = old_en;
+    fme_vpt_cambound = old_cb; fme_vpt_lightbound = old_lb; fme_vpt_lightiter = old_it;
+    wrs32(0x11f91c8u, old_scene);
+    wrs8(0x11f941eu, old_hdr); wrs8(0x11f9427u, old_interior);
+    wrsf(0x11f9190u, old_sun); wrsf(0x11f947cu, old_magic);
+    for (int i = 0; i < 4; i++) {
+        wrsf(0x11fd9a8u + 4u * i, old_lp[i]);
+        wrsf(0x11fa0d0u + 4u * i, old_lc[i]);
+        wrsf(0x11fa0c0u + 4u * i, old_amb[i]);
+    }
+    for (int i = 0; i < 8; i++) wrs32(0x11fec30u + 4u * i, old_pe[i]);
+    fx = old_fx;
+    heap = saved_heap;
+}
+
 static void test_vnv_phase4_engine_gameplay(void) {
     const FMEInterface *old_fx = fx;
     char old_rt[1024];
@@ -4586,6 +6045,2000 @@ static void test_vnv_expr_compile_precedence(void) {
     heap = saved_heap;
 }
 
+// ---- Phase 5A: Vanilla Plus Particles deterministic fixtures ----------------------------------
+#define VPP_MOCK_MAX_CALLS 512
+#define VPP_MOCK_MAX_ARGS 10
+typedef struct {
+    int is_this;
+    uint32_t addr, thisp;
+    int n;
+    uint32_t a[VPP_MOCK_MAX_ARGS];
+} VppCall;
+static VppCall vpp_calls[VPP_MOCK_MAX_CALLS];
+static int vpp_ncalls;
+static char vpp_logbuf[8192];
+static int vpp_logn;
+static uint32_t (*vpp_call_hook)(uint32_t addr, int n, const uint32_t *a);
+static uint32_t (*vpp_this_hook)(uint32_t addr, uint32_t thisp, int n, const uint32_t *a);
+
+static void vpp_reset_calls(void) {
+    vpp_ncalls = 0;
+    vpp_call_hook = NULL;
+    vpp_this_hook = NULL;
+}
+static void vpp_clear_log(void) {
+    vpp_logbuf[0] = 0;
+    vpp_logn = 0;
+}
+static int vpp_log_contains(const char *s) { return strstr(vpp_logbuf, s) != NULL; }
+static void vpp_record_call(int is_this, uint32_t addr, uint32_t thisp, int n, const uint32_t *a) {
+    assert(vpp_ncalls < VPP_MOCK_MAX_CALLS && n >= 0 && n <= VPP_MOCK_MAX_ARGS);
+    VppCall *c = &vpp_calls[vpp_ncalls++];
+    memset(c, 0, sizeof *c);
+    c->is_this = is_this;
+    c->addr = addr;
+    c->thisp = thisp;
+    c->n = n;
+    for (int i = 0; i < n; i++) c->a[i] = a ? a[i] : 0u;
+}
+static uint32_t vpp_mock_call(uint32_t addr, int n, const uint32_t *a) {
+    vpp_record_call(0, addr, 0, n, a);
+    return vpp_call_hook ? vpp_call_hook(addr, n, a) : 0u;
+}
+static uint32_t vpp_mock_this(uint32_t addr, uint32_t thisp, int n, const uint32_t *a) {
+    vpp_record_call(1, addr, thisp, n, a);
+    return vpp_this_hook ? vpp_this_hook(addr, thisp, n, a) : 0u;
+}
+static int vpp_calls_to(uint32_t addr) {
+    int n = 0;
+    for (int i = 0; i < vpp_ncalls; i++) n += vpp_calls[i].addr == addr;
+    return n;
+}
+static void vpp_mock_log(const char *fmt, ...) {
+    if (!fmt || strncmp(fmt, "vpp:", 4) != 0) return;
+    char b[1024];
+    va_list ap;
+    va_start(ap, fmt);
+    vsnprintf(b, sizeof b, fmt, ap);
+    va_end(ap);
+    size_t cur = strlen(vpp_logbuf), n = strlen(b);
+    if (cur + n + 2 < sizeof vpp_logbuf) {
+        memcpy(vpp_logbuf + cur, b, n);
+        vpp_logbuf[cur + n] = ';';
+        vpp_logbuf[cur + n + 1] = 0;
+    }
+    vpp_logn++;
+}
+static void vpp_trace_off(void) {
+    unsetenv("FME_VPP_TRACE");
+    fme_vpp_trace_state = -1;
+    fme_vpp_trace_lines = 0;
+    fme_vpp_trace_hist_n = 0;
+}
+static void vpp_trace_on_for_test(void) {
+    setenv("FME_VPP_TRACE", "1", 1);
+    fme_vpp_trace_state = -1;
+    fme_vpp_trace_lines = 0;
+    fme_vpp_trace_hist_n = 0;
+}
+static void vpp_set_args(uint32_t sp, const uint32_t *a, int n) {
+    for (int i = 0; i < n; i++) wrs32(sp + 4u + 4u * (uint32_t)i, a[i]);
+}
+static int vpp_near(float a, float b) { return fabsf(a - b) < 1e-4f; }
+static void vpp_check_vertex(uint32_t p, const float pos[3], const float nrm[3], uint32_t color,
+                             float u, float v, float size, int has_tex, float tex) {
+    assert(vpp_near(rdsf(p + 0u), pos[0]) && vpp_near(rdsf(p + 4u), pos[1]) &&
+           vpp_near(rdsf(p + 8u), pos[2]));
+    assert(vpp_near(rdsf(p + 12u), nrm[0]) && vpp_near(rdsf(p + 16u), nrm[1]) &&
+           vpp_near(rdsf(p + 20u), nrm[2]));
+    assert(rds32(p + 24u) == color);
+    assert(vpp_near(rdsf(p + 28u), u) && vpp_near(rdsf(p + 32u), v) &&
+           vpp_near(rdsf(p + 36u), size));
+    if (has_tex) assert(vpp_near(rdsf(p + 40u), tex));
+}
+static void vpp_fill_strip_point(uint32_t p, const float corners[4][3], const float n0[3],
+                                 const float n1[3], const float color[4], float size, float radii) {
+    memset(gp(p), 0, 0x84u);
+    for (int c = 0; c < 4; c++)
+        for (int k = 0; k < 3; k++)
+            wrsf(p + 0x0cu + 12u * (uint32_t)c + 4u * (uint32_t)k, corners[c][k]);
+    for (int k = 0; k < 3; k++) {
+        wrsf(p + 0x48u + 4u * (uint32_t)k, n0[k]);
+        wrsf(p + 0x54u + 4u * (uint32_t)k, n1[k]);
+    }
+    for (int k = 0; k < 4; k++) wrsf(p + 0x6cu + 4u * (uint32_t)k, color[k]);
+    wrsf(p + 0x7cu, size);
+    wrsf(p + 0x80u, radii);
+}
+
+static uint32_t vpp_decl_device, vpp_decl_els, vpp_decl_out, vpp_decl_ret, vpp_decl_hr;
+static int vpp_decl_expect_tex, vpp_decl_create_calls;
+static void vpp_check_decl_elems(uint32_t base, int with_tex) {
+    assert(rds16(base + 0u) == 0 && rds16(base + 2u) == 0 && rds8(base + 4u) == 2 &&
+           rds8(base + 5u) == 0 && rds8(base + 6u) == 0 && rds8(base + 7u) == 0);
+    assert(rds16(base + 8u) == 0 && rds16(base + 10u) == 12 && rds8(base + 12u) == 2 &&
+           rds8(base + 13u) == 0 && rds8(base + 14u) == 3 && rds8(base + 15u) == 0);
+    /* D3DDECLTYPE_D3DCOLOR = 4. Unnormalized UBYTE4 (5) blows out the Flamer. */
+    assert(rds16(base + 16u) == 0 && rds16(base + 18u) == 24 && rds8(base + 20u) == 4 &&
+           rds8(base + 21u) == 0 && rds8(base + 22u) == 10 && rds8(base + 23u) == 0);
+    assert(rds16(base + 24u) == 0 && rds16(base + 26u) == 28 && rds8(base + 28u) == 1 &&
+           rds8(base + 29u) == 0 && rds8(base + 30u) == 5 && rds8(base + 31u) == 0);
+    assert(rds16(base + 32u) == 0 && rds16(base + 34u) == 36 &&
+           rds8(base + 36u) == (uint8_t)(with_tex ? 1 : 0) && rds8(base + 37u) == 0 &&
+           rds8(base + 38u) == 5 && rds8(base + 39u) == 1);
+    assert(rds16(base + 40u) == 0xff && rds16(base + 42u) == 0 && rds8(base + 44u) == 0x11 &&
+           rds8(base + 45u) == 0 && rds8(base + 46u) == 0 && rds8(base + 47u) == 0);
+}
+static uint32_t vpp_decl_mock_call(uint32_t addr, int n, const uint32_t *a) {
+    assert(addr == 0x510001u && n == 3 && a);
+    assert(a[0] == vpp_decl_device && a[1] == vpp_decl_els && a[2] == vpp_decl_out);
+    vpp_check_decl_elems(a[1], vpp_decl_expect_tex);
+    vpp_decl_create_calls++;
+    wrs32(a[2], vpp_decl_ret);
+    return vpp_decl_hr;
+}
+static void test_vnv_phase5_particles_decl(void) {
+    const FMEInterface *saved_fx = fx;
+    uint32_t saved_heap = heap;
+    int saved_vp = fme_vp_particles, saved_tex = fme_vpp_last_tex_indices;
+    uint32_t saved_elems = fme_vpp_decl_elems, saved_out = fme_vpp_decl_out;
+    vpp_trace_off();
+    vpp_clear_log();
+    vpp_reset_calls();
+    FMEInterface api = {.call = vpp_mock_call, .call_this = vpp_mock_this, .log = vpp_mock_log};
+    fx = &api;
+    fme_vp_particles = 1;
+    fme_vpp_decl_elems = fixture_alloc(48);
+    fme_vpp_decl_out = fixture_alloc(4);
+
+    uint32_t renderer = fixture_alloc(0x2a0), device = fixture_alloc(4), vt = fixture_alloc(0x160);
+    wrs32(renderer + 0x288u, device);
+    wrs32(device, vt);
+    wrs32(vt + 0x158u, 0x510001u);
+    vpp_decl_device = device;
+    vpp_decl_els = fme_vpp_decl_elems;
+    vpp_decl_out = fme_vpp_decl_out;
+    vpp_decl_hr = 0;
+    vpp_decl_ret = 0x5a0001u;
+    vpp_decl_expect_tex = 1;
+    vpp_decl_create_calls = 0;
+    vpp_call_hook = vpp_decl_mock_call;
+    assert(fme_vpp_get_decl_particles(renderer) == 0x5a0001u);
+    assert(fme_vpp_last_tex_indices == 1 && vpp_decl_create_calls == 1);
+    assert(rds32(renderer + 0x284u) == 0x5a0001u);
+    assert(fme_vpp_get_decl_particles(renderer) == 0x5a0001u && vpp_decl_create_calls == 1);
+
+    vpp_decl_expect_tex = 0;
+    vpp_decl_ret = 0x5a0002u;
+    assert(fme_vpp_get_decl_subtex(renderer) == 0x5a0002u);
+    assert(fme_vpp_last_tex_indices == 0 && vpp_decl_create_calls == 2);
+    assert(rds32(renderer + 0x280u) == 0x5a0002u);
+    assert(fme_vpp_get_decl_subtex(renderer) == 0x5a0002u && vpp_decl_create_calls == 2);
+
+    uint32_t r2 = fixture_alloc(0x2a0);
+    wrs32(r2 + 0x288u, device);
+    vpp_decl_hr = (uint32_t)-1;
+    vpp_decl_ret = 0x1111u;
+    vpp_decl_expect_tex = 1;
+    vpp_decl_create_calls = 0;
+    assert(fme_vpp_get_decl_particles(r2) == 0 && vpp_decl_create_calls == 1);
+    assert(fme_vpp_last_tex_indices == 1 && rds32(r2 + 0x284u) == 0);
+    vpp_decl_hr = 0;
+    vpp_decl_ret = 0;
+    vpp_decl_expect_tex = 0;
+    assert(fme_vpp_get_decl_subtex(r2) == 0 && vpp_decl_create_calls == 2);
+    assert(fme_vpp_last_tex_indices == 0 && rds32(r2 + 0x280u) == 0);
+
+    vpp_decl_create_calls = 0;
+    uint32_t r3 = fixture_alloc(0x2a0);
+    assert(fme_vpp_get_decl_particles(r3) == 0 && vpp_decl_create_calls == 0);
+    assert(fme_vpp_last_tex_indices == 1);
+    assert(fme_vpp_get_decl_subtex(r3) == 0 && vpp_decl_create_calls == 0);
+    assert(fme_vpp_last_tex_indices == 0);
+    assert(fme_vpp_get_decl_particles(0) == 0 && vpp_decl_create_calls == 0);
+    assert(fme_vpp_last_tex_indices == 1);
+
+    uint32_t stride = fixture_alloc(4);
+    wrs32(stride, 0xaaaaaaaaU);
+    assert(fme_vpp_stride_set(stride, 44u) == 1 && rds32(stride) == 44u);
+    assert(fme_vpp_stride_set(0, 44u) == 0 && rds32(stride) == 44u);
+    assert(fme_vpp_stride_set(0x1000u, 44u) == 0 && rds32(stride) == 44u);
+    fme_vp_particles = 0;
+    assert(fme_vpp_stride_set(stride, 40u) == 0 && rds32(stride) == 44u);
+    fme_vp_particles = 1;
+    assert(fme_vpp_stride_set(stride, 40u) == 1 && rds32(stride) == 40u);
+
+    /* Opt-in, deduplicated, bounded trace. */
+    vpp_decl_ret = 0x5a0004u;
+    vpp_decl_hr = 0;
+    vpp_decl_expect_tex = 1;
+    vpp_trace_on_for_test();
+    vpp_clear_log();
+    uint32_t r4 = fixture_alloc(0x2a0);
+    wrs32(r4 + 0x288u, device);
+    assert(fme_vpp_get_decl_particles(r4) == 0x5a0004u);
+    assert(vpp_logn == 1 && vpp_log_contains("vpp: decl kind=1 ok=1"));
+    vpp_decl_ret = 0x5a0005u;
+    uint32_t r5 = fixture_alloc(0x2a0);
+    wrs32(r5 + 0x288u, device);
+    assert(fme_vpp_get_decl_particles(r5) == 0x5a0005u);
+    assert(vpp_logn == 1 && fme_vpp_trace_lines == 1);
+    fme_vpp_trace_lines = FME_VPP_TRACE_LIMIT;
+    vpp_decl_ret = 0x5a0006u;
+    uint32_t r6 = fixture_alloc(0x2a0);
+    wrs32(r6 + 0x288u, device);
+    assert(fme_vpp_get_decl_particles(r6) == 0x5a0006u && vpp_logn == 1);
+    unsetenv("FME_VPP_TRACE");
+    fme_vpp_trace_state = -1;
+    fme_vpp_trace_lines = 0;
+    fme_vpp_trace_hist_n = 0;
+    vpp_clear_log();
+    vpp_decl_ret = 0x5a0007u;
+    uint32_t r7 = fixture_alloc(0x2a0);
+    wrs32(r7 + 0x288u, device);
+    assert(fme_vpp_get_decl_particles(r7) == 0x5a0007u);
+    assert(vpp_logn == 0 && fme_vpp_trace_lines == 0 && fme_vpp_trace_state == 0);
+    setenv("FME_VPP_TRACE", "0", 1);
+    fme_vpp_trace_state = -1;
+    fme_vpp_trace_lines = 0;
+    fme_vpp_trace_hist_n = 0;
+    vpp_clear_log();
+    vpp_decl_ret = 0x5a0008u;
+    uint32_t r8 = fixture_alloc(0x2a0);
+    wrs32(r8 + 0x288u, device);
+    assert(fme_vpp_get_decl_particles(r8) == 0x5a0008u);
+    assert(vpp_logn == 0 && fme_vpp_trace_lines == 0);
+
+    vpp_trace_off();
+    vpp_clear_log();
+    vpp_reset_calls();
+    fme_vpp_decl_elems = saved_elems;
+    fme_vpp_decl_out = saved_out;
+    fme_vpp_last_tex_indices = saved_tex;
+    fme_vp_particles = saved_vp;
+    heap = saved_heap;
+    fx = saved_fx;
+}
+
+static void test_vnv_phase5_particles_pack(void) {
+    const FMEInterface *saved_fx = fx;
+    uint32_t saved_heap = heap;
+    int saved_vp = fme_vp_particles, saved_tex = fme_vpp_last_tex_indices;
+    vpp_trace_off();
+    vpp_clear_log();
+    vpp_reset_calls();
+    FMEInterface api = {.call = vpp_mock_call, .call_this = vpp_mock_this, .log = vpp_mock_log};
+    fx = &api;
+    fme_vp_particles = 1;
+
+    uint32_t renderer = fixture_alloc(0x700);
+    float right[3] = {1.0f, 0.0f, 0.0f}, up[3] = {0.0f, 1.0f, 0.0f};
+    for (int i = 0; i < 3; i++) {
+        wrsf(renderer + 0x64cu + 4u * (uint32_t)i, right[i]);
+        wrsf(renderer + 0x658u + 4u * (uint32_t)i, up[i]);
+    }
+    const float normal[3] = {0.0f, 0.0f, 1.0f};
+    uint32_t positions = fixture_alloc(2 * 12), colors = fixture_alloc(2 * 16);
+    uint32_t radii = fixture_alloc(2 * 4), sizes = fixture_alloc(2 * 4);
+    uint32_t angles = fixture_alloc(2 * 4), texidx = fixture_alloc(2);
+    wrsf(positions + 0u, 1.0f); wrsf(positions + 4u, 2.0f); wrsf(positions + 8u, 3.0f);
+    wrsf(positions + 12u, 4.0f); wrsf(positions + 16u, 5.0f); wrsf(positions + 20u, 6.0f);
+    wrsf(colors + 0u, 0.5f); wrsf(colors + 4u, 1.0f); wrsf(colors + 8u, 0.0f);
+    wrsf(colors + 12u, 1.0f);
+    wrsf(colors + 16u, 0.0f); wrsf(colors + 20u, 0.5f); wrsf(colors + 24u, 1.0f);
+    wrsf(colors + 28u, 0.5f);
+    wrsf(radii + 0u, 2.0f); wrsf(radii + 4u, 1.0f);
+    wrsf(sizes + 0u, 3.0f); wrsf(sizes + 4u, 4.0f);
+    wrsf(angles + 0u, 0.0f); wrsf(angles + 4u, 0.0f);
+    wrs8(texidx + 0u, 2); wrs8(texidx + 1u, 255);
+    uint32_t sp = fixture_alloc(0x40);
+
+    uint32_t total = 16u + 2u * 4u * 44u + 16u;
+    uint32_t vbuf = fixture_alloc(total), dst = vbuf + 16u;
+    memset(gp(vbuf), 0xa5, total);
+    uint32_t a8[8] = {dst, positions, colors, radii, sizes, angles, texidx, 2};
+    vpp_set_args(sp, a8, 8);
+    fme_vpp_pack_points(renderer, sp);
+    for (uint32_t i = 0; i < 16u; i++) assert(rds8(vbuf + i) == 0xa5);
+    for (uint32_t i = 0; i < 16u; i++) assert(rds8(vbuf + 16u + 2u * 4u * 44u + i) == 0xa5);
+    const float uv0[4][2] = {{0.0f, 1.0f}, {1.0f, 1.0f}, {1.0f, 0.0f}, {0.0f, 0.0f}};
+    const float p1[4][3] = {{-5.0f, -4.0f, 3.0f}, {7.0f, -4.0f, 3.0f}, {7.0f, 8.0f, 3.0f},
+                            {-5.0f, 8.0f, 3.0f}};
+    const float p2[4][3] = {{0.0f, 1.0f, 6.0f}, {8.0f, 1.0f, 6.0f}, {8.0f, 9.0f, 6.0f},
+                            {0.0f, 9.0f, 6.0f}};
+    for (int c = 0; c < 4; c++) {
+        vpp_check_vertex(dst + (uint32_t)c * 44u, p1[c], normal, 0xff7fff00u, uv0[c][0],
+                         uv0[c][1], 6.0f, 1, 2.0f);
+        vpp_check_vertex(dst + (uint32_t)(4 + c) * 44u, p2[c], normal, 0x7f007fffu,
+                         uv0[c][0], uv0[c][1], 4.0f, 1, 255.0f);
+    }
+
+    /* Rotation, absent colors and absent texture indices. */
+    uint32_t rotbuf = fixture_alloc(16u + 4u * 44u + 16u), rotdst = rotbuf + 16u;
+    memset(gp(rotbuf), 0xa5, 16u + 4u * 44u + 16u);
+    wrsf(positions + 0u, 0.0f); wrsf(positions + 4u, 0.0f); wrsf(positions + 8u, 0.0f);
+    wrsf(radii + 0u, 1.0f); wrsf(sizes + 0u, 1.0f);
+    wrsf(angles + 0u, (float)(M_PI * 0.5));
+    uint32_t rotargs[8] = {rotdst, positions, 0, radii, sizes, angles, 0, 1};
+    vpp_set_args(sp, rotargs, 8);
+    fme_vpp_pack_points(renderer, sp);
+    const float rp[4][3] = {{-1.0f, 1.0f, 0.0f}, {-1.0f, -1.0f, 0.0f}, {1.0f, -1.0f, 0.0f},
+                            {1.0f, 1.0f, 0.0f}};
+    for (int c = 0; c < 4; c++)
+        vpp_check_vertex(rotdst + (uint32_t)c * 44u, rp[c], normal, 0xffffffffu, uv0[c][0],
+                         uv0[c][1], 1.0f, 1, -1.0f);
+    for (uint32_t i = 0; i < 16u; i++) assert(rds8(rotbuf + i) == 0xa5);
+    for (uint32_t i = 0; i < 16u; i++) assert(rds8(rotbuf + 16u + 4u * 44u + i) == 0xa5);
+
+    /* Subtexture variant: 40-byte vertices and no texture index field. */
+    uint32_t sublen = 16u + 2u * 4u * 40u + 16u;
+    uint32_t subbuf = fixture_alloc(sublen), subdst = subbuf + 16u;
+    memset(gp(subbuf), 0xa5, sublen);
+    wrsf(positions + 0u, 1.0f); wrsf(positions + 4u, 2.0f); wrsf(positions + 8u, 3.0f);
+    wrsf(positions + 12u, 4.0f); wrsf(positions + 16u, 5.0f); wrsf(positions + 20u, 6.0f);
+    wrsf(angles + 0u, 0.0f);
+    wrsf(radii + 0u, 2.0f); wrsf(radii + 4u, 1.0f);
+    wrsf(sizes + 0u, 3.0f); wrsf(sizes + 4u, 4.0f);
+    uint32_t sub7[7] = {subdst, positions, colors, radii, sizes, 0, 2};
+    vpp_set_args(sp, sub7, 7);
+    fme_vpp_pack_points_subtex(renderer, sp);
+    for (uint32_t i = 0; i < 16u; i++) assert(rds8(subbuf + i) == 0xa5);
+    for (uint32_t i = 0; i < 16u; i++) assert(rds8(subbuf + 16u + 8u * 40u + i) == 0xa5);
+    for (int c = 0; c < 4; c++) {
+        vpp_check_vertex(subdst + (uint32_t)c * 40u, p1[c], normal, 0xff7fff00u, uv0[c][0],
+                         uv0[c][1], 6.0f, 0, 0.0f);
+        vpp_check_vertex(subdst + (uint32_t)(4 + c) * 40u, p2[c], normal, 0x7f007fffu,
+                         uv0[c][0], uv0[c][1], 4.0f, 0, 0.0f);
+    }
+    /* Null colors and null rotation angles on the subtexture path. */
+    uint32_t nb = fixture_alloc(16u + 4u * 40u + 16u), nd = nb + 16u;
+    memset(gp(nb), 0xa5, 16u + 4u * 40u + 16u);
+    wrsf(positions + 0u, 0.0f); wrsf(positions + 4u, 0.0f); wrsf(positions + 8u, 0.0f);
+    wrsf(radii + 0u, 1.0f); wrsf(sizes + 0u, 2.0f);
+    uint32_t nullargs[7] = {nd, positions, 0, radii, sizes, 0, 1};
+    vpp_set_args(sp, nullargs, 7);
+    fme_vpp_pack_points_subtex(renderer, sp);
+    const float np[4][3] = {{-2.0f, -2.0f, 0.0f}, {2.0f, -2.0f, 0.0f}, {2.0f, 2.0f, 0.0f},
+                            {-2.0f, 2.0f, 0.0f}};
+    for (int c = 0; c < 4; c++)
+        vpp_check_vertex(nd + (uint32_t)c * 40u, np[c], normal, 0xffffffffu, uv0[c][0],
+                         uv0[c][1], 2.0f, 0, 0.0f);
+    /* Restore the shared position and size arrays for later cases. */
+    wrsf(positions + 0u, 1.0f); wrsf(positions + 4u, 2.0f); wrsf(positions + 8u, 3.0f);
+    wrsf(positions + 12u, 4.0f); wrsf(positions + 16u, 5.0f); wrsf(positions + 20u, 6.0f);
+    wrsf(radii + 0u, 2.0f); wrsf(radii + 4u, 1.0f);
+    wrsf(sizes + 0u, 3.0f); wrsf(sizes + 4u, 4.0f);
+
+    /* Zero count is a successful no-op before any pointer validation. */
+    uint32_t zargs[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+    vpp_set_args(sp, zargs, 8);
+    assert(fme_vpp_pack_points_common(renderer, sp, 1) == 1);
+    uint32_t z7[7] = {0, 0, 0, 0, 0, 0, 0};
+    vpp_set_args(sp, z7, 7);
+    assert(fme_vpp_pack_points_common(renderer, sp, 0) == 1);
+
+    /* Invalid pointers and disabled provider are rejected without writing. */
+    uint32_t badbuf = fixture_alloc(16u + 4u * 44u + 16u), baddst = badbuf + 16u;
+    memset(gp(badbuf), 0xa5, 16u + 4u * 44u + 16u);
+    for (int bad = 0; bad < 7; bad++) {
+        uint32_t args[8] = {baddst, positions, colors, radii, sizes, angles, texidx, 1};
+        switch (bad) {
+            case 0: args[0] = 0x1000u; break;
+            case 1: args[1] = 0x1000u; break;
+            case 2: args[2] = 0x1000u; break;
+            case 3: args[3] = 0x1000u; break;
+            case 4: args[4] = 0x1000u; break;
+            case 5: args[5] = 0x1000u; break;
+            default: args[6] = 0x1000u; break;
+        }
+        vpp_set_args(sp, args, 8);
+        assert(fme_vpp_pack_points_common(renderer, sp, 1) == 0);
+    }
+    uint32_t goodargs[8] = {baddst, positions, colors, radii, sizes, angles, texidx, 1};
+    vpp_set_args(sp, goodargs, 8);
+    assert(fme_vpp_pack_points_common(0, sp, 1) == 0);
+    fme_vp_particles = 0;
+    assert(fme_vpp_pack_points_common(renderer, sp, 1) == 0);
+    fme_vp_particles = 1;
+    for (uint32_t i = 0; i < 16u; i++) assert(rds8(badbuf + i) == 0xa5);
+    for (uint32_t i = 0; i < 16u; i++) assert(rds8(badbuf + 16u + 4u * 44u + i) == 0xa5);
+
+    /* Trace: opt-in, deduplicated, and bounded. */
+    vpp_trace_on_for_test();
+    vpp_clear_log();
+    uint32_t tbuf = fixture_alloc(16u + 4u * 44u + 16u), tdst = tbuf + 16u;
+    memset(gp(tbuf), 0xa5, 16u + 4u * 44u + 16u);
+    uint32_t targs1[8] = {tdst, positions, colors, radii, sizes, angles, texidx, 1};
+    vpp_set_args(sp, targs1, 8);
+    assert(fme_vpp_pack_points_common(renderer, sp, 1) == 1);
+    assert(vpp_logn == 1 && vpp_log_contains("vpp: pack points mode=1 count=1 stride=44"));
+    assert(fme_vpp_pack_points_common(renderer, sp, 1) == 1 && vpp_logn == 1);
+    uint32_t tbuf0 = fixture_alloc(16u + 4u * 40u + 16u), tdst0 = tbuf0 + 16u;
+    memset(gp(tbuf0), 0xa5, 16u + 4u * 40u + 16u);
+    uint32_t targs0[7] = {tdst0, positions, colors, radii, sizes, angles, 1};
+    vpp_set_args(sp, targs0, 7);
+    assert(fme_vpp_pack_points_common(renderer, sp, 0) == 1);
+    assert(vpp_logn == 2 && vpp_log_contains("vpp: pack points mode=0 count=1 stride=40"));
+    fme_vpp_trace_lines = FME_VPP_TRACE_LIMIT;
+    fme_vpp_trace_hist_n = 0;
+    vpp_clear_log();
+    vpp_set_args(sp, targs1, 8);
+    assert(fme_vpp_pack_points_common(renderer, sp, 1) == 1);
+    assert(vpp_logn == 0 && fme_vpp_trace_lines == FME_VPP_TRACE_LIMIT);
+    fme_vpp_trace_lines = 0;
+    fme_vpp_trace_hist_n = FME_VPP_TRACE_LIMIT;
+    vpp_set_args(sp, targs1, 8);
+    assert(fme_vpp_pack_points_common(renderer, sp, 1) == 1 && vpp_logn == 0);
+    fme_vpp_trace_hist_n = 0;
+    vpp_set_args(sp, targs1, 8);
+    assert(fme_vpp_pack_points_common(renderer, sp, 1) == 1 && vpp_logn == 1);
+    vpp_trace_off();
+    vpp_clear_log();
+    vpp_set_args(sp, targs1, 8);
+    assert(fme_vpp_pack_points_common(renderer, sp, 1) == 1);
+    assert(vpp_logn == 0 && fme_vpp_trace_lines == 0);
+
+    vpp_reset_calls();
+    fme_vpp_last_tex_indices = saved_tex;
+    fme_vp_particles = saved_vp;
+    heap = saved_heap;
+    fx = saved_fx;
+}
+
+static uint32_t vpp_lock_ret_value, vpp_lock_this_value;
+static uint32_t vpp_lock_seen_args[4];
+static unsigned vpp_lock_calls;
+static uint32_t vpp_lock_mock_this(uint32_t addr, uint32_t thisp, int n, const uint32_t *a) {
+    assert(addr == 0xe8bff0u && n == 4 && a);
+    vpp_lock_calls++;
+    vpp_lock_this_value = thisp;
+    for (int i = 0; i < 4; i++) vpp_lock_seen_args[i] = a[i];
+    return vpp_lock_ret_value;
+}
+static void test_vnv_phase5_particles_lock(void) {
+    const FMEInterface *saved_fx = fx;
+    uint32_t saved_heap = heap;
+    int saved_vp = fme_vp_particles, saved_tex = fme_vpp_last_tex_indices;
+    vpp_trace_off();
+    vpp_clear_log();
+    vpp_reset_calls();
+    FMEInterface api = {.call = vpp_mock_call, .call_this = vpp_mock_this, .log = vpp_mock_log};
+    fx = &api;
+    vpp_this_hook = vpp_lock_mock_this;
+    fme_vp_particles = 1;
+
+    uint32_t sp = fixture_alloc(16);
+    const uint32_t in[4] = {0x1000u, 0x2000u, 120u, 0x3000u};
+    for (int i = 0; i < 4; i++) wrs32(sp + 4u * (uint32_t)i, in[i]);
+    vpp_lock_ret_value = 0x12345678u;
+    fme_vpp_last_tex_indices = 1;
+    vpp_lock_calls = 0;
+    assert(fme_vpp_lock_vb(0x4000u, sp) == 0x12345678u);
+    assert(vpp_lock_calls == 1 && vpp_lock_this_value == 0x4000u);
+    const uint32_t expect1[4] = {0x1000u, 0x2000u, 132u, 0x3000u};
+    for (int i = 0; i < 4; i++) {
+        assert(vpp_lock_seen_args[i] == expect1[i]);
+        assert(rds32(sp + 4u * (uint32_t)i) == in[i]);
+    }
+    fme_vpp_last_tex_indices = 0;
+    uint32_t in2[4] = {0x1100u, 0x2200u, 180u, 0x3300u};
+    for (int i = 0; i < 4; i++) wrs32(sp + 4u * (uint32_t)i, in2[i]);
+    vpp_lock_ret_value = 0x87654321u;
+    assert(fme_vpp_lock_vb(0x5000u, sp) == 0x87654321u);
+    assert(vpp_lock_calls == 2 && vpp_lock_this_value == 0x5000u);
+    const uint32_t expect2[4] = {0x1100u, 0x2200u, 200u, 0x3300u};
+    for (int i = 0; i < 4; i++) {
+        assert(vpp_lock_seen_args[i] == expect2[i]);
+        assert(rds32(sp + 4u * (uint32_t)i) == in2[i]);
+    }
+    fme_vp_particles = 0;
+    assert(fme_vpp_lock_vb(0x4000u, sp) == 0 && vpp_lock_calls == 2);
+    fme_vp_particles = 1;
+    fx = NULL;
+    assert(fme_vpp_lock_vb(0x4000u, sp) == 0 && vpp_lock_calls == 2);
+    fx = &api;
+
+    vpp_trace_on_for_test();
+    vpp_clear_log();
+    vpp_lock_calls = 0;
+    fme_vpp_last_tex_indices = 1;
+    for (int i = 0; i < 4; i++) wrs32(sp + 4u * (uint32_t)i, in[i]);
+    assert(fme_vpp_lock_vb(0x4000u, sp) == 0x87654321u);
+    assert(vpp_logn == 1 && vpp_log_contains("vpp: lock tex=1 in=120 out=132"));
+    assert(fme_vpp_lock_vb(0x4000u, sp) == 0x87654321u && vpp_logn == 1);
+
+    vpp_trace_off();
+    vpp_clear_log();
+    vpp_reset_calls();
+    fme_vpp_last_tex_indices = saved_tex;
+    fme_vp_particles = saved_vp;
+    heap = saved_heap;
+    fx = saved_fx;
+}
+
+static void test_vnv_phase5_particles_strips(void) {
+    const FMEInterface *saved_fx = fx;
+    uint32_t saved_heap = heap;
+    int saved_vp = fme_vp_particles;
+    vpp_trace_off();
+    vpp_clear_log();
+    vpp_reset_calls();
+    FMEInterface api = {.call = vpp_mock_call, .call_this = vpp_mock_this, .log = vpp_mock_log};
+    fx = &api;
+    fme_vp_particles = 1;
+
+    const float corners[4][3] = {{0.0f, 0.0f, 0.0f}, {1.0f, 0.0f, 0.0f},
+                                 {0.0f, 1.0f, 0.0f}, {1.0f, 1.0f, 0.0f}};
+    const float n0[3] = {0.0f, 0.0f, 1.0f}, n1[3] = {0.0f, 0.0f, 0.5f};
+    const float c0[4] = {0.5f, 1.0f, 0.0f, 1.0f}, c1[4] = {0.0f, 0.5f, 1.0f, 0.5f};
+    uint32_t strip_data = fixture_alloc(0x90), list = fixture_alloc(2 * 0x20);
+    uint32_t p0 = fixture_alloc(3 * 0x84), p1 = fixture_alloc(4 * 0x84);
+    uint32_t texidx = fixture_alloc(2);
+    wrs8(texidx + 0u, 2); wrs8(texidx + 1u, 5);
+    wrs32(strip_data + 0x28u, 1u);
+    wrs16(strip_data + 0x50u, 2);
+    wrs32(strip_data + 0x64u, texidx);
+    wrs32(strip_data + 0x7cu, list);
+    wrs32(list + 0x00u, p0); wrs16(list + 0x04u, 2); wrs16(list + 0x06u, 3);
+    wrs16(list + 0x10u, 3); wrs32(list + 0x14u, 1);
+    wrs32(list + 0x20u, p1); wrs16(list + 0x24u, 3); wrs16(list + 0x26u, 4);
+    wrs16(list + 0x30u, 4); wrs32(list + 0x34u, 0);
+    for (int i = 0; i < 3; i++)
+        vpp_fill_strip_point(p0 + 0x84u * (uint32_t)i, corners, n0, n1, i == 1 ? c1 : c0,
+                             2.0f + (float)i, 3.0f);
+    for (int i = 0; i < 4; i++)
+        vpp_fill_strip_point(p1 + 0x84u * (uint32_t)i, corners, n0, n1, i == 2 ? c0 : c1,
+                             1.0f + (float)i, 2.0f);
+
+    uint32_t vlen = 16u + 20u * 44u + 32u;
+    uint32_t vbuf = fixture_alloc(vlen), vdst = vbuf + 16u;
+    uint32_t ilen = 16u + 26u * 2u + 32u;
+    uint32_t ibuf = fixture_alloc(ilen), idst = ibuf + 16u;
+    memset(gp(vbuf), 0xa5, vlen);
+    memset(gp(ibuf), 0xa5, ilen);
+    uint32_t vcount = fixture_alloc(4), icount = fixture_alloc(4);
+    uint32_t sp = fixture_alloc(0x40);
+    uint32_t args[5] = {vdst, idst, strip_data, vcount, icount};
+    vpp_set_args(sp, args, 5);
+    uint32_t r = fme_vpp_pack_strips(0x6000u, sp);
+    assert(r == 26 && rds32(vcount) == 20 && rds32(icount) == 26);
+    const uint16_t expected[26] = {0, 1, 4, 5, 5, 2, 2, 3, 6, 7, 7, 8, 8, 9,
+                                   12, 13, 16, 17, 17, 10, 10, 11, 14, 15, 18, 19};
+    for (int i = 0; i < 26; i++) assert(rds16(idst + 2u * (uint32_t)i) == expected[i]);
+    for (uint32_t i = 0; i < 16u; i++) assert(rds8(vbuf + i) == 0xa5);
+    for (uint32_t i = 0; i < 32u; i++) assert(rds8(vbuf + 16u + 20u * 44u + i) == 0xa5);
+    for (uint32_t i = 0; i < 16u; i++) assert(rds8(ibuf + i) == 0xa5);
+    for (uint32_t i = 0; i < 32u; i++) assert(rds8(ibuf + 16u + 26u * 2u + i) == 0xa5);
+
+    uint32_t off = 0;
+    for (int pi = 0; pi < 2; pi++) {
+        float u = pi == 0 ? 0.0f : 0.5f;
+        uint32_t color = pi == 0 ? 0x7f007fffu : 0xff7fff00u;
+        float size = pi == 0 ? 9.0f : 12.0f;
+        for (int c = 0; c < 4; c++) {
+            const float *nrm = c < 2 ? n0 : n1;
+            float v = (c == 0 || c == 2) ? 0.0f : 1.0f;
+            vpp_check_vertex(vdst + off * 44u, corners[c], nrm, color, u, v, size, 1, 2.0f);
+            off++;
+        }
+    }
+    for (int pi = 0; pi < 3; pi++) {
+        float u = (float)pi / 3.0f;
+        uint32_t color = pi == 2 ? 0xff7fff00u : 0x7f007fffu;
+        float size = (float)(pi + 1) * 2.0f;
+        for (int c = 0; c < 4; c++) {
+            const float *nrm = c < 2 ? n0 : n1;
+            float v = (c == 0 || c == 2) ? 0.0f : 1.0f;
+            vpp_check_vertex(vdst + off * 44u, corners[c], nrm, color, u, v, size, 1, 5.0f);
+            off++;
+        }
+    }
+
+    /* No texture indices: stride 40, -1 texture sentinel omitted, inline colors ignored. */
+    uint32_t sd2 = fixture_alloc(0x90), l2 = fixture_alloc(0x20), pp = fixture_alloc(2 * 0x84);
+    wrs32(sd2 + 0x28u, 0);
+    wrs16(sd2 + 0x50u, 1);
+    wrs32(sd2 + 0x64u, 0);
+    wrs32(sd2 + 0x7cu, l2);
+    wrs32(l2 + 0x00u, pp); wrs16(l2 + 0x04u, 2); wrs16(l2 + 0x06u, 2);
+    wrs16(l2 + 0x10u, 2); wrs32(l2 + 0x14u, 0);
+    for (int i = 0; i < 2; i++)
+        vpp_fill_strip_point(pp + 0x84u * (uint32_t)i, corners, n0, n1, c0, 3.0f, 2.0f);
+    uint32_t vlen2 = 16u + 8u * 40u + 32u;
+    uint32_t vbuf2 = fixture_alloc(vlen2), vdst2 = vbuf2 + 16u;
+    uint32_t ilen2 = 16u + 10u * 2u + 32u;
+    uint32_t ibuf2 = fixture_alloc(ilen2), idst2 = ibuf2 + 16u;
+    memset(gp(vbuf2), 0xa5, vlen2);
+    memset(gp(ibuf2), 0xa5, ilen2);
+    uint32_t args2[5] = {vdst2, idst2, sd2, vcount, icount};
+    vpp_set_args(sp, args2, 5);
+    r = fme_vpp_pack_strips(0x6000u, sp);
+    assert(r == 10 && rds32(vcount) == 8 && rds32(icount) == 10);
+    const uint16_t expected2[10] = {0, 1, 4, 5, 5, 2, 2, 3, 6, 7};
+    for (int i = 0; i < 10; i++) assert(rds16(idst2 + 2u * (uint32_t)i) == expected2[i]);
+    for (uint32_t i = 0; i < 16u; i++) assert(rds8(vbuf2 + i) == 0xa5);
+    for (uint32_t i = 0; i < 32u; i++) assert(rds8(vbuf2 + 16u + 8u * 40u + i) == 0xa5);
+    for (uint32_t i = 0; i < 16u; i++) assert(rds8(ibuf2 + i) == 0xa5);
+    for (uint32_t i = 0; i < 32u; i++) assert(rds8(ibuf2 + 16u + 10u * 2u + i) == 0xa5);
+    off = 0;
+    for (int pi = 0; pi < 2; pi++) {
+        float u = pi == 0 ? 0.0f : 1.0f;
+        for (int c = 0; c < 4; c++) {
+            const float *nrm = c < 2 ? n0 : n1;
+            float v = (c == 0 || c == 2) ? 0.0f : 1.0f;
+            vpp_check_vertex(vdst2 + off * 40u, corners[c], nrm, 0xffffffffu, u, v, 6.0f, 0,
+                             0.0f);
+            off++;
+        }
+    }
+
+    /* Empty strips: zero counts and no output writes. */
+    wrs16(sd2 + 0x50u, 0);
+    wrs32(vcount, 0xdeadbeefu); wrs32(icount, 0xcafebabeu);
+    vpp_set_args(sp, args2, 5);
+    assert(fme_vpp_pack_strips(0x6000u, sp) == 0 && rds32(vcount) == 0 && rds32(icount) == 0);
+
+    /* Invalid pointers and invalid strip fields return zero with counts cleared. */
+    uint32_t bad[5] = {vdst2, idst2, 0x1234u, vcount, icount};
+    wrs32(vcount, 7); wrs32(icount, 8);
+    vpp_set_args(sp, bad, 5);
+    assert(fme_vpp_pack_strips(0x6000u, sp) == 0 && rds32(vcount) == 0 && rds32(icount) == 0);
+    wrs16(sd2 + 0x50u, 1);
+    wrs32(sd2 + 0x7cu, 0x1234u);
+    bad[2] = sd2;
+    vpp_set_args(sp, bad, 5);
+    assert(fme_vpp_pack_strips(0x6000u, sp) == 0 && rds32(vcount) == 0 && rds32(icount) == 0);
+    wrs32(sd2 + 0x7cu, l2);
+    uint32_t badv[5] = {0, idst2, sd2, vcount, icount};
+    vpp_set_args(sp, badv, 5);
+    assert(fme_vpp_pack_strips(0x6000u, sp) == 0 && rds32(vcount) == 0 && rds32(icount) == 0);
+    badv[0] = vdst2; badv[1] = 0;
+    vpp_set_args(sp, badv, 5);
+    assert(fme_vpp_pack_strips(0x6000u, sp) == 0 && rds32(vcount) == 0 && rds32(icount) == 0);
+    wrs16(l2 + 0x10u, 0);
+    vpp_set_args(sp, args2, 5);
+    assert(fme_vpp_pack_strips(0x6000u, sp) == 0 && rds32(vcount) == 0 && rds32(icount) == 0);
+    wrs16(l2 + 0x10u, 2);
+    assert(fme_vpp_pack_strips(0x6000u, sp) == 10);
+    fme_vp_particles = 0;
+    vpp_set_args(sp, args2, 5);
+    assert(fme_vpp_pack_strips(0x6000u, sp) == 0);
+    fme_vp_particles = 1;
+
+    /* Opt-in trace with signature dedup. */
+    vpp_trace_on_for_test();
+    vpp_clear_log();
+    wrs16(sd2 + 0x50u, 1);
+    vpp_set_args(sp, args2, 5);
+    assert(fme_vpp_pack_strips(0x6000u, sp) == 10);
+    assert(vpp_logn == 1 && vpp_log_contains("vpp: pack strips strips=1 verts=8 indices=10 stride=40"));
+    assert(fme_vpp_pack_strips(0x6000u, sp) == 10 && vpp_logn == 1);
+    vpp_set_args(sp, args, 5);
+    wrs16(strip_data + 0x50u, 2);
+    assert(fme_vpp_pack_strips(0x6000u, sp) == 26);
+    assert(vpp_logn == 2 && vpp_log_contains("vpp: pack strips strips=2 verts=20 indices=26 stride=44"));
+    vpp_trace_off();
+    vpp_clear_log();
+
+    vpp_reset_calls();
+    fme_vp_particles = saved_vp;
+    heap = saved_heap;
+    fx = saved_fx;
+}
+
+static uint32_t vpp_soft_renderer, vpp_soft_device, vpp_soft_vt, vpp_soft_obj_vt;
+static uint32_t vpp_soft_decl_out_ptr, vpp_soft_shader_obj;
+static int vpp_soft_create_mode;
+static unsigned vpp_soft_create_attempts, vpp_soft_create_count, vpp_soft_ctor_count;
+static unsigned vpp_soft_set_handle_count, vpp_soft_set_name_count, vpp_soft_delete_count;
+static unsigned vpp_soft_original_count;
+static uint32_t vpp_soft_next_handle;
+static uint32_t vpp_soft_handles[64], vpp_soft_created_objs[64], vpp_soft_deleted_objs[64];
+static void vpp_soft_reset_counts(void) {
+    vpp_soft_create_attempts = vpp_soft_create_count = vpp_soft_ctor_count = 0;
+    vpp_soft_set_handle_count = vpp_soft_set_name_count = 0;
+    vpp_soft_delete_count = 0;
+    vpp_soft_original_count = 0;
+    memset(vpp_soft_handles, 0, sizeof vpp_soft_handles);
+    memset(vpp_soft_created_objs, 0, sizeof vpp_soft_created_objs);
+    memset(vpp_soft_deleted_objs, 0, sizeof vpp_soft_deleted_objs);
+}
+static int vpp_soft_was_deleted(uint32_t obj) {
+    for (unsigned i = 0; i < vpp_soft_delete_count && i < 64; i++)
+        if (vpp_soft_deleted_objs[i] == obj) return 1;
+    return 0;
+}
+static uint32_t vpp_soft_mock_call(uint32_t addr, int n, const uint32_t *a) {
+    assert(addr == 0x510101u && n == 3 && a);
+    assert(a[0] == vpp_soft_device && a[2] == vpp_soft_decl_out_ptr);
+    assert(rds32(a[1]) == 0xffff0300u);
+    vpp_soft_create_attempts++;
+    if (vpp_soft_create_mode == 1) return 0x80004005u;
+    if (vpp_soft_create_mode == 2) {
+        wrs32(a[2], 0);
+        return 0;
+    }
+    uint32_t h = 0x700000u + vpp_soft_next_handle++;
+    assert(vpp_soft_create_count < 64);
+    vpp_soft_handles[vpp_soft_create_count++] = h;
+    wrs32(a[2], h);
+    return 0;
+}
+static uint32_t vpp_soft_mock_this(uint32_t addr, uint32_t thisp, int n, const uint32_t *a) {
+    if (addr == 0xbc5c40u) {
+        assert(thisp == vpp_soft_shader_obj && n == 0 && !a);
+        vpp_soft_original_count++;
+        return 0x77;
+    }
+    if (addr == 0xbe08f0u) {
+        assert(n == 1 && a && a[0] == vpp_soft_renderer);
+        assert(thisp >= 0x1000u);
+        unsigned idx = vpp_soft_ctor_count;
+        assert(idx < 64 && idx < vpp_soft_create_count);
+        wrs32(thisp, vpp_soft_obj_vt);
+        wrs32(thisp + 4u, 0);
+        wrs32(thisp + 0x2cu, 0);
+        vpp_soft_created_objs[idx] = thisp;
+        vpp_soft_ctor_count++;
+        return thisp;
+    }
+    if (addr == 0x510102u) {
+        assert(n == 1 && a && a[0]);
+        assert(vpp_soft_ctor_count > 0);
+        unsigned idx = vpp_soft_ctor_count - 1u;
+        assert(thisp == vpp_soft_created_objs[idx]);
+        assert(a[0] == vpp_soft_handles[idx]);
+        wrs32(thisp + 0x2cu, a[0]);
+        vpp_soft_set_handle_count++;
+        return 0;
+    }
+    if (addr == 0x510103u) {
+        assert(n == 1 && a && a[0]);
+        assert(vpp_soft_ctor_count > 0);
+        unsigned idx = vpp_soft_ctor_count - 1u;
+        assert(thisp == vpp_soft_created_objs[idx]);
+        assert(!strcmp((const char *)gp(a[0]), fme_vpp_soft_names[idx]));
+        vpp_soft_set_name_count++;
+        return 0;
+    }
+    if (addr == 0x510104u) {
+        assert(n == 0 && !a && thisp >= 0x1000u);
+        if (vpp_soft_delete_count < 64) vpp_soft_deleted_objs[vpp_soft_delete_count] = thisp;
+        vpp_soft_delete_count++;
+        return 0;
+    }
+    assert(0);
+    return 0;
+}
+static void test_vnv_phase5_particles_soft_load(void) {
+    const FMEInterface *saved_fx = fx;
+    uint32_t saved_heap = heap;
+    int saved_vp = fme_vp_particles, saved_sl = fme_shader_loader;
+    int saved_unsafe = fme_allow_unsafe_shaders, saved_lod = fme_lod_flicker_fix;
+    int saved_dr = fme_depth_resolve, saved_er = early_render_loaded;
+    uint32_t saved_soft[FME_VPP_SOFT_COUNT], saved_names[FME_VPP_SOFT_COUNT];
+    uint32_t saved_decl_out = fme_vpp_decl_out;
+    uint32_t saved_renderer = rds32(0x11c73b4u), saved_renderer2 = rds32(0x11f9508u);
+    memcpy(saved_soft, fme_vpp_soft_ps, sizeof saved_soft);
+    memcpy(saved_names, fme_vpp_name_guest, sizeof saved_names);
+    char saved_rt[1024], saved_vfs[1024];
+    snprintf(saved_rt, sizeof saved_rt, "%s", rt_game_dir);
+    extern char vfs_test_root[1024];
+    snprintf(saved_vfs, sizeof saved_vfs, "%s", vfs_test_root);
+    vpp_trace_off();
+    vpp_clear_log();
+    vpp_reset_calls();
+
+    const char *td = getenv("TMPDIR");
+    if (!td || !td[0]) td = "/tmp";
+    char tmp[512];
+    snprintf(tmp, sizeof tmp, "%s/fmevppsoftXXXXXX", td);
+    assert(mkdtemp(tmp));
+    snprintf(rt_game_dir, sizeof rt_game_dir, "%s", tmp);
+    snprintf(vfs_test_root, sizeof vfs_test_root, "%s", tmp);
+    char loose[1700];
+    snprintf(loose, sizeof loose, "%s/Data/Shaders/Loose", tmp);
+    mkdir_p(loose);
+    for (unsigned i = 0; i < FME_VPP_SOFT_COUNT; i++)
+        phase3_write_shader(loose, fme_vpp_soft_names[i], 0xffff, 0x0300, "DepthConstants", 0, 1,
+                            NULL);
+
+    FMEInterface api = {.call = vpp_mock_call, .call_this = vpp_mock_this, .log = vpp_mock_log};
+    fx = &api;
+    early_render_loaded = 1;
+    fme_vp_particles = 1;
+    fme_shader_loader = 1;
+    fme_allow_unsafe_shaders = 0;
+    fme_lod_flicker_fix = 1;
+    fme_depth_resolve = 1;
+    fme_shader_cache_clear();
+    vpp_soft_shader_obj = fixture_alloc(0x40);
+    vpp_soft_renderer = fixture_alloc(0x2a0);
+    vpp_soft_device = fixture_alloc(4);
+    vpp_soft_vt = fixture_alloc(0x1c0);
+    vpp_soft_obj_vt = fixture_alloc(0x90);
+    vpp_soft_decl_out_ptr = fixture_alloc(4);
+    wrs32(vpp_soft_renderer + 0x288u, vpp_soft_device);
+    wrs32(vpp_soft_device, vpp_soft_vt);
+    wrs32(vpp_soft_vt + 0x1a8u, 0x510101u);
+    wrs32(vpp_soft_obj_vt + 4u, 0x510104u);
+    wrs32(vpp_soft_obj_vt + 0x54u, 0x510103u);
+    wrs32(vpp_soft_obj_vt + 0x80u, 0x510102u);
+    wrs32(0x11c73b4u, vpp_soft_renderer);
+    wrs32(0x11f9508u, 0);
+    fme_vpp_decl_out = vpp_soft_decl_out_ptr;
+    memset(fme_vpp_soft_ps, 0, sizeof fme_vpp_soft_ps);
+    for (unsigned i = 0; i < FME_VPP_SOFT_COUNT; i++) {
+        fme_vpp_name_guest[i] = fixture_alloc(32);
+        strcpy((char *)gp(fme_vpp_name_guest[i]), fme_vpp_soft_names[i]);
+    }
+    vpp_call_hook = vpp_soft_mock_call;
+    vpp_this_hook = vpp_soft_mock_this;
+    vpp_soft_create_mode = 0;
+    vpp_soft_next_handle = 0;
+    vpp_soft_reset_counts();
+
+    /* All five soft shaders load and build NiD3DPixelShader wrappers with one reference. */
+    fme_vpp_load_shaders(vpp_soft_shader_obj);
+    assert(vpp_soft_original_count == 1 && vpp_soft_create_attempts == 5 &&
+           vpp_soft_create_count == 5 && vpp_soft_ctor_count == 5 &&
+           vpp_soft_set_handle_count == 5 && vpp_soft_set_name_count == 5 &&
+           vpp_soft_delete_count == 0);
+    uint32_t first_objs[FME_VPP_SOFT_COUNT], first_handles[FME_VPP_SOFT_COUNT];
+    for (unsigned i = 0; i < FME_VPP_SOFT_COUNT; i++) {
+        uint32_t obj = fme_vpp_soft_ps[i];
+        assert(obj && rds32(obj + 4u) == 1 && rds32(obj) == vpp_soft_obj_vt);
+        assert(rds32(obj + 0x2cu) == vpp_soft_handles[i]);
+        assert(obj == vpp_soft_created_objs[i]);
+        first_objs[i] = obj;
+        first_handles[i] = vpp_soft_handles[i];
+    }
+    assert(vpp_logn == 0 && fme_vpp_trace_lines == 0);
+
+    /* The provider gate and null this dispatch no calls. */
+    vpp_soft_reset_counts();
+    fme_vp_particles = 0;
+    fme_vpp_load_shaders(vpp_soft_shader_obj);
+    assert(vpp_soft_original_count == 0 && vpp_soft_create_attempts == 0 &&
+           !memcmp(fme_vpp_soft_ps, first_objs, sizeof first_objs));
+    fme_vp_particles = 1;
+    fme_vpp_load_shaders(0);
+    assert(vpp_soft_original_count == 0 && vpp_soft_create_attempts == 0);
+
+    /* Missing file: four replacements load and the old five wrappers are released. */
+    char missing[1800];
+    snprintf(missing, sizeof missing, "%s/Data/Shaders/Loose/NOLIGHTMATSOFT.pso", tmp);
+    assert(!unlink(missing));
+    fme_shader_cache_clear();
+    vpp_soft_reset_counts();
+    vpp_trace_on_for_test();
+    vpp_clear_log();
+    fme_vpp_load_shaders(vpp_soft_shader_obj);
+    assert(vpp_soft_original_count == 1 && vpp_soft_create_attempts == 4 &&
+           vpp_soft_create_count == 4 && vpp_soft_ctor_count == 4 &&
+           vpp_soft_set_handle_count == 4 && vpp_soft_set_name_count == 4 &&
+           vpp_soft_delete_count == 5);
+    assert(vpp_logn == 1 && vpp_log_contains("vpp: shaders loaded=4 failed=1"));
+    for (unsigned i = 0; i < 4; i++) {
+        uint32_t obj = fme_vpp_soft_ps[i];
+        assert(obj && rds32(obj + 4u) == 1 &&
+               rds32(obj + 0x2cu) == vpp_soft_handles[i]);
+        assert(obj == vpp_soft_created_objs[i]);
+    }
+    assert(!fme_vpp_soft_ps[4]);
+    for (unsigned i = 0; i < FME_VPP_SOFT_COUNT; i++) assert(vpp_soft_was_deleted(first_objs[i]));
+
+    /* Restore the file and load all five; four current wrappers are replaced. */
+    phase3_write_shader(loose, "NOLIGHTMATSOFT.pso", 0xffff, 0x0300, "DepthConstants", 0, 1,
+                        NULL);
+    fme_shader_cache_clear();
+    uint32_t prev_objs[FME_VPP_SOFT_COUNT];
+    memcpy(prev_objs, fme_vpp_soft_ps, sizeof prev_objs);
+    vpp_soft_reset_counts();
+    vpp_clear_log();
+    fme_vpp_trace_lines = 0;
+    fme_vpp_trace_hist_n = 0;
+    fme_vpp_trace_state = -1;
+    fme_vpp_load_shaders(vpp_soft_shader_obj);
+    assert(vpp_soft_original_count == 1 && vpp_soft_create_attempts == 5 &&
+           vpp_soft_create_count == 5 && vpp_soft_ctor_count == 5 &&
+           vpp_soft_set_handle_count == 5 && vpp_soft_set_name_count == 5 &&
+           vpp_soft_delete_count == 4);
+    assert(vpp_logn == 1 && vpp_log_contains("vpp: shaders loaded=5 failed=0"));
+    for (unsigned i = 0; i < 4; i++) assert(vpp_soft_was_deleted(prev_objs[i]));
+    for (unsigned i = 0; i < FME_VPP_SOFT_COUNT; i++) {
+        uint32_t obj = fme_vpp_soft_ps[i];
+        assert(obj && rds32(obj + 4u) == 1 &&
+               rds32(obj + 0x2cu) == vpp_soft_handles[i]);
+        assert(obj == vpp_soft_created_objs[i]);
+    }
+
+    /* A repeated identical load reuses the trace signature (deduplicated). */
+    memcpy(prev_objs, fme_vpp_soft_ps, sizeof prev_objs);
+    vpp_soft_reset_counts();
+    fme_vpp_load_shaders(vpp_soft_shader_obj);
+    assert(vpp_soft_create_count == 5 && vpp_soft_delete_count == 5);
+    assert(vpp_logn == 1);
+    for (unsigned i = 0; i < FME_VPP_SOFT_COUNT; i++) assert(vpp_soft_was_deleted(prev_objs[i]));
+    for (unsigned i = 0; i < FME_VPP_SOFT_COUNT; i++) assert(fme_vpp_soft_ps[i] != 0);
+
+    /* D3D create failure releases each previous wrapper and reports zero loaded. */
+    memcpy(prev_objs, fme_vpp_soft_ps, sizeof prev_objs);
+    vpp_soft_reset_counts();
+    vpp_clear_log();
+    fme_vpp_trace_lines = 0;
+    fme_vpp_trace_hist_n = 0;
+    fme_vpp_trace_state = -1;
+    vpp_soft_create_mode = 1;
+    fme_vpp_load_shaders(vpp_soft_shader_obj);
+    assert(vpp_soft_original_count == 1 && vpp_soft_create_attempts == 5 &&
+           vpp_soft_create_count == 0 && vpp_soft_ctor_count == 0 &&
+           vpp_soft_set_handle_count == 0 && vpp_soft_delete_count == 5);
+    assert(vpp_logn == 1 && vpp_log_contains("vpp: shaders loaded=0 failed=5"));
+    for (unsigned i = 0; i < FME_VPP_SOFT_COUNT; i++) {
+        assert(!fme_vpp_soft_ps[i] && vpp_soft_was_deleted(prev_objs[i]));
+    }
+
+    /* A driver success with a null handle also yields no replacement wrapper. */
+    vpp_soft_reset_counts();
+    vpp_clear_log();
+    vpp_soft_create_mode = 2;
+    fme_vpp_load_shaders(vpp_soft_shader_obj);
+    assert(vpp_soft_original_count == 1 && vpp_soft_create_attempts == 5 &&
+           vpp_soft_create_count == 0 && vpp_soft_ctor_count == 0 &&
+           vpp_soft_delete_count == 0);
+    for (unsigned i = 0; i < FME_VPP_SOFT_COUNT; i++) assert(!fme_vpp_soft_ps[i]);
+    vpp_soft_create_mode = 0;
+
+    /* Missing renderer skips raw shader and driver work, and null this does nothing. */
+    vpp_trace_off();
+    vpp_soft_reset_counts();
+    wrs32(0x11c73b4u, 0);
+    wrs32(0x11f9508u, 0);
+    fme_vpp_load_shaders(vpp_soft_shader_obj);
+    assert(vpp_soft_original_count == 1 && vpp_soft_create_attempts == 0 &&
+           vpp_soft_create_count == 0 && vpp_soft_ctor_count == 0);
+    vpp_soft_reset_counts();
+    fme_vpp_load_shaders(0);
+    assert(vpp_soft_original_count == 0 && vpp_soft_create_attempts == 0);
+
+    vpp_trace_off();
+    vpp_clear_log();
+    vpp_reset_calls();
+    fme_shader_cache_clear();
+    wrs32(0x11c73b4u, saved_renderer);
+    wrs32(0x11f9508u, saved_renderer2);
+    memcpy(fme_vpp_soft_ps, saved_soft, sizeof saved_soft);
+    memcpy(fme_vpp_name_guest, saved_names, sizeof saved_names);
+    fme_vpp_decl_out = saved_decl_out;
+    snprintf(rt_game_dir, sizeof rt_game_dir, "%s", saved_rt);
+    snprintf(vfs_test_root, sizeof vfs_test_root, "%s", saved_vfs);
+    rm_rf(tmp);
+    fme_vp_particles = saved_vp;
+    fme_shader_loader = saved_sl;
+    fme_allow_unsafe_shaders = saved_unsafe;
+    fme_lod_flicker_fix = saved_lod;
+    fme_depth_resolve = saved_dr;
+    early_render_loaded = saved_er;
+    heap = saved_heap;
+    fx = saved_fx;
+}
+
+static uint32_t vpp_stage_shader, vpp_stage_slot_ptr;
+static uint32_t vpp_stage_passes[22], vpp_stage_objects[22];
+static uint32_t vpp_stage_expected_num[22], vpp_stage_valid_pass[22];
+static unsigned vpp_stage_created, vpp_stage_props_n, vpp_stage_set_n;
+static unsigned vpp_stage_original_n, vpp_stage_return_n;
+static uint32_t vpp_stage_original_ret;
+static uint32_t vpp_stage_props_last_stage, vpp_stage_props_last_num;
+static uint32_t vpp_stage_set_pass[22], vpp_stage_set_stage[22];
+static uint32_t vpp_stage_object_num[22];
+static void vpp_stage_reset_counts(void) {
+    vpp_stage_created = vpp_stage_props_n = vpp_stage_set_n = 0;
+    vpp_stage_original_n = vpp_stage_return_n = 0;
+    vpp_stage_props_last_stage = vpp_stage_props_last_num = 0;
+    memset(vpp_stage_expected_num, 0, sizeof vpp_stage_expected_num);
+    memset(vpp_stage_valid_pass, 0, sizeof vpp_stage_valid_pass);
+    memset(vpp_stage_set_pass, 0, sizeof vpp_stage_set_pass);
+    memset(vpp_stage_set_stage, 0, sizeof vpp_stage_set_stage);
+}
+static void vpp_stage_reinit_refs(void) {
+    wrs32(vpp_stage_slot_ptr, 0);
+    for (unsigned i = 0; i < 22; i++) wrs32(vpp_stage_objects[i] + 0x60u, 1);
+}
+static uint32_t vpp_stage_mock_call(uint32_t addr, int n, const uint32_t *a) {
+    if (addr == 0xe7edf0u) {
+        assert(n == 1 && a && a[0] == vpp_stage_slot_ptr);
+        unsigned idx = vpp_stage_created;
+        assert(idx < 22);
+        uint32_t st = vpp_stage_objects[idx];
+        wrs32(st + 0x60u, 1);
+        wrs32(a[0], st);
+        vpp_stage_created++;
+        return 0;
+    }
+    if (addr == 0xbe0cf0u) {
+        assert(n == 5 && a);
+        unsigned idx = vpp_stage_props_n;
+        assert(idx < vpp_stage_created && idx < 22);
+        assert(a[0] == vpp_stage_objects[idx] && a[1] == vpp_stage_expected_num[idx]);
+        assert(a[2] == 0u && a[3] == 1u && a[4] == 0u);
+        vpp_stage_props_last_stage = a[0];
+        vpp_stage_props_last_num = a[1];
+        vpp_stage_props_n++;
+        return 0;
+    }
+    assert(0);
+    return 0;
+}
+static uint32_t vpp_stage_mock_this(uint32_t addr, uint32_t thisp, int n, const uint32_t *a) {
+    if (addr == 0xbc77e0u) {
+        assert(thisp == vpp_stage_shader && n == 0 && !a);
+        vpp_stage_original_n++;
+        return vpp_stage_original_ret;
+    }
+    if (addr == 0xe802b0u) {
+        assert(n == 2 && a);
+        unsigned idx = vpp_stage_set_n;
+        assert(idx < vpp_stage_created && idx < 22);
+        assert(thisp == vpp_stage_valid_pass[idx]);
+        assert(a[0] == vpp_stage_expected_num[idx] && a[1] == vpp_stage_objects[idx]);
+        vpp_stage_set_pass[idx] = thisp;
+        vpp_stage_set_stage[idx] = a[1];
+        vpp_stage_set_n++;
+        return 0;
+    }
+    if (addr == 0xe7ecd0u) {
+        assert(thisp >= 0x1000u && n == 0 && !a);
+        assert(vpp_stage_created > 0 && thisp == vpp_stage_objects[vpp_stage_created - 1u]);
+        vpp_stage_return_n++;
+        return 0;
+    }
+    assert(0);
+    return 0;
+}
+static void vpp_stage_setup_call(int skip_pass) {
+    vpp_ncalls = 0;
+    vpp_stage_reset_counts();
+    vpp_stage_reinit_refs();
+    unsigned k = 0;
+    for (unsigned i = 0; i < 22; i++) {
+        uint32_t pass = vpp_stage_passes[i];
+        uint32_t sn = rds32(pass + 0x14u);
+        if ((int)i == skip_pass) {
+            wrs32(vpp_stage_shader + 0x6cu + 4u * i, 0);
+            continue;
+        }
+        wrs32(vpp_stage_shader + 0x6cu + 4u * i, pass);
+        vpp_stage_valid_pass[k] = pass;
+        vpp_stage_expected_num[k] = sn;
+        k++;
+    }
+}
+static void test_vnv_phase5_particles_stages(void) {
+    const FMEInterface *saved_fx = fx;
+    uint32_t saved_heap = heap;
+    int saved_vp = fme_vp_particles;
+    uint32_t saved_slot = fme_vpp_stage_slot;
+    vpp_trace_off();
+    vpp_clear_log();
+    vpp_reset_calls();
+    FMEInterface api = {.call = vpp_mock_call, .call_this = vpp_mock_this, .log = vpp_mock_log};
+    fx = &api;
+    fme_vp_particles = 1;
+    vpp_stage_shader = fixture_alloc(0x120);
+    uint32_t pbase = fixture_alloc(22 * 0x40), sbase = fixture_alloc(22 * 0x68);
+    vpp_stage_slot_ptr = fixture_alloc(4);
+    fme_vpp_stage_slot = vpp_stage_slot_ptr;
+    for (unsigned i = 0; i < 22; i++) {
+        vpp_stage_passes[i] = pbase + 0x40u * i;
+        vpp_stage_objects[i] = sbase + 0x68u * i;
+        uint32_t sn = (i * 3u + 1u) % 7u;
+        wrs32(vpp_stage_passes[i] + 0x14u, sn);
+        wrs32(vpp_stage_objects[i] + 0x60u, 1);
+        wrs32(vpp_stage_shader + 0x6cu + 4u * i, vpp_stage_passes[i]);
+    }
+    vpp_call_hook = vpp_stage_mock_call;
+    vpp_this_hook = vpp_stage_mock_this;
+    vpp_stage_original_ret = 1;
+    vpp_stage_setup_call(-1);
+    assert(fme_vpp_load_stages(vpp_stage_shader) == 1);
+    assert(vpp_stage_original_n == 1 && vpp_stage_created == 22 &&
+           vpp_stage_props_n == 22 && vpp_stage_set_n == 22 && vpp_stage_return_n == 1);
+    assert(vpp_calls_to(0xbc77e0u) == 1 && vpp_calls_to(0xe7edf0u) == 22 &&
+           vpp_calls_to(0xbe0cf0u) == 22 && vpp_calls_to(0xe802b0u) == 22 &&
+           vpp_calls_to(0xe7ecd0u) == 1);
+    assert(rds32(vpp_stage_slot_ptr) == 0);
+    assert(rds32(vpp_stage_objects[21] + 0x60u) == 0);
+    for (unsigned i = 0; i < 21; i++) assert(rds32(vpp_stage_objects[i] + 0x60u) == 1);
+    for (unsigned i = 0; i < 22; i++) {
+        assert(vpp_stage_props_last_stage || 1);
+        assert(vpp_stage_set_pass[i] == vpp_stage_valid_pass[i]);
+        assert(vpp_stage_set_stage[i] == vpp_stage_objects[i]);
+        assert(rds32(vpp_stage_set_pass[i] + 0x14u) == vpp_stage_expected_num[i]);
+    }
+    assert(vpp_logn == 0);
+
+    /* An invalid pass slot is skipped while all other passes still receive depth stages. */
+    vpp_stage_original_ret = 0;
+    vpp_stage_setup_call(5);
+    assert(fme_vpp_load_stages(vpp_stage_shader) == 0);
+    assert(vpp_stage_original_n == 1 && vpp_stage_created == 21 &&
+           vpp_stage_props_n == 21 && vpp_stage_set_n == 21 && vpp_stage_return_n == 1);
+    assert(vpp_calls_to(0xe7edf0u) == 21 && vpp_calls_to(0xbe0cf0u) == 21 &&
+           vpp_calls_to(0xe802b0u) == 21);
+    assert(rds32(vpp_stage_slot_ptr) == 0);
+
+    /* Every pass invalid: no stages are added and the slot stays null. */
+    vpp_stage_setup_call(-1);
+    for (unsigned i = 0; i < 22; i++) wrs32(vpp_stage_shader + 0x6cu + 4u * i, 0);
+    vpp_stage_original_ret = 0x33;
+    assert(fme_vpp_load_stages(vpp_stage_shader) == 0x33);
+    assert(vpp_stage_original_n == 1 && vpp_stage_created == 0 && vpp_stage_return_n == 0);
+
+    /* Disabled provider, null object, and missing callbacks only call the original when valid. */
+    vpp_stage_setup_call(-1);
+    vpp_stage_original_ret = 0x44;
+    fme_vp_particles = 0;
+    assert(fme_vpp_load_stages(vpp_stage_shader) == 0x44 && vpp_stage_original_n == 1 &&
+           vpp_stage_created == 0);
+    fme_vp_particles = 1;
+    vpp_stage_reset_counts();
+    vpp_ncalls = 0;
+    assert(fme_vpp_load_stages(0) == 0 && vpp_ncalls == 0);
+    vpp_stage_setup_call(-1);
+    vpp_stage_original_ret = 7;
+    assert(fme_vpp_load_stages(vpp_stage_shader) == 7 && vpp_stage_original_n == 1);
+
+    /* Opt-in trace with deduplication. */
+    vpp_trace_on_for_test();
+    vpp_clear_log();
+    vpp_stage_setup_call(-1);
+    vpp_stage_original_ret = 1;
+    assert(fme_vpp_load_stages(vpp_stage_shader) == 1);
+    assert(vpp_logn == 1 && vpp_log_contains("vpp: stages passes=22"));
+    vpp_stage_setup_call(-1);
+    assert(fme_vpp_load_stages(vpp_stage_shader) == 1 && vpp_logn == 1);
+    vpp_trace_off();
+    vpp_clear_log();
+
+    vpp_reset_calls();
+    fme_vpp_stage_slot = saved_slot;
+    fme_vp_particles = saved_vp;
+    heap = saved_heap;
+    fx = saved_fx;
+}
+
+static uint32_t vpp_setup_expected_this, vpp_setup_expected_prop, vpp_setup_expected_stage;
+static unsigned vpp_setup_original_n;
+static uint32_t vpp_setup_stage_props_n, vpp_setup_filter_n, vpp_setup_configure_n;
+static uint32_t vpp_setup_order[8];
+static unsigned vpp_setup_order_n;
+static void vpp_setup_reset_counts(void) {
+    vpp_setup_original_n = 0;
+    vpp_setup_order_n = 0;
+    memset(vpp_setup_order, 0, sizeof vpp_setup_order);
+}
+static uint32_t vpp_setup_mock_this(uint32_t addr, uint32_t thisp, int n, const uint32_t *a) {
+    assert(vpp_setup_order_n < 8);
+    vpp_setup_order[vpp_setup_order_n++] = addr;
+    if (addr == 0xbc8d40u) {
+        assert(thisp == vpp_setup_expected_this && n == 1 && a &&
+               a[0] == vpp_setup_expected_prop);
+        assert(fme_vpp_guard == 1);
+        vpp_setup_original_n++;
+        return 0;
+    }
+    if (addr == 0xe7def0u) {
+        assert(thisp == vpp_setup_expected_stage && n == 1 && a && a[0] == 0);
+        vpp_setup_filter_n++;
+        return 0;
+    }
+    if (addr == 0xe7eb00u) {
+        assert(thisp == vpp_setup_expected_stage && n == 1 && a && a[0] == 0);
+        vpp_setup_configure_n++;
+        return 0;
+    }
+    assert(0);
+    return 0;
+}
+static void test_vnv_phase5_particles_setup_textures(void) {
+    const FMEInterface *saved_fx = fx;
+    uint32_t saved_heap = heap;
+    int saved_vp = fme_vp_particles, saved_dr = fme_depth_resolve;
+    int saved_er = early_render_loaded;
+    uint32_t saved_intz = fme_dr_intz, saved_pass = rds32(0x126f74cu);
+    uint32_t saved_type = rds32(0x11f91e4u), saved_renderer = rds32(0x11c73b4u);
+    vpp_trace_off();
+    vpp_clear_log();
+    vpp_reset_calls();
+    FMEInterface api = {.call = vpp_mock_call, .call_this = vpp_mock_this, .log = vpp_mock_log};
+    fx = &api;
+    vpp_this_hook = vpp_setup_mock_this;
+    fme_vp_particles = 1;
+    fme_depth_resolve = 1;
+    early_render_loaded = 1;
+    fme_vpp_guard = 0;
+
+    uint32_t pass = fixture_alloc(0x40), base = fixture_alloc(8);
+    uint32_t stage0 = fixture_alloc(0x10), stage1 = fixture_alloc(0x10);
+    wrs32(stage0 + 8u, 0x1111u);
+    wrs32(stage1 + 8u, 0x2222u);
+    wrs32(pass + 0x18u, 1);
+    wrs32(pass + 0x24u, base);
+    wrs32(pass + 0x28u, 4);
+    wrs32(base + 0u, stage0);
+    wrs32(base + 4u, stage1);
+    wrs32(0x126f74cu, pass);
+    wrs32(0x11f91e4u, 66);
+    uint32_t depth_tex = fixture_alloc(0x40);
+    fme_dr_intz = depth_tex;
+
+    vpp_setup_reset_counts();
+    vpp_setup_expected_this = 0x1000u;
+    vpp_setup_expected_prop = 0x2000u;
+    vpp_setup_expected_stage = stage0;
+    vpp_setup_filter_n = vpp_setup_configure_n = 0;
+    fme_vpp_setup_textures(0x1000u, 0x2000u);
+    assert(vpp_setup_original_n == 1 && vpp_setup_filter_n == 1 &&
+           vpp_setup_configure_n == 1 && vpp_setup_order_n == 3);
+    assert(vpp_setup_order[0] == 0xbc8d40u && vpp_setup_order[1] == 0xe7def0u &&
+           vpp_setup_order[2] == 0xe7eb00u);
+    assert(rds32(stage0 + 8u) == depth_tex && rds32(stage1 + 8u) == 0x2222u);
+    assert(fme_vpp_guard == 0);
+
+    /* Last stage, upper pass boundary and max-count zero. */
+    wrs32(pass + 0x18u, 2);
+    wrs32(pass + 0x28u, 0);
+    wrs32(0x11f91e4u, 87);
+    wrs32(stage0 + 8u, 0x1111u);
+    wrs32(stage1 + 8u, 0x2222u);
+    vpp_setup_reset_counts();
+    vpp_setup_expected_prop = 0x3333u;
+    vpp_setup_expected_stage = stage1;
+    vpp_setup_filter_n = vpp_setup_configure_n = 0;
+    fme_vpp_setup_textures(0x1000u, 0x3333u);
+    assert(vpp_setup_original_n == 1 && vpp_setup_filter_n == 1 &&
+           vpp_setup_configure_n == 1 && vpp_setup_order_n == 3);
+    assert(rds32(stage0 + 8u) == 0x1111u && rds32(stage1 + 8u) == depth_tex);
+    wrs32(pass + 0x28u, 4);
+
+    /* Pass types outside 66..87 only run the original method. */
+    const uint32_t bad_types[3] = {65u, 88u, 502u};
+    for (int ti = 0; ti < 3; ti++) {
+        wrs32(0x11f91e4u, bad_types[ti]);
+        wrs32(pass + 0x18u, 1);
+        wrs32(stage0 + 8u, 0x1111u);
+        vpp_setup_reset_counts();
+        vpp_setup_expected_stage = stage0;
+        vpp_setup_filter_n = vpp_setup_configure_n = 0;
+        fme_vpp_setup_textures(0x1000u, 0x3333u);
+        assert(vpp_setup_original_n == 1 && vpp_setup_filter_n == 0 &&
+               vpp_setup_configure_n == 0 && vpp_setup_order_n == 1);
+        assert(rds32(stage0 + 8u) == 0x1111u && fme_vpp_guard == 0);
+    }
+
+    /* Invalid stage arrays/counts skip the depth stage work. */
+    wrs32(0x11f91e4u, 66);
+    uint32_t bad_cases[4][4] = {
+        {0, 4, base, 1},      /* count zero */
+        {5, 4, base, 1},      /* count exceeds max */
+        {1, 4, 0, 1},         /* missing stage array */
+        {1, 4, base, 0},      /* null selected stage */
+    };
+    for (int bi = 0; bi < 4; bi++) {
+        wrs32(pass + 0x18u, bad_cases[bi][0]);
+        wrs32(pass + 0x28u, bad_cases[bi][1]);
+        wrs32(pass + 0x24u, bad_cases[bi][2]);
+        wrs32(base + 0u, bad_cases[bi][3] ? stage0 : 0);
+        wrs32(stage0 + 8u, 0x1111u);
+        vpp_setup_reset_counts();
+        vpp_setup_filter_n = vpp_setup_configure_n = 0;
+        fme_vpp_setup_textures(0x1000u, 0x3333u);
+        assert(vpp_setup_original_n == 1 && vpp_setup_filter_n == 0 &&
+               vpp_setup_configure_n == 0 && vpp_setup_order_n == 1);
+        assert(rds32(stage0 + 8u) == 0x1111u);
+    }
+    wrs32(pass + 0x24u, base);
+    wrs32(base + 0u, stage0);
+    wrs32(pass + 0x18u, 1);
+    wrs32(pass + 0x28u, 4);
+
+    /* No depth texture, depth provider off, provider off and saved guard. */
+    wrs32(stage0 + 8u, 0x1111u);
+    fme_dr_intz = 0;
+    wrs32(0x11c73b4u, 0);
+    vpp_setup_reset_counts();
+    vpp_setup_filter_n = vpp_setup_configure_n = 0;
+    fme_vpp_setup_textures(0x1000u, 0x3333u);
+    assert(vpp_setup_original_n == 1 && vpp_setup_filter_n == 0 &&
+           vpp_setup_configure_n == 0 && rds32(stage0 + 8u) == 0x1111u);
+    wrs32(0x11c73b4u, saved_renderer);
+    fme_dr_intz = depth_tex;
+    fme_depth_resolve = 0;
+    vpp_setup_reset_counts();
+    vpp_setup_filter_n = vpp_setup_configure_n = 0;
+    fme_vpp_setup_textures(0x1000u, 0x3333u);
+    assert(vpp_setup_original_n == 1 && vpp_setup_filter_n == 0 &&
+           vpp_setup_configure_n == 0 && rds32(stage0 + 8u) == 0x1111u);
+    fme_depth_resolve = 1;
+    fme_vp_particles = 0;
+    vpp_setup_reset_counts();
+    vpp_setup_filter_n = vpp_setup_configure_n = 0;
+    fme_vpp_setup_textures(0x1000u, 0x3333u);
+    assert(vpp_setup_original_n == 1 && vpp_setup_filter_n == 0 &&
+           vpp_setup_configure_n == 0 && rds32(stage0 + 8u) == 0x1111u);
+    fme_vp_particles = 1;
+    wrs32(stage0 + 8u, 0x1111u);
+    fme_vpp_guard = 1;
+    vpp_setup_reset_counts();
+    fme_vpp_setup_textures(0x1000u, 0x3333u);
+    assert(vpp_setup_original_n == 1 && fme_vpp_guard == 1 &&
+           rds32(stage0 + 8u) == depth_tex);
+    fme_vpp_guard = 0;
+
+    /* Opt-in trace and dedup. */
+    vpp_trace_on_for_test();
+    vpp_clear_log();
+    wrs32(pass + 0x18u, 1);
+    wrs32(pass + 0x28u, 4);
+    wrs32(stage0 + 8u, 0x1111u);
+    vpp_setup_reset_counts();
+    fme_vpp_setup_textures(0x1000u, 0x3333u);
+    assert(vpp_logn == 1 && vpp_log_contains("vpp: setup pass=66 stage=1 depth=1"));
+    vpp_setup_reset_counts();
+    fme_vpp_setup_textures(0x1000u, 0x3333u);
+    assert(vpp_logn == 1);
+    wrs32(pass + 0x18u, 2);
+    wrs32(0x11f91e4u, 87);
+    vpp_setup_reset_counts();
+    vpp_setup_expected_stage = stage1;
+    fme_vpp_setup_textures(0x1000u, 0x3333u);
+    assert(vpp_logn == 2 && vpp_log_contains("vpp: setup pass=87 stage=2 depth=1"));
+    vpp_trace_off();
+    vpp_clear_log();
+
+    vpp_setup_reset_counts();
+    vpp_reset_calls();
+    fme_vp_particles = saved_vp;
+    fme_depth_resolve = saved_dr;
+    early_render_loaded = saved_er;
+    fme_dr_intz = saved_intz;
+    wrs32(0x126f74cu, saved_pass);
+    wrs32(0x11f91e4u, saved_type);
+    wrs32(0x11c73b4u, saved_renderer);
+    fme_vpp_guard = 0;
+    heap = saved_heap;
+    fx = saved_fx;
+}
+
+static uint32_t vpp_post_expected_this, vpp_post_expected_prop, vpp_post_expected_rs;
+static uint32_t vpp_post_expected_handle, vpp_post_seen_handle, vpp_post_seen_rs;
+static unsigned vpp_post_original_n, vpp_post_set_ps_n;
+static void vpp_post_reset_counts(void) {
+    vpp_post_original_n = vpp_post_set_ps_n = 0;
+    vpp_post_seen_handle = vpp_post_seen_rs = 0;
+}
+static uint32_t vpp_post_mock_this(uint32_t addr, uint32_t thisp, int n, const uint32_t *a) {
+    if (addr == 0xbc8d90u) {
+        assert(thisp == vpp_post_expected_this && n == 1 && a &&
+               a[0] == vpp_post_expected_prop);
+        assert(fme_vpp_guard == 1);
+        vpp_post_original_n++;
+        return 0;
+    }
+    if (addr == 0x601001u) {
+        assert(thisp == vpp_post_expected_rs && n == 2 && a &&
+               a[0] == vpp_post_expected_handle && a[1] == 0);
+        vpp_post_seen_handle = a[0];
+        vpp_post_seen_rs = thisp;
+        vpp_post_set_ps_n++;
+        return 0;
+    }
+    assert(0);
+    return 0;
+}
+static void test_vnv_phase5_particles_post_render(void) {
+    const FMEInterface *saved_fx = fx;
+    uint32_t saved_heap = heap;
+    int saved_vp = fme_vp_particles;
+    uint32_t saved_pass = rds32(0x126f74cu), saved_rs = rds32(0x126f728u);
+    uint32_t saved_soft[FME_VPP_SOFT_COUNT];
+    memcpy(saved_soft, fme_vpp_soft_ps, sizeof saved_soft);
+    vpp_trace_off();
+    vpp_reset_calls();
+    FMEInterface api = {.call = vpp_mock_call, .call_this = vpp_mock_this, .log = vpp_mock_log};
+    fx = &api;
+    vpp_this_hook = vpp_post_mock_this;
+    fme_vp_particles = 1;
+    fme_vpp_guard = 0;
+
+    uint32_t shader_obj = fixture_alloc(0x1b4), pass = fixture_alloc(0x60);
+    uint32_t base_ps[FME_VPP_SOFT_COUNT], soft_objs[FME_VPP_SOFT_COUNT];
+    for (unsigned i = 0; i < FME_VPP_SOFT_COUNT; i++) {
+        base_ps[i] = fixture_alloc(0x30);
+        soft_objs[i] = fixture_alloc(0x30);
+        wrs32(base_ps[i] + 0x2cu, 0x77000u + i);
+        wrs32(soft_objs[i] + 0x2cu, 0x99000u + i);
+        wrs32(shader_obj + 0x154u + 4u * i, base_ps[i]);
+        fme_vpp_soft_ps[i] = soft_objs[i];
+    }
+    uint32_t rs_obj = fixture_alloc(0x10), rs_vt = fixture_alloc(0x100);
+    wrs32(rs_obj, rs_vt);
+    wrs32(rs_vt + 0x7cu, 0x601001u);
+    wrs32(0x126f74cu, pass);
+    wrs32(0x126f728u, rs_obj);
+    vpp_post_expected_this = shader_obj;
+    vpp_post_expected_rs = rs_obj;
+
+    for (unsigned i = 0; i < FME_VPP_SOFT_COUNT; i++) {
+        wrs32(pass + 0x44u, base_ps[i]);
+        vpp_post_reset_counts();
+        vpp_post_expected_prop = 0x2200u + i;
+        vpp_post_expected_handle = 0x77000u + i;
+        fme_vpp_post_render_setup(shader_obj, vpp_post_expected_prop);
+        assert(vpp_post_original_n == 1 && vpp_post_set_ps_n == 1);
+        assert(vpp_post_seen_handle == 0x77000u + i && vpp_post_seen_rs == rs_obj);
+        assert(fme_vpp_guard == 0);
+    }
+
+    /* Unknown/absent current pass shader does not swap; a matching base pass restores its base
+       handle even when no soft wrapper is present. */
+    const uint32_t unknown_cur[2] = {0x9999u, 0u};
+    for (int k = 0; k < 2; k++) {
+        wrs32(pass + 0x44u, unknown_cur[k]);
+        vpp_post_reset_counts();
+        vpp_post_expected_prop = 0x3000u + (uint32_t)k;
+        fme_vpp_post_render_setup(shader_obj, vpp_post_expected_prop);
+        assert(vpp_post_original_n == 1 && vpp_post_set_ps_n == 0);
+        assert(fme_vpp_guard == 0);
+    }
+    wrs32(pass + 0x44u, base_ps[2]);
+    fme_vpp_soft_ps[2] = 0;
+    vpp_post_reset_counts();
+    vpp_post_expected_prop = 0x3200u;
+    vpp_post_expected_handle = 0x77002u;
+    fme_vpp_post_render_setup(shader_obj, vpp_post_expected_prop);
+    assert(vpp_post_original_n == 1 && vpp_post_set_ps_n == 1);
+    assert(vpp_post_seen_handle == 0x77002u && fme_vpp_guard == 0);
+    fme_vpp_soft_ps[2] = soft_objs[2];
+    uint32_t saved_base_handle = rds32(base_ps[2] + 0x2cu);
+    wrs32(base_ps[2] + 0x2cu, 0);
+    vpp_post_reset_counts();
+    vpp_post_expected_prop = 0x3300u;
+    fme_vpp_post_render_setup(shader_obj, vpp_post_expected_prop);
+    assert(vpp_post_original_n == 1 && vpp_post_set_ps_n == 0);
+    wrs32(base_ps[2] + 0x2cu, saved_base_handle);
+    wrs32(0x126f74cu, 0);
+    wrs32(pass + 0x44u, base_ps[0]);
+    vpp_post_reset_counts();
+    vpp_post_expected_prop = 0x4000u;
+    fme_vpp_post_render_setup(shader_obj, 0x4000u);
+    assert(vpp_post_original_n == 1 && vpp_post_set_ps_n == 0);
+    wrs32(0x126f74cu, pass);
+    fme_vp_particles = 0;
+    wrs32(pass + 0x44u, base_ps[0]);
+    vpp_post_reset_counts();
+    vpp_post_expected_prop = 0x4001u;
+    fme_vpp_post_render_setup(shader_obj, 0x4001u);
+    assert(vpp_post_original_n == 1 && vpp_post_set_ps_n == 0);
+    fme_vp_particles = 1;
+
+    /* A pre-existing guard is preserved across the original method. */
+    wrs32(pass + 0x44u, base_ps[1]);
+    fme_vpp_guard = 1;
+    vpp_post_reset_counts();
+    vpp_post_expected_prop = 0x5000u;
+    vpp_post_expected_handle = 0x77001u;
+    fme_vpp_post_render_setup(shader_obj, 0x5000u);
+    assert(vpp_post_original_n == 1 && vpp_post_set_ps_n == 1 &&
+           vpp_post_seen_handle == 0x77001u && fme_vpp_guard == 1);
+    fme_vpp_guard = 0;
+
+    vpp_post_reset_counts();
+    vpp_reset_calls();
+    memcpy(fme_vpp_soft_ps, saved_soft, sizeof saved_soft);
+    wrs32(0x126f74cu, saved_pass);
+    wrs32(0x126f728u, saved_rs);
+    fme_vp_particles = saved_vp;
+    heap = saved_heap;
+    fx = saved_fx;
+}
+
+static uint32_t vpp_const_shader_obj, vpp_const_prop_state, vpp_const_expected_prop;
+static uint32_t vpp_const_renderer, vpp_const_device, vpp_const_rs_obj, vpp_const_geo;
+static uint32_t vpp_const_extra_slot, vpp_const_extra_obj, vpp_const_vs_buf, vpp_const_ps_buf;
+static uint32_t vpp_const_screen_w = 1280, vpp_const_screen_h = 720;
+static unsigned vpp_const_original_n, vpp_const_name_ctor_n, vpp_const_getextra_n;
+static unsigned vpp_const_rs_n, vpp_const_vs_n, vpp_const_ps_n;
+static uint32_t vpp_const_rs_handles[8], vpp_const_ps_regs[4];
+static void vpp_const_reset_counts(void) {
+    vpp_const_original_n = vpp_const_name_ctor_n = vpp_const_getextra_n = 0;
+    vpp_const_rs_n = vpp_const_vs_n = vpp_const_ps_n = 0;
+    memset(vpp_const_rs_handles, 0, sizeof vpp_const_rs_handles);
+    memset(vpp_const_ps_regs, 0, sizeof vpp_const_ps_regs);
+}
+static void vpp_const_invoke(uint32_t prop_state) {
+    vpp_const_expected_prop = prop_state;
+    fme_vpp_update_constants(vpp_const_shader_obj, prop_state);
+}
+static uint32_t vpp_const_fail_register;
+static uint32_t vpp_const_mock_call(uint32_t addr, int n, const uint32_t *a) {
+    if (addr == 0x602001u) {
+        assert(n == 4 && a);
+        assert(a[0] == vpp_const_device && a[1] == 41u && a[2] == vpp_const_vs_buf &&
+               a[3] == 1u);
+        vpp_const_vs_n++;
+        return a[1] == vpp_const_fail_register ? 0x80004005u : 0;
+    }
+    if (addr == 0x602002u) {
+        assert(n == 4 && a && a[0] == vpp_const_device && a[3] == 1u);
+        assert((a[1] == 8u || a[1] == 9u) &&
+               a[2] == vpp_const_ps_buf + (a[1] == 9u ? 16u : 0u));
+        if (vpp_const_ps_n < 4) vpp_const_ps_regs[vpp_const_ps_n] = a[1];
+        vpp_const_ps_n++;
+        return a[1] == vpp_const_fail_register ? 0x80004005u : 0;
+    }
+    assert(0);
+    return a[1] == vpp_const_fail_register ? 0x80004005u : 0;
+}
+static uint32_t vpp_const_mock_this(uint32_t addr, uint32_t thisp, int n, const uint32_t *a) {
+    if (addr == 0xbc9a50u) {
+        assert(n == 1 && a && a[0] == vpp_const_expected_prop);
+        assert(thisp == vpp_const_shader_obj && fme_vpp_guard == 1);
+        vpp_const_original_n++;
+        return 0;
+    }
+    if (addr == 0xb6c1a0u) {
+        assert(n == 0 && !a && thisp == vpp_const_renderer);
+        return vpp_const_screen_w;
+    }
+    if (addr == 0xb6c1d0u) {
+        assert(n == 0 && !a && thisp == vpp_const_renderer);
+        return vpp_const_screen_h;
+    }
+    if (addr == 0x438170u) {
+        assert(n == 1 && a && a[0]);
+        assert(thisp == vpp_const_extra_slot && fme_vpp_guard == 0);
+        assert(!strcmp((const char *)gp(a[0]), "VPSoftScale"));
+        vpp_const_name_ctor_n++;
+        wrs32(thisp, 0x123456u);
+        return thisp;
+    }
+    if (addr == 0xa5bdd0u) {
+        assert(n == 1 && a && a[0] == vpp_const_extra_slot && thisp == vpp_const_geo);
+        vpp_const_getextra_n++;
+        return vpp_const_extra_obj;
+    }
+    if (addr == 0x601001u) {
+        assert(n == 2 && a && a[1] == 0u && thisp == vpp_const_rs_obj);
+        if (vpp_const_rs_n < 8) vpp_const_rs_handles[vpp_const_rs_n] = a[0];
+        vpp_const_rs_n++;
+        return 0;
+    }
+    assert(0);
+    return 0;
+}
+static void test_vnv_phase5_particles_constants(void) {
+    const FMEInterface *saved_fx = fx;
+    uint32_t saved_heap = heap;
+    int saved_vp = fme_vp_particles, saved_lod = fme_lod_flicker_fix, saved_guard = fme_vpp_guard;
+    uint32_t saved_soft[FME_VPP_SOFT_COUNT];
+    memcpy(saved_soft, fme_vpp_soft_ps, sizeof saved_soft);
+    uint32_t saved_vs = fme_vpp_vsconst_buf, saved_ps = fme_vpp_psconst_buf;
+    uint32_t saved_extra_slot = fme_vpp_extra_slot;
+    uint32_t saved_renderer = rds32(0x11c73b4u), saved_renderer2 = rds32(0x11f9508u);
+    uint32_t saved_scene = rds32(0x11deb7cu), saved_rp = rds32(0x11f91e0u);
+    uint32_t saved_pass = rds32(0x126f74cu), saved_rs = rds32(0x126f728u);
+    uint32_t saved_type = rds32(0x11f91e4u);
+    float saved_default_radius = rdsf(0x11f4288u + 0xcu);
+    vpp_trace_off();
+    vpp_clear_log();
+    vpp_reset_calls();
+    FMEInterface api = {.call = vpp_mock_call, .call_this = vpp_mock_this, .log = vpp_mock_log};
+    fx = &api;
+    vpp_call_hook = vpp_const_mock_call;
+    vpp_this_hook = vpp_const_mock_this;
+    fme_vp_particles = 1;
+    fme_lod_flicker_fix = 1;
+    fme_vpp_guard = 0;
+
+    const uint32_t saved_intz = fme_dr_intz;
+    const int saved_depth = fme_depth_resolve;
+    fme_depth_resolve = 1;
+    fme_dr_intz = fixture_alloc(0x30);
+    uint32_t shader_obj = fixture_alloc(0x1b4);
+    uint32_t base_ps[FME_VPP_SOFT_COUNT], soft_objs[FME_VPP_SOFT_COUNT];
+    for (unsigned i = 0; i < FME_VPP_SOFT_COUNT; i++) {
+        base_ps[i] = fixture_alloc(8);
+        soft_objs[i] = fixture_alloc(0x30);
+        wrs32(soft_objs[i] + 0x2cu, 0x88000u + i);
+        wrs32(shader_obj + 0x154u + 4u * i, base_ps[i]);
+        fme_vpp_soft_ps[i] = soft_objs[i];
+    }
+    uint32_t prop_state = fixture_alloc(0x20), alpha = fixture_alloc(0x20);
+    uint32_t shade_prop = fixture_alloc(0x60);
+    uint32_t renderer = fixture_alloc(0x2a0), device = fixture_alloc(4), dvt = fixture_alloc(0x1c0);
+    uint32_t scene = fixture_alloc(0x10), cam = fixture_alloc(0x100);
+    uint32_t render_pass = fixture_alloc(4), geo = fixture_alloc(0x30), bound = fixture_alloc(0x10);
+    uint32_t pass = fixture_alloc(0x60), rs_obj = fixture_alloc(0x10), rs_vt = fixture_alloc(0x100);
+    uint32_t extra_slot = fixture_alloc(4), extra = fixture_alloc(0x10);
+    uint32_t vsbuf = fixture_alloc(16), psbuf = fixture_alloc(32);
+    uint32_t stage = fixture_alloc(0x10), stages = fixture_alloc(4);
+    wrs32(pass + 0x18, 1);
+    wrs32(pass + 0x24, stages);
+    wrs16(pass + 0x28, 1);
+    wrs32(stages, stage);
+    wrs32(stage + 8, fme_dr_intz);
+    wrs32(prop_state + 0u, alpha);
+    wrs32(prop_state + 0xcu, shade_prop);
+    wrs32(shade_prop + 0x24u, 1u << 30);
+    wrs16(alpha + 0x18u, 1);
+    wrs32(renderer + 0x288u, device);
+    wrs32(device, dvt);
+    wrs32(dvt + 0x178u, 0x602001u);
+    wrs32(dvt + 0x1b4u, 0x602002u);
+    wrs32(scene + 0xacu, cam);
+    wrsf(cam + 0xecu, 10.0f);
+    wrsf(cam + 0xf0u, 1000.0f);
+    wrs32(render_pass, geo);
+    wrs32(geo + 0x20u, bound);
+    wrsf(bound + 0xcu, 12.5f);
+    wrs32(pass + 0x44u, base_ps[2]);
+    wrs32(rs_obj, rs_vt);
+    wrs32(rs_vt + 0x7cu, 0x601001u);
+    wrsf(extra + 0xcu, 0.5f);
+    wrs32(0x11c73b4u, renderer);
+    wrs32(0x11f9508u, 0);
+    wrs32(0x11deb7cu, scene);
+    wrs32(0x11f91e0u, render_pass);
+    wrs32(0x126f74cu, pass);
+    wrs32(0x126f728u, rs_obj);
+    wrs32(0x11f91e4u, 66);
+    fme_vpp_vsconst_buf = vsbuf;
+    fme_vpp_psconst_buf = psbuf;
+    fme_vpp_extra_slot = extra_slot;
+    vpp_const_shader_obj = shader_obj;
+    vpp_const_prop_state = prop_state;
+    vpp_const_renderer = renderer;
+    vpp_const_device = device;
+    vpp_const_rs_obj = rs_obj;
+    vpp_const_geo = geo;
+    vpp_const_extra_slot = extra_slot;
+    vpp_const_extra_obj = extra;
+    vpp_const_vs_buf = vsbuf;
+    vpp_const_ps_buf = psbuf;
+    vpp_const_screen_w = 1280;
+    vpp_const_screen_h = 720;
+
+    float dc[4];
+    fme_vpp_depth_constants(10.0f, 1000.0f, 1, dc);
+    assert(dc[0] == 10.0f && dc[1] == 1000.0f && dc[2] == 990.0f && dc[3] == 10000.0f);
+    assert(vpp_near(dc[3] / (0.0f * dc[2] + dc[0]), 1000.0f));
+    assert(vpp_near(dc[3] / (1.0f * dc[2] + dc[0]), 10.0f));
+    fme_vpp_depth_constants(10.0f, 1000.0f, 0, dc);
+    assert(dc[0] == 1000.0f && dc[1] == 10.0f && dc[2] == -990.0f && dc[3] == 10000.0f);
+    assert(vpp_near(dc[3] / (0.0f * dc[2] + dc[0]), 10.0f));
+    assert(vpp_near(dc[3] / (1.0f * dc[2] + dc[0]), 1000.0f));
+
+    /* Reverse-Z soft update: swap, depth tuple, screen size, soft scale and geometry radius. */
+    for (uint32_t i = 0; i < 16u; i++) wrs8(vsbuf + i, 0xaa);
+    for (uint32_t i = 0; i < 32u; i++) wrs8(psbuf + i, 0xaa);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_name_ctor_n == 1 &&
+           vpp_const_getextra_n == 1 && vpp_const_rs_n == 1 && vpp_const_vs_n == 1 &&
+           vpp_const_ps_n == 2);
+    assert(vpp_const_rs_handles[0] == 0x88002u);
+    assert(vpp_const_ps_regs[0] == 8u && vpp_const_ps_regs[1] == 9u);
+    assert(vpp_near(rdsf(vsbuf), 12.5f));
+    assert(vpp_near(rdsf(psbuf + 0u), 0.5f) && rdsf(psbuf + 4u) == 0.0f);
+    assert(vpp_near(rdsf(psbuf + 8u), 1.0f / 1280.0f));
+    assert(vpp_near(rdsf(psbuf + 12u), 1.0f / 720.0f));
+    assert(vpp_near(rdsf(psbuf + 16u), 10.0f) && vpp_near(rdsf(psbuf + 20u), 1000.0f) &&
+           vpp_near(rdsf(psbuf + 24u), 990.0f) && vpp_near(rdsf(psbuf + 28u), 10000.0f));
+    assert(fme_vpp_guard == 0);
+
+    /* The initialized NiFixedString slot is reused on subsequent updates. */
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_name_ctor_n == 0 &&
+           vpp_const_getextra_n == 1 && vpp_const_rs_n == 1 && vpp_const_vs_n == 1 &&
+           vpp_const_ps_n == 2);
+
+    /* Forward-Z and missing extra data (default soft scale). */
+    fme_lod_flicker_fix = 0;
+    vpp_const_extra_obj = 0;
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_name_ctor_n == 0 &&
+           vpp_const_getextra_n == 1 && vpp_const_rs_n == 1 && vpp_const_vs_n == 1 &&
+           vpp_const_ps_n == 2);
+    assert(vpp_near(rdsf(psbuf + 0u), 0.25f));
+    assert(vpp_near(rdsf(psbuf + 16u), 1000.0f) && vpp_near(rdsf(psbuf + 20u), 10.0f) &&
+           vpp_near(rdsf(psbuf + 24u), -990.0f) && vpp_near(rdsf(psbuf + 28u), 10000.0f));
+    fme_lod_flicker_fix = 1;
+    vpp_const_extra_obj = extra;
+    wrsf(extra + 0xcu, NAN);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_rs_n == 1 && vpp_const_vs_n == 1 && vpp_const_ps_n == 2);
+    assert(vpp_near(rdsf(psbuf + 0u), 0.25f));
+    assert(vpp_near(rdsf(psbuf + 16u), 10.0f) && vpp_near(rdsf(psbuf + 28u), 10000.0f));
+    wrsf(extra + 0xcu, 0.5f);
+
+    /* Missing world bound uses the engine default bound; non-finite radii fall back to zero. */
+    wrs32(geo + 0x20u, 0);
+    wrsf(0x11f4288u + 0xcu, 7.5f);
+    wrsf(extra + 0xcu, 0.4f);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_near(rdsf(vsbuf), 7.5f) && vpp_near(rdsf(psbuf + 0u), 0.4f));
+    wrs32(geo + 0x20u, bound);
+    wrsf(0x11f4288u + 0xcu, saved_default_radius);
+    wrsf(bound + 0xcu, NAN);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(rdsf(vsbuf) == 0.0f);
+    wrsf(bound + 0xcu, 12.5f);
+    wrsf(extra + 0xcu, 0.5f);
+
+    /* Soft conditions: shader property bit, forced 82..87 range, and alpha blending check. */
+    wrs32(shade_prop + 0x24u, 0);
+    wrs32(0x11f91e4u, 66);
+    wrs32(pass + 0x44u, base_ps[2]);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_name_ctor_n == 0 &&
+           vpp_const_getextra_n == 0 && vpp_const_rs_n == 0 && vpp_const_vs_n == 0 &&
+           vpp_const_ps_n == 0);
+    wrs32(0x11f91e4u, 82);
+    wrs32(pass + 0x44u, base_ps[4]);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 1 &&
+           vpp_const_rs_handles[0] == 0x88004u && vpp_const_getextra_n == 1 &&
+           vpp_const_vs_n == 1 && vpp_const_ps_n == 2);
+    wrs32(0x11f91e4u, 87);
+    wrs32(pass + 0x44u, base_ps[3]);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 1 &&
+           vpp_const_rs_handles[0] == 0x88003u && vpp_const_vs_n == 1 && vpp_const_ps_n == 2);
+    wrs32(shade_prop + 0x24u, 1u << 30);
+    const uint32_t edge_types[2] = {65u, 88u};
+    for (int i = 0; i < 2; i++) {
+        wrs32(0x11f91e4u, edge_types[i]);
+        vpp_const_reset_counts();
+        vpp_const_invoke(prop_state);
+        assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 &&
+               vpp_const_getextra_n == 0 && vpp_const_vs_n == 0 && vpp_const_ps_n == 0);
+    }
+    wrs32(0x11f91e4u, 66);
+    wrs32(pass + 0x44u, base_ps[2]);
+
+    wrs32(prop_state + 0u, 0);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_getextra_n == 0 &&
+           vpp_const_vs_n == 0 && vpp_const_ps_n == 0);
+    wrs32(prop_state + 0u, 0x1000u);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_getextra_n == 0);
+    wrs32(prop_state + 0u, alpha);
+    wrs16(alpha + 0x18u, 0);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_getextra_n == 0);
+    wrs16(alpha + 0x18u, 1);
+
+    wrs32(prop_state + 0xcu, 0);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_vs_n == 0);
+    wrs32(prop_state + 0xcu, 0x1000u);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_vs_n == 0);
+    wrs32(prop_state + 0xcu, shade_prop);
+    vpp_const_reset_counts();
+    vpp_const_invoke(0);
+    assert(vpp_const_original_n == 1 && vpp_const_name_ctor_n == 0 &&
+           vpp_const_getextra_n == 0 && vpp_const_rs_n == 0 && vpp_const_vs_n == 0 &&
+           vpp_const_ps_n == 0);
+
+    /* Missing or unknown current pixel shader still uploads constants, without a swap. */
+    wrs32(pass + 0x44u, 0);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_getextra_n == 1 &&
+           vpp_const_vs_n == 1 && vpp_const_ps_n == 2);
+    wrs32(pass + 0x44u, 0x9999u);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_getextra_n == 1 &&
+           vpp_const_vs_n == 1 && vpp_const_ps_n == 2);
+    wrs32(pass + 0x44u, base_ps[2]);
+    fme_vpp_soft_ps[2] = 0;
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_getextra_n == 1 &&
+           vpp_const_vs_n == 1 && vpp_const_ps_n == 2);
+    fme_vpp_soft_ps[2] = soft_objs[2];
+
+    /* Renderer singleton fallback. */
+    wrs32(0x11c73b4u, 0);
+    wrs32(0x11f9508u, renderer);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 1 &&
+           vpp_const_rs_handles[0] == 0x88002u && vpp_const_getextra_n == 1 &&
+           vpp_const_vs_n == 1 && vpp_const_ps_n == 2);
+    wrs32(0x11c73b4u, renderer);
+    wrs32(0x11f9508u, 0);
+
+    /* Missing or stale depth binding must keep the original shader. */
+    wrs32(stage + 8, fme_dr_intz + 4);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && !vpp_const_rs_n && !vpp_const_vs_n && !vpp_const_ps_n);
+    wrs32(stage + 8, fme_dr_intz);
+    wrs32(pass + 0x18, 0x40000001u);
+    assert(!fme_vpp_depth_stage(pass));
+    wrs32(pass + 0x18, 1);
+
+    /* Failed uploads must not leave a soft shader using stale constants. */
+    const uint32_t failures[] = {41, 8, 9};
+    for (unsigned i = 0; i < 3; i++) {
+        vpp_const_fail_register = failures[i];
+        vpp_const_reset_counts();
+        vpp_const_invoke(prop_state);
+        assert(vpp_const_original_n == 1 && !vpp_const_rs_n &&
+               vpp_const_vs_n == 1 && vpp_const_ps_n == i);
+    }
+    vpp_const_fail_register = 0;
+
+    /* Missing renderer/device/geometry/camera/screen paths stop safely. */
+    wrs32(0x11c73b4u, 0);
+    wrs32(0x11f9508u, 0);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_getextra_n == 0 &&
+           vpp_const_vs_n == 0 && vpp_const_ps_n == 0);
+    wrs32(0x11c73b4u, renderer);
+    wrs32(renderer + 0x288u, 0);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_getextra_n == 0 &&
+           vpp_const_vs_n == 0 && vpp_const_ps_n == 0);
+    wrs32(renderer + 0x288u, device);
+    wrs32(dvt + 0x178u, 0);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_getextra_n == 1 &&
+           vpp_const_vs_n == 0 && vpp_const_ps_n == 0);
+    wrs32(dvt + 0x178u, 0x602001u);
+    wrs32(dvt + 0x1b4u, 0);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_vs_n == 0 &&
+           vpp_const_ps_n == 0);
+    wrs32(dvt + 0x1b4u, 0x602002u);
+    wrs32(0x11deb7cu, 0);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_getextra_n == 0 &&
+           vpp_const_vs_n == 0 && vpp_const_ps_n == 0);
+    wrs32(0x11deb7cu, scene);
+    wrs32(scene + 0xacu, 0);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_getextra_n == 0 &&
+           vpp_const_vs_n == 0 && vpp_const_ps_n == 0);
+    wrs32(scene + 0xacu, cam);
+    wrs32(render_pass, 0);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_getextra_n == 0 &&
+           vpp_const_vs_n == 0 && vpp_const_ps_n == 0);
+    wrs32(render_pass, geo);
+    wrs32(0x11f91e0u, 0);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_getextra_n == 0 &&
+           vpp_const_vs_n == 0 && vpp_const_ps_n == 0);
+    wrs32(0x11f91e0u, render_pass);
+
+    wrsf(cam + 0xecu, 0.0f);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_getextra_n == 0 &&
+           vpp_const_vs_n == 0 && vpp_const_ps_n == 0);
+    wrsf(cam + 0xecu, 10.0f);
+    wrsf(cam + 0xf0u, 10.0f);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_getextra_n == 0 &&
+           vpp_const_vs_n == 0 && vpp_const_ps_n == 0);
+    wrsf(cam + 0xf0u, 1000.0f);
+    wrsf(cam + 0xecu, NAN);
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_getextra_n == 0);
+    wrsf(cam + 0xecu, 10.0f);
+
+    vpp_const_screen_w = 0;
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_getextra_n == 1 &&
+           vpp_const_vs_n == 0 && vpp_const_ps_n == 0);
+    vpp_const_screen_w = 1280;
+    vpp_const_screen_h = 0;
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 0 && vpp_const_getextra_n == 1 &&
+           vpp_const_vs_n == 0 && vpp_const_ps_n == 0);
+    vpp_const_screen_h = 720;
+
+    fme_vp_particles = 0;
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_name_ctor_n == 0 &&
+           vpp_const_getextra_n == 0 && vpp_const_rs_n == 0 && vpp_const_vs_n == 0 &&
+           vpp_const_ps_n == 0);
+    fme_vp_particles = 1;
+
+    /* Opt-in trace, dedup, Forward-Z signature and disabled trace. */
+    vpp_trace_on_for_test();
+    vpp_clear_log();
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_const_original_n == 1 && vpp_const_rs_n == 1 && vpp_const_vs_n == 1 &&
+           vpp_const_ps_n == 2);
+    assert(vpp_logn == 1 && vpp_log_contains("vpp: update pass=66 soft=1 swap=2") &&
+           vpp_log_contains("scale=0.5000") && vpp_log_contains("rev=1") &&
+           vpp_log_contains("depth=(10.000,1000.000,990.000,10000.000)") &&
+           vpp_log_contains("size=12.500") && vpp_log_contains("screen=1280x720"));
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_logn == 1);
+    fme_lod_flicker_fix = 0;
+    vpp_clear_log();
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_logn == 1 && vpp_log_contains("rev=0") &&
+           vpp_log_contains("depth=(1000.000,10.000,-990.000,10000.000)"));
+    fme_lod_flicker_fix = 1;
+    vpp_trace_off();
+    vpp_clear_log();
+    vpp_const_reset_counts();
+    vpp_const_invoke(prop_state);
+    assert(vpp_logn == 0 && fme_vpp_trace_lines == 0);
+
+    vpp_const_reset_counts();
+    vpp_reset_calls();
+    memcpy(fme_vpp_soft_ps, saved_soft, sizeof saved_soft);
+    fme_vpp_vsconst_buf = saved_vs;
+    fme_vpp_psconst_buf = saved_ps;
+    fme_vpp_extra_slot = saved_extra_slot;
+    wrs32(0x11c73b4u, saved_renderer);
+    wrs32(0x11f9508u, saved_renderer2);
+    wrs32(0x11deb7cu, saved_scene);
+    wrs32(0x11f91e0u, saved_rp);
+    wrs32(0x126f74cu, saved_pass);
+    wrs32(0x126f728u, saved_rs);
+    wrs32(0x11f91e4u, saved_type);
+    wrsf(0x11f4288u + 0xcu, saved_default_radius);
+    fme_vp_particles = saved_vp;
+    fme_lod_flicker_fix = saved_lod;
+    fme_vpp_guard = saved_guard;
+    fme_dr_intz = saved_intz;
+    fme_depth_resolve = saved_depth;
+    heap = saved_heap;
+    fx = saved_fx;
+}
+
 void test_vnv_handlers(void) {
     test_vnv_phase1();
     test_render_fixes();
@@ -4943,6 +8396,21 @@ void test_vnv_handlers(void) {
     test_vnv_load_persistence_and_arrays();
     test_knvse_blend_lockpick_and_single_time();
     test_vnv_phase3_configs_and_shaders();
+    test_vnv_phase5_depth_params();
+    test_vnv_phase5_depth_passes();
+    test_vnv_phase5_terrain_helpers();
+    test_vnv_phase5_terrain_passes();
+    test_vnv_phase5_terrain_lights();
+    test_vnv_phase5_terrain_trace();
+    test_vnv_phase5_particles_decl();
+    test_vnv_phase5_particles_pack();
+    test_vnv_phase5_particles_lock();
+    test_vnv_phase5_particles_strips();
+    test_vnv_phase5_particles_soft_load();
+    test_vnv_phase5_particles_stages();
+    test_vnv_phase5_particles_setup_textures();
+    test_vnv_phase5_particles_post_render();
+    test_vnv_phase5_particles_constants();
     test_vnv_phase4_engine_gameplay();
     test_vnv_expr_compile_precedence();
     fx = old;
