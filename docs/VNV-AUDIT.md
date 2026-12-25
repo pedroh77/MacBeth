@@ -1,11 +1,91 @@
 # Viva New Vegas compatibility audit
 
-For current clean-install and runtime coverage, see [Phase 6B](#phase-6b),
+For current clean-install and runtime coverage, see [Phase 6C](#phase-6c),
+[Phase 6B](#phase-6b),
 [Phase 6A](#phase-6a),
 [Phase 5B](#phase-5b) and
 [VNV-PHASE5B-INSTALLATION-AUDIT.md](VNV-PHASE5B-INSTALLATION-AUDIT.md).
 For Phase 5A rendering coverage, see [Phase 5A](#phase-5a).
 Earlier sections record the behavior of the builds tested at the time.
+
+<a id="phase-6c"></a>
+## Phase 6C — Native Viewmodel Shading Fix, Climate Control, High-Res Screens/Water Fog, Moonlight, Cloud Upgrade, DiaMoveNVSE, and B42 Optics secondary cameras, 2026-12-25
+
+Built on Phase 6B (`fa2e8a1` / `upstream/fme` `beaf2c9`). Phase 6C changes are currently
+**uncommitted** across `upstream/fme` (`hooks.txt`, `fme_jip.c`, `fme_nvse.c`,
+`fme_nvse_strings.c`) and MacBeth (`tests/fme_vnv_test.c`, `macos/FNVWabbajackInstall.m`).
+No real installation, profile, save, INI, or download was touched; all live runs used the rebuilt
+disposable `build/vnv6a/fixed/Fallout New Vegas.app`.
+
+### 8 native subsystems and 11 new `hooks.txt` sites
+
+Re-translated and rebuilt with **406 total hook sites** (93,510 emitted functions, `emit-6c.log`).
+
+1. **Viewmodel Shading Fix - NVSE** (`b79019`, `87513f`, `874f76`, `87091f`; `ViewmodelShadingFix` v220):
+   eye-position offset, player-light offset, 1st-person light bypass, and culler frustum sync.
+2. **Climate Control NVSE** (`63ad84`; `ClimateControl` v1):
+   interior weather advancement hook calling `Sky::UpdateWeather` (`0x0063D1D0`).
+3. **High Resolution Screens (`HDPipboy`)** (`b6cd33` RT 49, `b6ceca` RT 48; `HDPipboy` v1):
+   overrides hardcoded `0x500` (1280) width to display width (clamped `<= 4096`) so `FORenderedMenu`
+   scales both dimensions.
+4. **High Resolution Water Fog** (`b6c66d`; `HighResWaterFog` v11):
+   scales water-fog render-target size.
+5. **MoonlightNVSE** (`6422ee`, `64232a`; `MoonlightNVSE` v210):
+   moon directional rotation and color hooks + `MoonlightNVSE.ini` loading.
+6. **Cloud Upgrade** (`63439c`; `CloudUpgrade` v1):
+   cloud movement delta hook + `CloudUpgrade.ini` loading.
+7. **DiaMoveNVSE Patched** (`DiaMoveNVSE` v1):
+   per-frame dialogue movement/camera support + `DiaMoveNVSE.ini` loading.
+8. **B42 Optics secondary cameras (explicit architectural call: native implementation, not fallback):**
+   Implemented `AttachExtraCamera` (`0x28FC`, alias `AttachCam`) and `ProjectExtraCamera` (`0x28FD`,
+   alias `ProjCam`) natively in `upstream/fme/fme_jip.c` using FNV's `NiCamera` (`0xA71430`),
+   `BSCullingProcess` (`0x4A0EB0`), `BSShaderAccumulator` (`0xB660D0`), and `BSTextureManager`
+   offscreen render pipeline (`0xB6D170`/`0xB6B8D0`/`0xB6BEE0`/`0xB6C0D0`/`0xB6B790`), with
+   `extra_cams[16]` lifecycle cleanup in `vnv_reset()`. Removed both commands from
+   `optional_effects[]` in `upstream/fme/fme_nvse.c` so the compatibility scanner reports them as
+   **Ready**.
+
+Also added `MacBethVNV.ini` `[Fixes]` toggle support, the `native phase6c:` startup log line,
+feature-gated `fme_plugin_version()` reporting in `upstream/fme/fme_nvse_strings.c`, and updated
+`nativeServices` notes in `macos/FNVWabbajackInstall.m`.
+
+### Live evidence on rebuilt `build/vnv6a/fixed/Fallout New Vegas.app`
+
+* **`build/vnv6a/logs/phase6c-parity.log` (`RC=0`, 0 traps):**
+  * `[fme] native phase6c: ViewmodelShading=1, WaterFog=1, HighResScreens=1, Moonlight=1, ClimateControl=1, CloudUpgrade=1, DiaMove=1, ExtraCameras=1`.
+  * `IsPluginInstalled` returned `1` for all 7 plugin names.
+  * `GetCurrentWeather` indoors (`00064609`) and outdoors (`001237D7`), nighttime `coc Goodsprings`
+    (`gamehour 23`), and water `coc CallvilleBay`.
+  * `Player.AttachExtraCamera "ISCM" 1 "ISCO" = 1`, `Player.ProjectExtraCamera "ISCM" "PRJ" 15 512 = 0`
+    (**note:** failed closed cleanly because the probe did not have a drawn/aimed scoped weapon with
+    a mounted `"PRJ"` lens block — the offscreen render body was **not** visually exercised live yet),
+    and `Player.AttachExtraCamera "ISCM" 0 = 1`.
+* **Post-6C Base & Extended live regressions (4/4 passed, `PHASE6C_LIVE_PASS`):**
+  * Base: `phase6c-base-exercise.log`, `phase6c-base-roundtrip.log`.
+  * Extended: `phase6c-ext-exercise.log`, `phase6c-ext-roundtrip.log`.
+
+### Deterministic suites and audit (`PHASE6C_DET_PASS`)
+
+* `tests/fme_vnv_test.c`: added `test_vnv_phase6c_native_providers()` and updated the
+  `ProjectExtraCamera` assertion to verify it is implemented (no longer an optional stub).
+* `python3 tests/fme_compat_bridge_test.py` — PASS (`WITH_FME` and no-FME builds;
+  `[string ownership]` `live=0 high-water=2`).
+* `python3 tests/vnv_caravan_test.py` — PASS (7/7).
+* `emit_hooks_test.py`, `modlist_io_test.py`, `vnv_particle_trace_test.py`,
+  `tickfix_discover_test.py` (expected `Fallout3.exe` skip), `heap_diagnostics_test.py` — PASS.
+* `python3 tools/build.py host-check --game fnv` — PASS (71/71).
+* `uv run tools/vnv_audit.py --check-render` — PASS (`153/153` sources; Base `64 mods`,
+  `18 Vanilla / 4 Ready`, `276/276` loose shaders; Extended `143 mods`, `25 Vanilla / 18 Ready`,
+  `292/292` loose shaders).
+
+### Remaining gaps / follow-ups
+
+1. Live aimed scoped-weapon visual test exercising `ProjectExtraCamera` against a mounted B42 Optics
+   `"PRJ"` lens block.
+2. Caravan 30-card deck-builder automation (`CDG_MainRect/visible = 1` + cap transfer) and Better
+   Caravan.
+3. Remaining optional utility DLLs (Console Paste, Cell Offset Generator) if desired.
+4. Long soak test (deferred per user request) and disposable TTW fixture.
 
 <a id="phase-6b"></a>
 ## Phase 6B — `0xFFFF` whole-list argument encoding, live VUI+ `StatsMenu`, and regressions, 2026-12-24

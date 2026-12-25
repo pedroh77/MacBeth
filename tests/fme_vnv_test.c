@@ -8770,6 +8770,127 @@ static void test_vnv_menu_events_and_file_scripts(void) {
     fme_game_thread_set = saved_set;
 }
 
+static uint32_t phase6c_climate_calls, phase6c_climate_sky;
+static int phase6c_climate_count;
+static uint32_t phase6c_climate_this(uint32_t addr, uint32_t obj, int count, const uint32_t *args) {
+    (void)args;
+    assert(addr == 0x0063D1D0u);
+    phase6c_climate_calls++;
+    phase6c_climate_sky = obj;
+    phase6c_climate_count = count;
+    return 0;
+}
+
+static void test_vnv_phase6c_native_providers(void) {
+    extern double fme_plugin_version(const char *);
+    extern const char *fme_optional_signature(const char *);
+    const FMEInterface *saved_fx = fx;
+    uint32_t saved_heap = heap;
+    uint32_t saved_ssn = rds32(0x011F91C8u);
+    uint32_t saved_fb_w = rds32(0x011F9430u), saved_fb_h = rds32(0x011F9434u);
+    int saved_vm = fme_viewmodel_shading_fix, saved_water = fme_high_res_water_fog;
+    int saved_screens = fme_high_res_screens, saved_moon = fme_moonlight_nvse;
+    int saved_climate = fme_climate_control, saved_cloud = fme_cloud_upgrade;
+    int saved_dia = fme_diamove, saved_cams = fme_extra_cameras;
+    float saved_cloud_phase[4];
+    memcpy(saved_cloud_phase, fme_cloud_phase, sizeof saved_cloud_phase);
+
+    // ViewmodelShadingFix: add ShadowSceneNode::kLightingOffset to the first-person offset.
+    uint32_t pv = fixture_alloc(16), ssn = fixture_alloc(0x200);
+    wrs32(0x011F91C8u, ssn);
+    for (unsigned i = 0; i < 3; i++) {
+        wrsf(ssn + 0x1E4u + 4u * i, 1.5f + (float)i);
+        wrsf(pv + 4u * i, 10.0f * (float)(i + 1));
+    }
+    fme_vm_eye_offset(pv);
+    for (unsigned i = 0; i < 3; i++)
+        assert(fabsf(rdsf(pv + 4u * i) - (11.5f + 11.0f * (float)i)) < 1e-6f);
+
+    // HighResWaterFog: framebuffer size replaces 512x512; small buffers are untouched.
+    uint32_t pw = fixture_alloc(4), ph = fixture_alloc(4);
+    wrs32(0x011F9430u, 2560);
+    wrs32(0x011F9434u, 1600);
+    wrs32(pw, 512);
+    wrs32(ph, 512);
+    fme_water_fog_size(pw, ph);
+    assert(rds32(pw) == 2560 && rds32(ph) == 1600);
+    wrs32(0x011F9430u, 512);
+    wrs32(0x011F9434u, 512);
+    wrs32(pw, 320);
+    wrs32(ph, 240);
+    fme_water_fog_size(pw, ph);
+    assert(rds32(pw) == 320 && rds32(ph) == 240);
+
+    // HDPipboy: only override the screen width above 1280 and while enabled.
+    wrs32(0x011F9430u, 2560);
+    fme_high_res_screens = 1;
+    assert(fme_high_res_screen_width() == 2560);
+    wrs32(0x011F9430u, 1280);
+    assert(fme_high_res_screen_width() == 0);
+    wrs32(0x011F9430u, 2560);
+    fme_high_res_screens = 0;
+    assert(fme_high_res_screen_width() == 0);
+
+    // CloudUpgrade: finite bounded deltas for layers 0..3, pass-through from layer 4.
+    for (uint32_t layer = 0; layer < 4; layer++) {
+        float out = fme_cloud_upgrade_delta(layer, 4.0f, 0.1f);
+        assert(isfinite(out) && fabsf(out) <= 4.0f * fme_cloud_max_speed + 1e-4f);
+    }
+    assert(fme_cloud_upgrade_delta(4u, 1.25f, 0.1f) == 1.25f);
+    assert(fme_cloud_upgrade_delta(99u, -2.5f, 0.1f) == -2.5f);
+
+    // ClimateControl: null sky or null pCurrentClimate is skipped safely.
+    FMEInterface api = {.call_this = phase6c_climate_this};
+    fx = &api;
+    phase6c_climate_calls = 0;
+    fme_climate_control_interior(0);
+    assert(phase6c_climate_calls == 0);
+    uint32_t sky = fixture_alloc(0x20);
+    fme_climate_control_interior(sky);
+    assert(phase6c_climate_calls == 0);
+    uint32_t climate = fixture_alloc(8);
+    wrs32(sky + 0x10u, climate);
+    fme_climate_control_interior(sky);
+    assert(phase6c_climate_calls == 1 && phase6c_climate_sky == sky && phase6c_climate_count == 0);
+    fx = saved_fx;
+
+    // Extra camera commands are registered natively and have no optional stub signature.
+    assert(fme_plugin_has("AttachExtraCamera") && fme_plugin_has("ProjectExtraCamera"));
+    assert(!fme_optional_signature("AttachExtraCamera") &&
+           !fme_optional_signature("ProjectExtraCamera"));
+
+    // Native provider versions are exposed only while their flags are enabled.
+    fme_viewmodel_shading_fix = 1;
+    fme_high_res_water_fog = 1;
+    fme_high_res_screens = 1;
+    fme_moonlight_nvse = 1;
+    fme_climate_control = 1;
+    fme_cloud_upgrade = 1;
+    fme_diamove = 1;
+    assert(fme_plugin_version("ViewmodelShadingFix") == 220);
+    assert(fme_plugin_version("HighResWaterFog") == 11);
+    assert(fme_plugin_version("MoonlightNVSE") == 210);
+    assert(fme_plugin_version("HDPipboy") == 1);
+    assert(fme_plugin_version("ClimateControl") == 1);
+    assert(fme_plugin_version("CloudUpgrade") == 1);
+    assert(fme_plugin_version("DiaMoveNVSE") == 1);
+
+    memcpy(fme_cloud_phase, saved_cloud_phase, sizeof saved_cloud_phase);
+    fme_viewmodel_shading_fix = saved_vm;
+    fme_high_res_water_fog = saved_water;
+    fme_high_res_screens = saved_screens;
+    fme_moonlight_nvse = saved_moon;
+    fme_climate_control = saved_climate;
+    fme_cloud_upgrade = saved_cloud;
+    fme_diamove = saved_dia;
+    fme_extra_cameras = saved_cams;
+    wrs32(0x011F91C8u, saved_ssn);
+    wrs32(0x011F9430u, saved_fb_w);
+    wrs32(0x011F9434u, saved_fb_h);
+    heap = saved_heap;
+    fx = saved_fx;
+}
+
 void test_vnv_handlers(void) {
     test_vnv_phase1();
     test_render_fixes();
@@ -9099,10 +9220,9 @@ void test_vnv_handlers(void) {
     assert(!strstr(translated, "not a command") && !strstr(translated, ":=>"));
     assert(strstr(translated, "CallWhile (\x04") && strstr(translated, "=> amount"));
     free(translated);
-    // A known signature lets conditional camera code compile, but the scanner
-    // must keep reporting these renderer commands as unavailable.
+    // Extra camera commands are native FME implementations, not optional signatures.
     extern const char *fme_optional_signature(const char *);
-    assert(fme_optional_signature("ProjectExtraCamera") && !fme_plugin_has("ProjectExtraCamera"));
+    assert(!fme_optional_signature("ProjectExtraCamera") && fme_plugin_has("ProjectExtraCamera"));
     assert(!fme_optional_signature("UnknownCommand"));
     // UII and the JAM grab helpers compile additional scripts after loading.
     assert(fme_plugin_has("GetAvailablePerks"));
@@ -9143,6 +9263,7 @@ void test_vnv_handlers(void) {
     test_vnv_phase5_particles_setup_textures();
     test_vnv_phase5_particles_post_render();
     test_vnv_phase5_particles_constants();
+    test_vnv_phase6c_native_providers();
     test_vnv_phase4_engine_gameplay();
     test_vnv_string_ownership();
     test_vnv_expr_compile_precedence();
