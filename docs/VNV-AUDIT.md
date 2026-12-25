@@ -11,9 +11,9 @@ Earlier sections record the behavior of the builds tested at the time.
 <a id="phase-6c"></a>
 ## Phase 6C — Native Viewmodel Shading Fix, Climate Control, High-Res Screens/Water Fog, Moonlight, Cloud Upgrade, DiaMoveNVSE, and B42 Optics secondary cameras, 2026-12-25
 
-Built on Phase 6B (`fa2e8a1` / `upstream/fme` `beaf2c9`). Phase 6C changes are currently
-**uncommitted** across `upstream/fme` (`hooks.txt`, `fme_jip.c`, `fme_nvse.c`,
-`fme_nvse_strings.c`) and MacBeth (`tests/fme_vnv_test.c`, `macos/FNVWabbajackInstall.m`).
+Built on Phase 6B (`fa2e8a1` / `upstream/fme` `beaf2c9`). Phase 6C committed and pushed at
+`f0ea616` (`upstream/fme` `0f55df6`), with B42 Optics live `"PRJ"` fixes at `96797c4`
+(`upstream/fme` `fd394d1`).
 No real installation, profile, save, INI, or download was touched; all live runs used the rebuilt
 disposable `build/vnv6a/fixed/Fallout New Vegas.app`.
 
@@ -78,14 +78,54 @@ feature-gated `fme_plugin_version()` reporting in `upstream/fme/fme_nvse_strings
   `18 Vanilla / 4 Ready`, `276/276` loose shaders; Extended `143 mods`, `25 Vanilla / 18 Ready`,
   `292/292` loose shaders).
 
+### Live B42 Optics aimed `"PRJ"` verification (`96797c4` / `fd394d1`)
+
+After fixing three bugs in `upstream/fme/fme_jip.c`:
+* `c_attach_model()`: split `model_tree_load(f, skip_ref)`, load once with `skip_ref = 0` (eliminating
+  all 20 `LensN.nif` zero-ref-count warnings), clone per root via `NiCloningProcess` /
+  `NiObject::Clone`, and attach to all `TESObjectWEAP` 1st-person `TESObjectSTAT` roots (`+0x250`).
+* `nif_find_block()`: raised recursion depth cap from `24` to `64` so `"PRJ"` under
+  `B42Lens -> B42LensS -> blrd [NiBillboardNode] -> PRJ` is reachable.
+* `c_attach_extra_camera()`: fixed `NiNode::AttachChild` vtable offset (`0xDCu` instead of `0x8Cu`)
+  and added `nif_update(targetNode)`.
+
+Results on `WeapSniperRifle` (`00004353`):
+* **`build/vnv6a/logs/b42-optics-live-mtld3d.log` (`RC=0`, 0 traps):** all 8 block probes `= 1`
+  (`B42LensRoot`, `B42Lens`, `B42LensS`, `AGRD`, `blrd`, `PRJ`, `NewIS`, `ISCO`),
+  `Player.ProjectExtraCamera "ISCM" "PRJ" 15 512 = 1`, `10 512 = 1` while aimed (`IsControlPressed 6 = 1`,
+  `GetPCUsingIronSights = 1`).
+* **`build/vnv6a/logs/b42-optics-live-legacy.log` (`RC=0`, 0 traps):** captured `frame_2041.png`
+  (hip-fire), `frame_2281.png` & `frame_2461.png` (aimed live exterior scene through vignetted red
+  mildot reticle), and `frame_2741.png` (return to hip-fire).
+
+### 30-minute Extended headless soak test (`2026-12-25`)
+
+* **Run:** `build/vnv6a/logs/vnv-soak-30m.log` (`RC=0`, **`1864s` / 31m 04s**, default `mtld3d`,
+  `FNV_QUIT_AFTER=1830`), RSS sampled every 60s in `build/vnv6a/logs/vnv-soak-30m-rss.log`.
+* **Coverage:** **40,200 frames**, **45 cell transitions** (`Goodsprings`,
+  `GSProspectorSaloonInterior`, `CallvilleBay`, `GoodspringsSource`), **10 saves / 9 reload
+  roundtrips** (`Soak00`, `SoakC05`..`SoakC45`), periodic Pip-Boy open/close, bloatfly spawns +
+  `killall`, and periodic RMB aiming bursts.
+* **Stability:** **0 traps / 0 crashes / 0 OOM**.
+  * `ModelHasBlock Player "PRJ" = 1`: **45 / 45**.
+  * `ProjectExtraCamera "ISCM" "PRJ" 15 512 = 1`: **47 / 54** (the 7 `= 0` hits occurred right
+    after `load SoakC*` before B42 Optics re-attached `"ISCM"`).
+  * `[gheap]`: `290 MB` (start) → `903 MB` (15m) → `934 MB` (31m); live bytes flat (`92–162 MB`
+    mid vs `98–108 MB` end); `huge` flat at `172 MB`.
+  * Host RSS: `237–266 MB` at 28–30m (no native leak).
+* **Minor finding (low severity):** `Soak*.fme` co-saves kept `Aggression=0` and `distinct=49`
+  flat, but grew by ~22.5 KB per 5-cycle reload roundtrip (`+8 S`, `+61 A`: `SoakC05.fme` 72 KB →
+  `SoakC45.fme` 252 KB), matching `[fme] callbacks:` growing `14 → 26 → 32` main-loop and
+  `150 → 198 → 222` key handlers.
+
 ### Remaining gaps / follow-ups
 
-1. Live aimed scoped-weapon visual test exercising `ProjectExtraCamera` against a mounted B42 Optics
-   `"PRJ"` lens block.
+1. Deduplicate `postloadgame` callback/array re-registration to eliminate the ~22.5 KB per-reload
+   co-save growth observed in the 30-minute soak test.
 2. Caravan 30-card deck-builder automation (`CDG_MainRect/visible = 1` + cap transfer) and Better
    Caravan.
 3. Remaining optional utility DLLs (Console Paste, Cell Offset Generator) if desired.
-4. Long soak test (deferred per user request) and disposable TTW fixture.
+4. Disposable TTW regression fixture.
 
 <a id="phase-6b"></a>
 ## Phase 6B — `0xFFFF` whole-list argument encoding, live VUI+ `StatsMenu`, and regressions, 2026-12-24
