@@ -267,6 +267,246 @@ def verify(log):
     print('Health', health, 'item counts', ammo)
 
 
+# ---- Caravan settlement / FME string growth replay ------------------------------------------------
+CARAVAN_BEFORE_SAVE = 'VNV6ACaravanBefore'
+CARAVAN_SETTLED_SAVE = 'VNV6ACaravanSettled'
+CARAVAN_INPUT_EVENTS = (
+    (0, 'tap 30'), (250, 'tap 30'), (450, 'tap 33'), (700, 'tap 30'),
+    *((800 + 120 * k, 'tap 205') for k in range(29)),
+    *((860 + 120 * k, 'tap 30') for k in range(29)),
+    (4450, 'tap 33'), (6100, 'quit'),
+)
+
+
+def _caravan_pick_script(name, needle):
+    return '\n'.join([
+        f'scn {name}',
+        'begin Function {}',
+        '  int ok',
+        '  int i',
+        '  int n',
+        '  string_var p',
+        '  string_var s',
+        '  let n := GetUIFloat "DialogMenu/DM_TopicList/childcount"',
+        '  PrintC "CVDLG mode=%d count=%g" (GetActiveMenuMode) n',
+        '  let i := 3',
+        '  while i <= n',
+        '    let p := "DialogMenu/DM_TopicList/*:" + $i + "/ListItemText/string"',
+        '    let s := GetUIString $p',
+        '    PrintC "CVDLG idx=%d txt=%z" i s',
+        f'    if eval (sv_Find "{needle}" s) >= 0',
+        '      let p := "DialogMenu/DM_TopicList/*:" + $i',
+        '      let ok := ClickMenuButton $p',
+        '      PrintC "CVDLG click=%d ok=%g" i ok',
+        '      break',
+        '    endif',
+        '    let i += 1',
+        '  loop',
+        'end',
+        '',
+    ])
+
+
+def _caravan_probe_script(name, label):
+    return '\n'.join([
+        f'scn {name}',
+        'begin Function {}',
+        f'  PrintC "{label} mode=%d caps=%d ringo=%d deck=%d" (GetActiveMenuMode) '
+        '(PlayerRef.GetItemCount Caps001) (RingoRef.GetItemCount Caps001) '
+        '(PlayerRef.GetItemCount CaravanDeck)',
+        'end',
+        '',
+    ])
+
+
+def caravan(directory):
+    """Write the Caravan fixture scripts and return (autorun lines, input text)."""
+    directory = Path(directory).resolve()
+    directory.mkdir(parents=True, exist_ok=True)
+    scripts = {
+        'caravan-talk.gek': 'scn CaravanTalk\nbegin Function {}\n  RingoRef.Activate PlayerRef\nend\n',
+        'caravan-notenemy.gek': _caravan_pick_script('CaravanNotEnemy', 'not an enemy'),
+        'caravan-rules.gek': _caravan_pick_script('CaravanRules', 'rules of Caravan'),
+        'caravan-play.gek': _caravan_pick_script('CaravanPlay', 'play'),
+        'caravan-before.gek': _caravan_probe_script('CaravanBeforeProbe', 'CVB'),
+        'caravan-settled.gek': _caravan_probe_script('CaravanSettledProbe', 'CVS'),
+        'caravan-reload.gek': _caravan_probe_script('CaravanReloadProbe', 'CVR'),
+    }
+    for name, text in scripts.items():
+        (directory / name).write_text(text)
+
+    def ge(name):
+        return str(directory / name)
+
+    lines = []
+
+    def add(line):
+        lines.append(line)
+
+    def wait(frames):
+        nonlocal frame
+        add(f'@wait {frames}')
+        frame += frames
+
+    # Frame accounting matches FME_AUTORUN_FRAME=600 and the absolute input frames below.
+    frame = 600
+    add('@keydown 57'); wait(5); add('@keyup 57'); wait(90)
+    add('load GPStart'); wait(450)
+    add('@t ClickMenuButton "MessageMenu/MM_Button"'); wait(20)
+    add('coc GSGasStationInterior'); wait(220)
+    add('player.moveto 00104c7d'); wait(60)
+    add(f'save {CARAVAN_BEFORE_SAVE}'); wait(40)
+    add(f'@script {ge("caravan-talk.gek")}'); wait(200)
+    add('@t ClickMenuButton "DialogMenu/DM_ClickRect"'); wait(80)
+    add('@t ClickMenuButton "DialogMenu/DM_ClickRect"'); wait(80)
+    add(f'@script {ge("caravan-notenemy.gek")}'); wait(150)
+    add('@t ClickMenuButton "DialogMenu/DM_ClickRect"'); wait(100)
+    add('@t ClickMenuButton "DialogMenu/DM_ClickRect"'); wait(100)
+    add(f'@script {ge("caravan-rules.gek")}'); wait(120)
+    for _ in range(5):
+        add('@t ClickMenuButton "DialogMenu/DM_ClickRect"'); wait(80)
+    play_frame = frame
+    add(f'@script {ge("caravan-play.gek")}'); wait(150)
+    input_base = play_frame + 335
+    board_ready = input_base + 4450 + 150
+    assert frame < board_ready
+    wait(board_ready - frame)
+    add(f'@script {ge("caravan-before.gek")}'); wait(20)
+    add('@t ClickMenuButton "CaravanMenu/NOGLOW_BRANCH/CDG_MainRect/CGM_ButtonRect/CGM_ForfeitGameButton"')
+    wait(80)
+    add('@t ClickMenuButton "MessageMenu/NOGLOW_BRANCH/MM_MainRect/MM_ButtonList/MM_Button:0"')
+    wait(120)
+    add('@t CloseAllMenus'); wait(80)
+    add(f'@script {ge("caravan-settled.gek")}'); wait(20)
+    add(f'save {CARAVAN_SETTLED_SAVE}'); wait(180)
+    add(f'load {CARAVAN_SETTLED_SAVE}'); wait(450)
+    add('@t ClickMenuButton "MessageMenu/MM_Button"'); wait(20)
+    add(f'@script {ge("caravan-reload.gek")}'); wait(20)
+    inputs = ''.join(f'{input_base + offset} {action}\n'
+                     for offset, action in sorted(CARAVAN_INPUT_EVENTS))
+    return lines, inputs
+
+
+def parse_fme_strings(text):
+    """Count live S records and Aggression records in a text FME co-save."""
+    total = aggression = 0
+    mods = {}
+    for line in text.splitlines():
+        if line.startswith('M '):
+            parts = line.split(' ', 2)
+            if len(parts) == 3:
+                try:
+                    mods[int(parts[1])] = parts[2]
+                except ValueError:
+                    pass
+        elif line.startswith('S '):
+            parts = line.split(' ', 3)
+            if len(parts) < 4:
+                continue
+            total += 1
+            if parts[3] == 'Aggression':
+                aggression += 1
+    return total, aggression, mods
+
+
+def verify_caravan(log, before_save=None, settled_save=None, max_growth=4096,
+                   max_aggression_growth=64):
+    """Verify a prepared Caravan replay log, settlement transfer and string growth."""
+    if re.search(r'\[trap\]|\bTRAP (?:\(thread|at )|\bCRASH\b|\bR6025\b|FD000021|ExitProcess\(3\)', log, re.I):
+        raise SystemExit('Runtime failure marker present in Caravan log')
+
+    def marker(label):
+        values = re.findall(
+            rf'\[fme\] (?:game )?console: {label} mode=(\d+) caps=(-?\d+) ringo=(-?\d+) deck=(-?\d+)',
+            log)
+        if not values:
+            raise SystemExit(f'Missing Caravan probe {label}')
+        unique = {tuple(map(int, value)) for value in values}
+        if len(unique) != 1:
+            raise SystemExit(f'Inconsistent Caravan probe {label}: {sorted(unique)}')
+        return next(iter(unique))
+
+    before_mode, caps_before, ringo_before, _ = marker('CVB')
+    if before_mode != 1083:
+        raise SystemExit(f'Caravan board did not open before settlement (menu {before_mode})')
+    if caps_before <= 0:
+        raise SystemExit(f'Caravan replay started with no caps ante: {caps_before}')
+    settled_mode, caps_settled, ringo_settled, _ = marker('CVS')
+    if settled_mode != 0:
+        raise SystemExit(f'Caravan settlement did not return to gameplay (menu {settled_mode})')
+    if caps_settled != 0:
+        raise SystemExit(f'Caravan forfeit did not settle player caps to 0: {caps_settled}')
+    if ringo_settled != ringo_before + caps_before:
+        raise SystemExit(
+            f'Caravan cap transfer mismatch: player {caps_before}->{caps_settled}, '
+            f'Ringo {ringo_before}->{ringo_settled}')
+    reload_mode, caps_reload, ringo_reload, _ = marker('CVR')
+    if reload_mode != 0 or caps_reload != caps_settled or ringo_reload != ringo_settled:
+        raise SystemExit(
+            f'Caravan reload did not restore settled state: menu={reload_mode} '
+            f'caps={caps_reload} ringo={ringo_reload}')
+
+    before_re = re.compile(
+        rf'\[fme\] co-save written: .*[/\\]{re.escape(CARAVAN_BEFORE_SAVE)}\.fme '
+        rf'\((\d+) strings,')
+    settled_re = re.compile(
+        rf'\[fme\] co-save written: .*[/\\]{re.escape(CARAVAN_SETTLED_SAVE)}\.fme '
+        rf'\((\d+) strings,')
+    read_re = re.compile(
+        rf'\[fme\] co-save read: .*[/\\]{re.escape(CARAVAN_SETTLED_SAVE)}\.fme '
+        rf'\((\d+) strings,')
+    before_write = before_re.search(log)
+    settled_write = settled_re.search(log)
+    if not before_write:
+        raise SystemExit('Missing pre-settlement co-save write for string-growth baseline')
+    if not settled_write:
+        raise SystemExit('Missing settled co-save write (Caravan did not save after settlement)')
+    load_match = re.search(rf'\[fme\] autorun: load {re.escape(CARAVAN_SETTLED_SAVE)} -> ran', log)
+    if not load_match or load_match.start() < settled_write.start():
+        raise SystemExit('Missing post-settlement reload of the settled save')
+    reads = [m for m in read_re.finditer(log) if m.start() > load_match.start()]
+    if not reads:
+        raise SystemExit('Stale or incomplete Caravan reload: no co-save read after reload')
+    reload_read = reads[0]
+    cvb_pos = re.search(r'\[fme\] (?:game )?console: CVB ', log)
+    cvs_pos = re.search(r'\[fme\] (?:game )?console: CVS ', log)
+    cvr_pos = re.search(r'\[fme\] (?:game )?console: CVR ', log)
+    if not (cvb_pos and cvs_pos and cvr_pos):
+        raise SystemExit('Missing ordered Caravan markers')
+    if not (before_write.start() < cvs_pos.start() and
+            cvb_pos.start() < cvs_pos.start() < settled_write.start() <
+            load_match.start() < reload_read.start() < cvr_pos.start()):
+        raise SystemExit('Caravan settlement/reload markers are out of order (stale or incomplete reload)')
+    before_strings = int(before_write[1])
+    after_strings = int(settled_write[1])
+    reload_strings = int(reload_read[1])
+    if reload_strings != after_strings:
+        raise SystemExit(
+            f'Reloaded co-save string count {reload_strings} differs from written {after_strings}')
+    growth = after_strings - before_strings
+    if growth > max_growth:
+        raise SystemExit(
+            f'Caravan co-save string growth {growth} exceeds {max_growth} '
+            f'({before_strings} -> {after_strings})')
+
+    if (before_save is None) != (settled_save is None):
+        raise SystemExit('Pass both pre-settlement and settled co-save files, or neither')
+    if before_save is not None:
+        before_total, before_agg, _ = parse_fme_strings(before_save)
+        after_total, after_agg, _ = parse_fme_strings(settled_save)
+        if before_total != before_strings or after_total != after_strings:
+            raise SystemExit(
+                f'Co-save files disagree with log counts: before {before_total}/{before_strings}, '
+                f'settled {after_total}/{after_strings}')
+        agg_growth = after_agg - before_agg
+        if agg_growth > max_aggression_growth:
+            raise SystemExit(
+                f'Caravan Aggression string growth {agg_growth} exceeds {max_aggression_growth} '
+                f'({before_agg} -> {after_agg})')
+    print(f'Caravan caps {caps_before}->{caps_settled}, Ringo {ringo_before}->{ringo_settled}; '
+          f'co-save strings {before_strings}->{after_strings} (growth {growth}); reload verified')
+
+
 def render_start(extended):
     dismiss = ['@t ClickMenuButton "MessageMenu/MM_Button"', '@wait 35']
     return ['@keydown 57', '@wait 5', '@keyup 57', '@wait 90', 'load GPStart', '@wait 100',
@@ -753,8 +993,8 @@ def verify_lighting(log, extended, reverse_z, terrain, particles_expected=True):
 if __name__ == '__main__':
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('mode', choices=('prepare', 'verify', 'verify-roundtrip', 'verify-vats',
-                                         'verify-combat', 'verify-clip', 'verify-render',
-                                         'verify-lighting', 'verify-depth'))
+                                         'verify-combat', 'verify-clip', 'verify-caravan',
+                                         'verify-render', 'verify-lighting', 'verify-depth'))
     parser.add_argument('path', type=Path)
     parser.add_argument('--extended', action='store_true', help='check the Extended profile')
     parser.add_argument('--reverse-z', action='store_true', help='check the Reverse-Z policy')
@@ -766,9 +1006,19 @@ if __name__ == '__main__':
                         help='require depth binding, shader swap and vertex packing on Extended')
     parser.add_argument('--recording', type=Path, help='check the Extended Flamer burst using ffmpeg')
     parser.add_argument('--mtld3d-log', type=Path, help='also require a RESZ transfer in the driver log')
+    parser.add_argument('--before-save', type=Path, help='pre-settlement .fme co-save for caravan verification')
+    parser.add_argument('--settled-save', type=Path, help='settled .fme co-save for caravan verification')
+    parser.add_argument('--max-growth', type=int, default=4096,
+                        help='maximum allowed Caravan co-save string growth (default 4096)')
+    parser.add_argument('--max-aggression-growth', type=int, default=64,
+                        help='maximum allowed Aggression record growth in Caravan co-saves')
     args = parser.parse_args()
     if args.recording and (args.mode != 'verify-render' or not args.extended):
         parser.error('--recording needs verify-render --extended')
+    if (args.before_save or args.settled_save) and args.mode != 'verify-caravan':
+        parser.error('--before-save/--settled-save need verify-caravan')
+    if bool(args.before_save) != bool(args.settled_save):
+        parser.error('--before-save and --settled-save must be passed together')
     if args.require_particle_trace and (args.mode != 'verify-render' or not args.extended or args.particles_off):
         parser.error('--require-particle-trace needs verify-render --extended with particles enabled')
     if args.mode == 'prepare':
@@ -793,6 +1043,14 @@ if __name__ == '__main__':
         script.write_text(CLIP_SCRIPT)
         (args.path / 'clip').write_text('\n'.join(clip_probe(script)))
         (args.path / 'clip-inputs').write_text('2490 tap 19\n2860 click 0\n3700 quit\n')
+        caravan_lines, caravan_inputs = caravan(args.path)
+        (args.path / 'caravan').write_text('\n'.join(caravan_lines) + '\n')
+        (args.path / 'caravan-inputs').write_text(caravan_inputs)
+    elif args.mode == 'verify-caravan':
+        verify_caravan(args.path.read_text(errors='replace'),
+                       args.before_save.read_text(errors='replace') if args.before_save else None,
+                       args.settled_save.read_text(errors='replace') if args.settled_save else None,
+                       args.max_growth, args.max_aggression_growth)
     elif args.mode == 'verify-clip':
         verify_clip(args.path.read_text(errors='replace'))
     elif args.mode == 'verify-combat':

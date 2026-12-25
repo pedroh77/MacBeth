@@ -1,9 +1,111 @@
 # Viva New Vegas compatibility audit
 
-For current clean-install and runtime coverage, see [Phase 5B](#phase-5b) and
+For current clean-install and runtime coverage, see [Phase 6A](#phase-6a),
+[Phase 5B](#phase-5b) and
 [VNV-PHASE5B-INSTALLATION-AUDIT.md](VNV-PHASE5B-INSTALLATION-AUDIT.md).
 For Phase 5A rendering coverage, see [Phase 5A](#phase-5a).
 Earlier sections record the behavior of the builds tested at the time.
+
+<a id="phase-6a"></a>
+## Phase 6A — FME string ownership fix, live VUI+ growth A/B, and regression matrix, 2026-12-24
+
+MacBeth pins `upstream/fme` `798e315` (building on `1a7bbd1`). No real installation, profile, save,
+INI or download was touched. All disposable evidence lives under `build/vnv6a/`. Earlier `build/vnv5b/`
+artifacts and the original `VNV5BCaravan*` saves referenced in Phase 5B are historical and are no
+longer locally present.
+
+### Root cause and narrow fix
+
+* **Root cause:** `upstream/fme/fme_expr.c` `run_command()` (`rt == 2`) copied the string returned
+  by a string-returning command into an expression value (`EV`) without freeing the fresh store ID
+  returned by the command. In Extended, `VUIplusQuest` (`24000900`, `Vanilla UI Plus.esp`) runs
+  `begin _MenuMode 1003` (Pip-Boy Stats menu), calling `ActorValueToStringC iS` 19 times per tick.
+  Because of the separate unfixed `fme_parse_params()` issue below, `iS` evaluates to `0`
+  (`Aggression`), leaking thousands of `"Aggression"` `S` records owned by `Vanilla UI Plus.esp`.
+* **Fix:** `upstream/fme/fme_expr.c` `run_command()` (`rt == 2`) now copies the store string into
+  `EV` and immediately calls `fme_str_free(sid)` when `sid != 0`. No interning, `Aggression`
+  blacklist, plugin-index special case, duplicate `S` dropping, blind ID freeing, or menu-close
+  clearing was added.
+* **Test hooks and verifier:** `upstream/fme/fme.c` adds `TEST_VNV` command-table hooks
+  (`fme_test_set_api()`, `fme_test_set_command()`). `tests/fme_vnv_test.c` adds
+  `test_vnv_string_ownership()`. `tests/vnv_gameplay.py` adds the portable Caravan replay
+  generator/verifier (`CARAVAN_*`, `caravan()`, `parse_fme_strings()`, `verify_caravan()`,
+  `verify-caravan`), `tests/vnv_caravan_test.py` adds 7 offline verifier tests, and
+  `.github/workflows/game-host.yml` runs `tests/vnv_caravan_test.py`.
+
+### Live baseline vs fixed A/B — `VUIplusQuest` (`24000900`) in `StatsMenu` (`1003`)
+
+Both runs executed identical `build/vnv6a/scripts/vui-stats.{ar,in}` scripts against clean
+Extended `GPStart` profiles, confirmed `GetActiveMenuMode == 1003` with
+`GetQuestRunning 24000900 == 1`, closed back to `mode 0`, and saved `VNV6AVUIAfter.fme`:
+
+| Build | Log | `VNV6AVUIAfter.fme` bytes | `S` records | Distinct | `Aggression` (owner 36) | `A` | `X` |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Baseline | `build/vnv6a/logs/vui-stats-baseline5.log` | 175,583 | 4,876 | 85 | 4,770 | 805 | 0 |
+| Fixed | `build/vnv6a/logs/vui-stats-fixed5.log` | 72,540 | 57 | 56 | 0 | 805 | 0 |
+
+Owner 36 in the baseline save maps to `Vanilla UI Plus.esp` (all 4,770 `Aggression` records).
+Baseline `callbacks:` ranged `0.15–2.06 ms` a frame; fixed ranged `0.14–4.29 ms` a frame (saving
+frame spike). Heap usage remained ~421–438 MB of 2,816 MB.
+
+### Live Caravan replay (`caravan-live2`)
+
+* `build/vnv6a/logs/caravan-live2.log` (`RC=0`) loaded `GPStart`, saved
+  `VNV6ACaravanBefore.fme` in `mode 0` (`72,540` bytes, `S=57`, `distinct=56`, `Aggression=0`,
+  `A=805`, `X=0`), advanced Ringo's dialogue (`I'm not an enemy`, `What are the rules of Caravan?`,
+  `Let's play.`), opened `CaravanMenu` (`CVB mode=1083 caps=13 ringo=14 deck=1`), clicked
+  `CGM_ForfeitGameButton` (`ok=1`), closed `1083 -> 0` cleanly, saved and reloaded
+  `VNV6ACaravanSettled.fme` (`72,797` bytes, `S=63`, `distinct=61`, `Aggression=0`, `A=805`,
+  `X=0`; +6 strings total, 0 `Aggression`). Both `.fos`/`.fme` pairs are backed up in
+  `build/vnv6a/backup-saves/`.
+* **Open Caravan nuance:** on that forfeit click, `CaravanMenu` closed directly without opening a
+  confirmation `MessageMenu`, and caps stayed `13 -> 13` (Ringo `14 -> 14`). So `verify-caravan`
+  still rejects the cap-transfer assertion until the forfeit confirmation flow is reproduced.
+
+### Fresh-build gameplay regression matrix (fixed binary)
+
+All 10/10 replays passed one at a time on `build/vnv6a/fixed/Fallout New Vegas.app`:
+
+* **Base (`build/vnv6a/logs/phase6a-base-*.log`):** `verify` (`exercise`: health
+  `200.0 -> 193.5`, ammo `120 -> 118`), `verify-combat` (rounds `240 -> 234`, casings `0 -> 2`),
+  `verify-clip` (2 rounds, 2 casings), `verify-vats` (`[(1059, 2), (1056, 2), (0, 0)]`), and
+  `verify-roundtrip` (`GPCombat` restored caps, quest stage, equipped weapon, HUD).
+* **Extended (`build/vnv6a/logs/phase6a-ext-*.log`):** `verify` (`exercise`: health
+  `100.0 -> 96.75`, ammo `120 -> 118`), `verify-combat --extended` (rounds `240 -> 234`, casings
+  `0 -> 1`), `verify-clip` (2 rounds, 2 casings), `verify-vats` (`[(1059, 1), (1056, 2), (0, 0)]`),
+  `verify-roundtrip` (`GPCombat` restored caps, quest stage, equipped weapon, HUD), and
+  `tests/vnv_new_game.py verify build/vnv6a/logs/phase6a-ext-newgame.log` (`PASS: Extended New Game,
+  name, Reflectron, autosave and level 1 reload`).
+
+### Deterministic test and audit suites
+
+* `python3 tests/fme_compat_bridge_test.py` — PASS (`[string ownership]` 8/32/128/1024 iterations:
+  `live=0 high-water=2`, both `WITH_FME` and no-FME builds).
+* `python3 tests/vnv_caravan_test.py` — PASS (7/7 tests).
+* `python3 tests/emit_hooks_test.py`, `tests/modlist_io_test.py`,
+  `tests/vnv_particle_trace_test.py`, `tests/tickfix_discover_test.py` (expected `Fallout3.exe`
+  skip), `tests/heap_diagnostics_test.py` — PASS.
+* `python3 tools/build.py host-check --game fnv` — PASS (71/71 public host sources).
+* `uv run tools/vnv_audit.py --check-render` — PASS (153/153 sources; Base 276/276, Extended
+  292/292 loose shaders).
+* `git diff --check` and `git -C upstream/fme diff --check` — clean.
+
+### Separate unfixed follow-up
+
+* `fme_parse_params()` does not decode the xNVSE/plugin whole-list `0xFFFF` argument encoding
+  (`u8` arg count followed by length-prefixed expressions), leaving `iS` absent/`0` (`Aggression`)
+  in `VUIplusScript` compiler-override calls (`ActorValueToStringC iS`, `GetAV iS`, `GetPermAV iS`).
+  This is a separate defect and was deliberately not broadened into Phase 6A.
+
+### Prioritized next step (Phase 6B)
+
+1. Fix `fme_parse_params()` `0xFFFF` argument-list encoding so `VUIplusScript` (`StatsMenu` 1003)
+   and similar compiler-override calls receive actual AV arguments.
+2. Complete live Caravan forfeit-confirmation/cap-transfer verification (plus Extended New Game,
+   MCM, and Crafting reruns if not yet repeated on the latest binary).
+3. Establish a disposable TTW regression fixture and continue tracking Category F/C parity items
+   (Climate Control scheduling, Better Caravan, Viewmodel Shading Fix, B42 Optics secondary
+   cameras).
 
 <a id="phase-5b"></a>
 ## Phase 5B — clean Wabbajack installation and compatibility audit, 2026-12-24

@@ -18,6 +18,7 @@ jobs:
       - run: python3 tests/fme_compat_bridge_test.py
       - run: python3 tests/fme_ui_path_test.py
       - run: python3 tests/fme_binary_classify_test.py
+      - run: python3 tests/vnv_caravan_test.py
       - run: python3 tests/nested_fomod_test.py
       - run: python3 tests/d3dx9_dds_align_test.py
       - run: python3 tests/oblivion_runtime_fixes_test.py

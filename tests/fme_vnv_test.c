@@ -6011,6 +6011,344 @@ static uint32_t expr_test_x_end(const uint8_t *e, uint32_t len, uint16_t op, int
     return end;
 }
 
+
+// ---- Phase 6: temporary string ownership and co-save lifetime -----------------------------------
+extern uint32_t fme_str_new(const char *, uint8_t);
+extern const char *fme_str_get(uint32_t);
+extern void fme_str_set(uint32_t, const char *);
+extern void fme_str_free(uint32_t);
+extern uint32_t fme_str_count(void);
+extern int fme_str_mod(uint32_t);
+extern void fme_str_clear_all(void);
+extern void fme_cosave_save(const char *);
+extern void fme_cosave_load(const char *);
+extern FMEExecute nvse_strings_lookup(const char *);
+extern FMEExecute nvse_expr_lookup(const char *);
+extern int fme_compile_line_for_test(uint32_t, uint32_t, uint16_t, int);
+extern void fme_compile_types_reset(void);
+extern void fme_compile_type(const char *, int);
+extern void fme_test_set_api(const FMEInterface *);
+extern void fme_test_set_command(uint16_t, uint32_t, uint16_t, uint32_t, uint32_t);
+
+#define STR_TEST_AVSTRING 0x00f00100u
+#define STR_TEST_TOSTRING 0x00f00101u
+#define STR_TEST_SVDESTRUCT 0x00f00102u
+#define STR_TEST_OP_AVSTRING 0x158du
+#define STR_TEST_OP_TOSTRING 0x1540u
+#define STR_TEST_OP_SVDESTRUCT 0x156au
+#define STR_TEST_OP_TESTEXPR 0x1542u
+#define STR_TEST_OP_LET 0x1539u
+#define STR_TEST_OP_EVAL 0x153au
+
+static FMEArg string_test_args[22];
+static int string_test_reenter;
+static int string_test_nested_runs;
+static uint32_t string_test_nested_lb, string_test_nested_sb, string_test_nested_off, string_test_nested_locals;
+
+static int string_test_extract(const FMECall *c, FMEArg *out, int count) {
+    (void)c;
+    assert(count <= 22);
+    memcpy(out, string_test_args, (size_t)count * sizeof *out);
+    return 1;
+}
+static int string_test_is_console(void) { return 0; }
+static void string_test_console(const char *fmt, ...) { (void)fmt; }
+static uint32_t string_test_call_this(uint32_t fn, uint32_t obj, int count, const uint32_t *args) {
+    (void)fn; (void)obj; (void)count; (void)args;
+    return 0;
+}
+static uint32_t string_test_lookup(uint32_t id) { (void)id; return 0; }
+static uint32_t string_test_call(uint32_t fn, int count, const uint32_t *args) {
+    assert(count == 8 && args);
+    uint16_t op = fn == STR_TEST_AVSTRING    ? STR_TEST_OP_AVSTRING
+                  : fn == STR_TEST_TOSTRING ? STR_TEST_OP_TOSTRING
+                                            : STR_TEST_OP_SVDESTRUCT;
+    if (fn == STR_TEST_AVSTRING && string_test_reenter) {
+        string_test_reenter = 0;
+        FMEExecute testexpr = nvse_expr_lookup("testexpr");
+        assert(testexpr);
+        wrs32(string_test_nested_off, 0);
+        FMECall nested = {.script_data = string_test_nested_lb + 0x20c,
+                          .locals = string_test_nested_locals,
+                          .opcode_offset_ptr = string_test_nested_off};
+        double nr = 0;
+        assert(testexpr(&nested, &nr) == 1 && nr == 1);
+        string_test_nested_runs++;
+    }
+    FMECall inner = {args[0], args[1], args[2], args[3], args[4], args[5], args[7], op, NULL};
+    FMEExecute handler = fn == STR_TEST_AVSTRING    ? nvse_strings_lookup("ActorValueToStringC")
+                         : fn == STR_TEST_TOSTRING ? nvse_expr_lookup("ToString")
+                                                   : nvse_expr_lookup("sv_Destruct");
+    assert(handler);
+    double r = 0;
+    assert(handler(&inner, &r) == 1);
+    wrsd(args[6], r);
+    return 1;
+}
+
+static uint32_t string_test_live_count(void) {
+    uint32_t n = 0;
+    for (uint32_t id = 1; id <= fme_str_count(); id++)
+        if (fme_str_get(id)) n++;
+    return n;
+}
+
+static int string_test_compile(uint32_t lb, uint32_t sb, uint16_t op, const char *src) {
+    memset(gp(lb), 0, 0x420);
+    size_t n = strlen(src);
+    assert(n < 0x200);
+    memcpy(gp(lb + 4), src, n);
+    wrs32(lb + 0x204, (uint32_t)n);
+    wrs32(lb + 0x208, 0);
+    wrs32(lb + 0x410, op);
+    return fme_compile_line_for_test(lb, sb, op, 1);
+}
+
+static int string_test_run(FMEExecute handler, uint32_t lb, uint32_t locals, uint32_t offword, double *result) {
+    wrs32(offword, 0);
+    FMECall c = {.script_data = lb + 0x20cu, .locals = locals, .opcode_offset_ptr = offword};
+    return handler(&c, result);
+}
+
+static void test_vnv_string_ownership(void) {
+    const FMEInterface *saved_api = fx;
+    static FMEInterface api;
+    memset(&api, 0, sizeof api);
+    api.log = fixture_log;
+    api.extract_args = string_test_extract;
+    api.call = string_test_call;
+    api.call_this = string_test_call_this;
+    api.lookup_form = string_test_lookup;
+    api.is_console = string_test_is_console;
+    api.console_print = string_test_console;
+    fx = &api;
+    fme_test_set_api(&api);
+
+    uint32_t saved_heap = heap;
+    char old_rt[1024];
+    snprintf(old_rt, sizeof old_rt, "%s", rt_game_dir);
+    uint32_t old_dh = rds32(0x011c3f2cu);
+    uint32_t old_av = rds32(0x011d61c8u);
+
+    // Install the minimal command-table entries both this suite and the compiler precedence
+    // suite need before find_cmd() builds its one-time command-name cache.
+    static const struct {
+        uint16_t op;
+        const char *name;
+        uint16_t np;
+        uint32_t exec;
+    } commands[] = {
+        {STR_TEST_OP_TESTEXPR, "testexpr", 0, STR_TEST_TOSTRING},
+        {STR_TEST_OP_LET, "Let", 0, STR_TEST_TOSTRING},
+        {STR_TEST_OP_EVAL, "eval", 0, STR_TEST_TOSTRING},
+        {STR_TEST_OP_TOSTRING, "ToString", 0, STR_TEST_TOSTRING},
+        {STR_TEST_OP_AVSTRING, "ActorValueToStringC", 2, STR_TEST_AVSTRING},
+        {STR_TEST_OP_SVDESTRUCT, "sv_Destruct", 0, STR_TEST_SVDESTRUCT},
+        {0x155d, "ar_HasKey", 0, 1},
+        {0x1550, "ar_Size", 0, 1},
+        {0x1568, "ar_Map", 0, 1},
+        {0x1567, "ar_List", 0, 1},
+    };
+    enum { NCMDS = (int)(sizeof commands / sizeof commands[0]) };
+    uint8_t saved_cmd[NCMDS][40];
+    uint32_t av_params = fixture_alloc(24);
+    for (int i = 0; i < NCMDS; i++) {
+        uint32_t e = 0x21000000u + 40u * (uint32_t)(commands[i].op - 0x1000);
+        memcpy(saved_cmd[i], gp(e), 40);
+        size_t l = strlen(commands[i].name) + 1;
+        uint32_t nm = fixture_alloc((uint32_t)l);
+        memcpy(gp(nm), commands[i].name, l);
+        uint32_t params = 0;
+        if (commands[i].op == STR_TEST_OP_AVSTRING) {
+            uint32_t p0 = fixture_alloc(8), p1 = fixture_alloc(8);
+            strcpy(gp(p0), "actorValue");
+            strcpy(gp(p1), "typeFilter");
+            wrs32(av_params, p0);
+            wrs32(av_params + 4, 1);
+            wrs32(av_params + 8, 0);
+            wrs32(av_params + 12, p1);
+            wrs32(av_params + 16, 1);
+            wrs32(av_params + 20, 1);
+            params = av_params;
+        }
+        fme_test_set_command(commands[i].op, nm, commands[i].np, params, commands[i].exec);
+    }
+
+    // A real ActorValueInfo for code 0 ("Aggression"), as Vanilla UI Plus reads.
+    uint32_t av_form = fixture_alloc(0x48);
+    uint32_t av_name = fixture_alloc(16);
+    strcpy(gp(av_name), "Aggression");
+    wrs32(av_form + 0x38, av_name);
+    wrs32(0x011d61c8u, av_form);
+    memset(string_test_args, 0, sizeof string_test_args);
+    string_test_args[0].type = 1;
+    string_test_args[0].u = 0;
+    string_test_args[1].type = FME_PARAM_ABSENT;
+
+    // Save fixtures use a small real-looking data handler, so M/S lines round-trip normally.
+    char tmp[512];
+    const char *td = getenv("TMPDIR");
+    if (!td || !td[0]) td = "/tmp";
+    snprintf(tmp, sizeof tmp, "%s/fmevnvstrXXXXXX", td);
+    assert(mkdtemp(tmp));
+    const char *old_saves = getenv("FNV_SAVES_DIR");
+    char *saved_saves = old_saves ? strdup(old_saves) : NULL;
+    assert(!old_saves || saved_saves);
+    assert(setenv("FNV_SAVES_DIR", tmp, 1) == 0);
+    snprintf(rt_game_dir, sizeof rt_game_dir, "%s", tmp);
+    uint32_t dh = fixture_alloc(0x230);
+    wrs32(0x011c3f2cu, dh);
+    wrs32(dh + 0x218, 2);
+    uint32_t mod0 = fixture_alloc(0x60), mod1 = fixture_alloc(0x60);
+    strcpy(gp(mod0 + 0x20), "FalloutNV.esm");
+    strcpy(gp(mod1 + 0x20), "Vanilla UI Plus.esp");
+    wrs32(dh + 0x21c, mod0);
+    wrs32(dh + 0x220, mod1);
+
+    uint32_t lb = fixture_alloc(0x420), sb = fixture_alloc(0x200), off = fixture_alloc(4);
+    uint32_t lb_nested = fixture_alloc(0x420), sb_nested = fixture_alloc(0x200);
+    uint32_t svar = fixture_alloc(0x20), locals = fixture_alloc(0x20), node = fixture_alloc(8);
+    uint32_t sname = fixture_alloc(16);
+    strcpy(gp(sname), "sName");
+    wrs32(svar, 77);
+    wrsd(svar + 8, 0);
+    wrs8(svar + 0x10, 2);
+    wrs32(svar + 0x18, sname);
+    wrs32(sb + 0x3c, svar);
+    wrs32(sb + 0x40, 0);
+    wrs32(node, svar);
+    wrs32(node + 4, 0);
+    wrs32(locals + 0xc, node);
+
+    FMEExecute testexpr = nvse_expr_lookup("testexpr");
+    FMEExecute let = nvse_expr_lookup("Let");
+    assert(testexpr && let);
+
+    // 1. Independent equal strings stay independent when one is mutated.
+    fme_str_clear_all();
+    uint32_t same1 = fme_str_new("same", 1), same2 = fme_str_new("same", 1);
+    assert(same1 && same2 && same1 != same2);
+    fme_str_set(same1, "changed");
+    assert(!strcmp(fme_str_get(same1), "changed") && !strcmp(fme_str_get(same2), "same"));
+    fme_str_free(same1);
+    fme_str_free(same2);
+
+    // 2. Actual failed ownership path: a string-returning command evaluated inside an
+    // expression must leave its result to the expression only, not keep a permanent store ID.
+    fme_str_clear_all();
+    uint32_t before_high = fme_str_count();
+    assert(fme_str_new("seed", 0) == 1);
+    fme_str_free(1);
+    before_high = fme_str_count();
+    assert(string_test_compile(lb, sb, STR_TEST_OP_TESTEXPR, "(ActorValueToStringC 0) == \"Aggression\""));
+    double r = 0;
+    assert(string_test_run(testexpr, lb, locals, off, &r) == 1 && r == 1);
+    assert(string_test_live_count() == 0 && fme_str_count() == before_high);
+
+    // 3. Increasing evaluation counts stay bounded and produce the same result.
+    assert(string_test_compile(lb, sb, STR_TEST_OP_TESTEXPR, "ActorValueToStringC 0"));
+    const int counts[] = {8, 32, 128, 1024};
+    for (size_t k = 0; k < sizeof counts / sizeof counts[0]; k++) {
+        uint32_t before = fme_str_count();
+        for (int i = 0; i < counts[k]; i++)
+            assert(string_test_run(testexpr, lb, locals, off, &r) == 1 && r == 1);
+        assert(string_test_live_count() == 0 && fme_str_count() == before);
+        printf("[string ownership] iterations=%d live=%u high-water=%u\n", counts[k],
+               string_test_live_count(), fme_str_count());
+    }
+
+    // 4. Nested and reentrant evaluation also releases every returned ID and keeps text.
+    assert(string_test_compile(lb, sb, STR_TEST_OP_TESTEXPR,
+                               "(ToString (ToString (ActorValueToStringC 0))) == \"Aggression\""));
+    uint32_t before = fme_str_count();
+    assert(string_test_run(testexpr, lb, locals, off, &r) == 1 && r == 1);
+    assert(string_test_live_count() == 0 && fme_str_count() == before);
+    assert(string_test_compile(lb_nested, sb_nested, STR_TEST_OP_TESTEXPR, "ActorValueToStringC 0"));
+    string_test_nested_lb = lb_nested;
+    string_test_nested_sb = sb_nested;
+    string_test_nested_locals = locals;
+    string_test_nested_off = fixture_alloc(4);
+    string_test_nested_runs = 0;
+    assert(string_test_compile(lb, sb, STR_TEST_OP_TESTEXPR, "ActorValueToStringC 0"));
+    string_test_reenter = 1;
+    before = fme_str_count();
+    assert(string_test_run(testexpr, lb, locals, off, &r) == 1 && r == 1);
+    string_test_reenter = 0;
+    assert(string_test_nested_runs == 1 && string_test_live_count() == 0 && fme_str_count() == before);
+
+    // 5. A genuine persistent string variable survives temporary evaluations (> 64 ring size),
+    // save/reload, and explicit destruction reuses its ID.
+    fme_str_clear_all();
+    fme_compile_types_reset();
+    fme_compile_type("sName", 2);
+    assert(string_test_compile(lb, sb, STR_TEST_OP_LET, "sName := (ActorValueToStringC 0)"));
+    wrsd(svar + 8, 0);
+    wrs32(off, 0);
+    FMECall let_call = {.script_data = lb + 0x20cu, .locals = locals, .opcode_offset_ptr = off};
+    assert(let(&let_call, &r) == 1 && r == 0);
+    uint32_t persistent_id = (uint32_t)rdsd(svar + 8);
+    assert(persistent_id == 1 && !strcmp(fme_str_get(persistent_id), "Aggression"));
+    assert(string_test_compile(lb, sb, STR_TEST_OP_TESTEXPR, "ActorValueToStringC 0"));
+    for (int i = 0; i < 320; i++)
+        assert(string_test_run(testexpr, lb, locals, off, &r) == 1 && r == 1);
+    assert(string_test_live_count() == 1 && !strcmp(fme_str_get(persistent_id), "Aggression"));
+
+    fme_cosave_save("VNV6AOwnershipPersist");
+    fme_str_clear_all();
+    assert(!fme_str_get(persistent_id));
+    fme_cosave_load("VNV6AOwnershipPersist");
+    assert(string_test_live_count() == 1 && !strcmp(fme_str_get(persistent_id), "Aggression"));
+    assert(fme_str_mod(persistent_id) == 0xff);
+
+    // Loading a different save clears stale higher IDs and restores overlapping IDs.
+    fme_str_clear_all();
+    assert(fme_str_new("A-one", 1) == 1);
+    assert(fme_str_new("A-two", 1) == 2);
+    assert(fme_str_new("A-three", 1) == 3);
+    fme_cosave_save("VNV6AOverlapA");
+    fme_str_clear_all();
+    assert(fme_str_new("B-one", 0) == 1);
+    assert(fme_str_new("B-two", 0) == 2);
+    fme_cosave_save("VNV6AOverlapB");
+    fme_cosave_load("VNV6AOverlapA");
+    assert(string_test_live_count() == 3 && !strcmp(fme_str_get(3), "A-three"));
+    fme_cosave_load("VNV6AOverlapB");
+    assert(string_test_live_count() == 2 && !strcmp(fme_str_get(1), "B-one") &&
+           !strcmp(fme_str_get(2), "B-two") && !fme_str_get(3));
+    assert(fme_str_mod(1) == 0 && fme_str_mod(2) == 0);
+    fme_cosave_load("VNV6AOwnershipPersist");
+    assert(string_test_live_count() == 1 && !strcmp(fme_str_get(persistent_id), "Aggression") &&
+           !fme_str_get(2) && !fme_str_get(3));
+
+    // Explicit sv_Destruct frees the variable's string and the next allocation reuses the ID.
+    assert(string_test_compile(lb, sb, STR_TEST_OP_TESTEXPR, "sv_Destruct sName"));
+    assert(string_test_run(testexpr, lb, locals, off, &r) == 1 && r == 1);
+    assert((uint32_t)rdsd(svar + 8) == 0 && !fme_str_get(persistent_id));
+    uint32_t reused = fme_str_new("reused", 1);
+    assert(reused == persistent_id && !strcmp(fme_str_get(reused), "reused"));
+    fme_str_free(reused);
+
+    fme_compile_types_reset();
+    fme_str_clear_all();
+    for (int i = 0; i < NCMDS; i++) {
+        uint32_t e = 0x21000000u + 40u * (uint32_t)(commands[i].op - 0x1000);
+        memcpy(gp(e), saved_cmd[i], 40);
+    }
+    wrs32(0x011d61c8u, old_av);
+    wrs32(0x011c3f2cu, old_dh);
+    if (saved_saves) {
+        assert(setenv("FNV_SAVES_DIR", saved_saves, 1) == 0);
+        free(saved_saves);
+    } else {
+        assert(unsetenv("FNV_SAVES_DIR") == 0);
+    }
+    rm_rf(tmp);
+    snprintf(rt_game_dir, sizeof rt_game_dir, "%s", old_rt);
+    heap = saved_heap;
+    fme_test_set_api(NULL);
+    fx = saved_api;
+}
+
 static void test_vnv_expr_compile_precedence(void) {
     uint32_t saved_heap = heap;
     uint32_t lb = fixture_alloc(0x420), sb = fixture_alloc(0x100);
@@ -8515,6 +8853,7 @@ void test_vnv_handlers(void) {
     test_vnv_phase5_particles_post_render();
     test_vnv_phase5_particles_constants();
     test_vnv_phase4_engine_gameplay();
+    test_vnv_string_ownership();
     test_vnv_expr_compile_precedence();
     fx = old;
 }
