@@ -271,10 +271,10 @@ def verify(log):
 CARAVAN_BEFORE_SAVE = 'VNV6ACaravanBefore'
 CARAVAN_SETTLED_SAVE = 'VNV6ACaravanSettled'
 CARAVAN_INPUT_EVENTS = (
-    (0, 'tap 30'), (250, 'tap 30'), (450, 'tap 33'), (700, 'tap 30'),
-    *((800 + 120 * k, 'tap 205') for k in range(29)),
-    *((860 + 120 * k, 'tap 30') for k in range(29)),
-    (4450, 'tap 33'), (6100, 'quit'),
+    (0, 'tap 30'),
+    *((100 + 100 * k, 'tap 205') for k in range(29)),
+    *((150 + 100 * k, 'tap 30') for k in range(29)),
+    (4400, 'quit'),
 )
 
 
@@ -308,15 +308,19 @@ def _caravan_pick_script(name, needle):
 
 
 def _caravan_probe_script(name, label):
-    return '\n'.join([
+    lines = [
         f'scn {name}',
         'begin Function {}',
         f'  PrintC "{label} mode=%d caps=%d ringo=%d deck=%d" (GetActiveMenuMode) '
         '(PlayerRef.GetItemCount Caps001) (RingoRef.GetItemCount Caps001) '
         '(PlayerRef.GetItemCount CaravanDeck)',
-        'end',
-        '',
-    ])
+    ]
+    if label == 'CVB':
+        lines.append(
+            '  PrintC "CVBOARD visible=%g" '
+            '(GetUIFloat "CaravanMenu/NOGLOW_BRANCH/CDG_MainRect/visible")')
+    lines += ['end', '']
+    return '\n'.join(lines)
 
 
 def caravan(directory):
@@ -365,12 +369,15 @@ def caravan(directory):
     add(f'@script {ge("caravan-rules.gek")}'); wait(120)
     for _ in range(5):
         add('@t ClickMenuButton "DialogMenu/DM_ClickRect"'); wait(80)
-    play_frame = frame
-    add(f'@script {ge("caravan-play.gek")}'); wait(150)
-    input_base = play_frame + 335
-    board_ready = input_base + 4450 + 150
-    assert frame < board_ready
-    wait(board_ready - frame)
+    add(f'@script {ge("caravan-play.gek")}'); wait(80)
+    add('@t ClickMenuButton "DialogMenu/DM_ClickRect"'); wait(140)
+    add('@t ClickMenuButton "CaravanMenu/NOGLOW_BRANCH/CBM_MainRect/CBM_ButtonRect/CBM_AutoMatchButton"'); wait(60)
+    add('@t ClickMenuButton "CaravanMenu/NOGLOW_BRANCH/CBM_MainRect/CBM_ButtonRect/CBM_AcceptButton"'); wait(100)
+    input_base = frame + 40
+    play_btn_frame = input_base + 3150
+    assert frame < play_btn_frame
+    wait(play_btn_frame - frame)
+    add('@t ClickMenuButton "CaravanMenu/NOGLOW_BRANCH/CDM_MainRect/CDM_ButtonRect/CDM_PlayButton"'); wait(120)
     add(f'@script {ge("caravan-before.gek")}'); wait(20)
     add('@t ClickMenuButton "CaravanMenu/NOGLOW_BRANCH/CDG_MainRect/CGM_ButtonRect/CGM_ForfeitGameButton"')
     wait(80)
@@ -434,9 +441,12 @@ def verify_caravan(log, before_save=None, settled_save=None, max_growth=4096,
     settled_mode, caps_settled, ringo_settled, _ = marker('CVS')
     if settled_mode != 0:
         raise SystemExit(f'Caravan settlement did not return to gameplay (menu {settled_mode})')
-    if caps_settled != 0:
-        raise SystemExit(f'Caravan forfeit did not settle player caps to 0: {caps_settled}')
-    if ringo_settled != ringo_before + caps_before:
+    caps_lost = caps_before - caps_settled
+    if caps_settled < 0 or caps_lost <= 0:
+        raise SystemExit(
+            f'Caravan forfeit did not settle positive caps transfer: '
+            f'{caps_before}->{caps_settled}')
+    if ringo_settled != ringo_before + caps_lost:
         raise SystemExit(
             f'Caravan cap transfer mismatch: player {caps_before}->{caps_settled}, '
             f'Ringo {ringo_before}->{ringo_settled}')

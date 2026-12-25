@@ -6349,6 +6349,297 @@ static void test_vnv_string_ownership(void) {
     fx = saved_api;
 }
 
+// ---- xNVSE/compiler-override whole-list argument encoding (0xFFFF) ---------------------------
+#define WL_PARSE_PARAMS_ADDR 0x005accb0u
+static FMEArg wl_parsed[8];
+static int wl_n;
+static int wl_calls;
+static uint32_t wl_arg_bytes;
+static uint8_t wl_ex_raw[64];
+
+static uint32_t wl_parse_call(uint32_t fn, int count, const uint32_t *args) {
+    assert(fn == WL_PARSE_PARAMS_ADDR && args && count >= 7);
+    wl_calls++;
+    uint32_t params = args[0], ex = args[1];
+    int16_t n;
+    memcpy(&n, gp(ex), 2);
+    assert(n >= 0 && n <= 32 && count == 7 + n);
+    wl_n = n;
+    memcpy(wl_ex_raw, gp(ex), sizeof wl_ex_raw);
+    memset(wl_parsed, 0, sizeof wl_parsed);
+    const uint8_t *p = gp(ex);
+    uint32_t off = 2;
+    for (int i = 0; i < n; i++) {
+        uint32_t t = rds32(params + 12u * (uint32_t)i + 4);
+        uint32_t out = args[7 + i];
+        if (t == FME_PARAM_STRING) {
+            uint16_t l;
+            memcpy(&l, p + off, 2);
+            assert(off + 2u + l <= sizeof wl_ex_raw);
+            wl_parsed[i].type = t;
+            if (l >= sizeof wl_parsed[i].s) l = sizeof wl_parsed[i].s - 1;
+            memcpy(wl_parsed[i].s, p + off + 2, l);
+            uint8_t *og = gp(out);
+            memcpy(og, p + off + 2, l);
+            og[l] = 0;
+            uint16_t raw_l;
+            memcpy(&raw_l, p + off, 2);
+            off += 2u + raw_l;
+            continue;
+        }
+        if (t == FME_PARAM_FLOAT || t == 1 || t == 23) {
+            assert(p[off] == 'z');
+            double d;
+            memcpy(&d, p + off + 1, 8);
+            off += 9;
+            if (t == FME_PARAM_FLOAT) {
+                wl_parsed[i].type = t;
+                wl_parsed[i].f = (float)d;
+                wl_parsed[i].d = d;
+                wrsf(out, (float)d);
+            } else {
+                int32_t v = (int32_t)d;
+                wl_parsed[i].type = t;
+                wl_parsed[i].u = (uint32_t)v;
+                wl_parsed[i].d = (double)v;
+                wrs32(out, (uint32_t)v);
+            }
+            continue;
+        }
+        if (t == FME_PARAM_ACTOR_VALUE) {
+            int16_t v;
+            memcpy(&v, p + off, 2);
+            off += 2;
+            wl_parsed[i].type = t;
+            wl_parsed[i].u = (uint32_t)(int32_t)v;
+            wrs32(out, (uint32_t)(int32_t)v);
+            continue;
+        }
+        assert(0 && "unexpected parameter type in whole-list parse stub");
+    }
+    wl_arg_bytes = off - 2;
+    return 1;
+}
+static int wl_extract(const FMECall *c, FMEArg *out, int count) {
+    (void)c;
+    assert(count >= 0 && count <= 22);
+    for (int i = 0; i < count; i++) {
+        memset(&out[i], 0, sizeof out[i]);
+        if (i < wl_n)
+            out[i] = wl_parsed[i];
+        else
+            out[i].type = FME_PARAM_ABSENT;
+    }
+    return 1;
+}
+static void wl_log(const char *fmt, ...) { (void)fmt; }
+static void wl_console_print(const char *fmt, ...) { (void)fmt; }
+static int wl_is_console(void) { return 0; }
+static uint32_t wl_call_this(uint32_t fn, uint32_t obj, int n, const uint32_t *a) {
+    (void)fn; (void)obj; (void)n; (void)a;
+    return 0;
+}
+static uint32_t wl_lookup_form(uint32_t id) {
+    (void)id;
+    return 0;
+}
+
+static uint32_t wl_put_var_expr(uint8_t *d, uint32_t o, uint16_t var_id) {
+    uint16_t len = 8;
+    memcpy(d + o, &len, 2);
+    uint8_t *e = d + o + 2;
+    e[0] = 'V';
+    e[1] = 1;   // int variable
+    e[2] = 0;
+    e[3] = 0;   // locals index 0 (the calling script)
+    memcpy(e + 4, &var_id, 2);
+    return o + 2u + 6u;
+}
+static uint32_t wl_put_int_expr(uint8_t *d, uint32_t o, int16_t v) {
+    uint16_t len = 5;
+    memcpy(d + o, &len, 2);
+    uint8_t *e = d + o + 2;
+    e[0] = 'I';
+    memcpy(e + 1, &v, 2);
+    return o + 2u + 3u;
+}
+static void wl_setup_cpu(CPU *cpu, uint32_t sp, uint32_t params, uint32_t data, uint32_t offp,
+                         uint32_t script, uint32_t locals, const uint32_t *outs, int nouts) {
+    memset(cpu, 0, sizeof *cpu);
+    memset(gp(sp), 0, 0x100);
+    cpu->esp = sp;
+    wrs32(sp + 4, params);
+    wrs32(sp + 8, data);
+    wrs32(sp + 0xc, offp);
+    wrs32(sp + 0x10, 0);
+    wrs32(sp + 0x14, 0);
+    wrs32(sp + 0x18, script);
+    wrs32(sp + 0x1c, locals);
+    for (int i = 0; i < nouts; i++) wrs32(sp + 0x20 + 4u * (uint32_t)i, outs[i]);
+}
+
+int fme_parse_params(CPU *);
+static void test_vnv_whole_list_expr_args(void) {
+    const FMEInterface *saved_fx = fx;
+    uint32_t saved_heap = heap;
+    static const struct {
+        int code;
+        const char *name;
+    } avs[] = {{0, "Aggression"}, {5, "Strength"}, {32, "Barter"}, {45, "Unarmed"}};
+    uint32_t saved_av[4];
+    static FMEInterface api;
+    memset(&api, 0, sizeof api);
+    api.log = wl_log;
+    api.extract_args = wl_extract;
+    api.call = wl_parse_call;
+    api.call_this = wl_call_this;
+    api.lookup_form = wl_lookup_form;
+    api.console_print = wl_console_print;
+    api.is_console = wl_is_console;
+    fx = &api;
+    fme_test_set_api(&api);
+    fme_str_clear_all();
+
+    extern FMEExecute nvse_expr_lookup(const char *);
+    extern FMEExecute nvse_strings_lookup(const char *);
+    assert(nvse_expr_lookup("testexpr"));
+    FMEExecute avstr = nvse_strings_lookup("ActorValueToStringC");
+    assert(avstr);
+
+    for (int k = 0; k < 4; k++) {
+        uint32_t form = fixture_alloc(0x48), name = fixture_alloc(16);
+        strcpy(gp(name), avs[k].name);
+        wrs32(form + 0x38, name);
+        uint32_t slot = 0x011d61c8u + 4u * (uint32_t)avs[k].code;
+        saved_av[k] = rds32(slot);
+        wrs32(slot, form);
+    }
+
+    uint32_t locals = fixture_alloc(0x20), var = fixture_alloc(0x20), vnode = fixture_alloc(8);
+    uint16_t var_id = 1;
+    wrs32(var, var_id);
+    wrs8(var + 0x10, 1);
+    wrsd(var + 8, 5.0);
+    wrs32(vnode, var);
+    wrs32(vnode + 4, 0);
+    wrs32(locals + 0xc, vnode);
+
+    uint32_t script = fixture_alloc(0x60);
+    uint32_t avstr_params = fixture_alloc(24), getav_params = fixture_alloc(12);
+    wrs32(avstr_params + 4, 1);
+    wrs32(avstr_params + 16, 1);
+    wrs32(avstr_params + 20, 1);
+    wrs32(getav_params + 4, 5);
+
+    uint32_t data_a = fixture_alloc(64), data_b = fixture_alloc(64), data_c = fixture_alloc(16),
+             data_d = fixture_alloc(64);
+    uint32_t out0 = fixture_alloc(512), out1 = fixture_alloc(512), offp = fixture_alloc(4);
+    uint32_t sp = fixture_alloc(0x100);
+    uint32_t outs[2] = {out0, out1};
+
+    // a) Whole-list 0xFFFF call to ActorValueToStringC iS, with iS = 5, 32, 45.
+    uint8_t *d = gp(data_a);
+    memset(d, 0, 64);
+    d[0] = 0xff;
+    d[1] = 0xff;
+    d[2] = 1;
+    assert(wl_put_var_expr(d, 3, var_id) == 11);
+    uint32_t base_high = fme_str_count();
+    for (int rep = 0; rep < 64; rep++) {
+        for (int k = 1; k < 4; k++) {
+            int code = avs[k].code;
+            wrsd(var + 8, (double)code);
+            wrs32(offp, 0);
+            wl_calls = 0;
+            wl_n = -1;
+            CPU cpu;
+            wl_setup_cpu(&cpu, sp, avstr_params, data_a, offp, script, locals, outs, 2);
+            assert(fme_parse_params(&cpu) == 1 && cpu.eax == 1);
+            assert(rds32(offp) == 11);
+            assert(wl_calls == 1 && wl_n == 1 && wl_arg_bytes == 9);
+            assert(wl_parsed[0].type == 1 && wl_parsed[0].u == (uint32_t)code);
+            FMECall hc = {0};
+            hc.opcode = STR_TEST_OP_AVSTRING;
+            double r = 0;
+            assert(avstr(&hc, &r) == 1);
+            const char *txt = fme_str_get((uint32_t)r);
+            assert(txt && strcmp(txt, "Aggression") != 0 && !strcmp(txt, avs[k].name));
+            fme_str_free((uint32_t)r);
+            assert(string_test_live_count() == 0);
+        }
+    }
+    assert(fme_str_count() <= base_high + 1);
+
+    // b) Whole-list 0xFFFF 2-arg call: both parse cleanly and the offset reaches the exact end.
+    d = gp(data_b);
+    memset(d, 0, 64);
+    d[4] = 0xff;
+    d[5] = 0xff;
+    d[6] = 2;
+    assert(wl_put_var_expr(d, 7, var_id) == 15);
+    assert(wl_put_int_expr(d, 15, 17) == 20);
+    wrsd(var + 8, 32.0);
+    wrs32(offp, 4);
+    wl_calls = 0;
+    wl_n = -1;
+    CPU cpu;
+    wl_setup_cpu(&cpu, sp, avstr_params, data_b, offp, script, locals, outs, 2);
+    assert(fme_parse_params(&cpu) == 1 && cpu.eax == 1);
+    assert(rds32(offp) == 20);
+    assert(wl_calls == 1 && wl_n == 2 && wl_arg_bytes == 18);
+    assert(wl_parsed[0].type == 1 && wl_parsed[0].u == 32);
+    assert(wl_parsed[1].type == 1 && wl_parsed[1].u == 17);
+    int16_t ex_n = 0;
+    memcpy(&ex_n, wl_ex_raw, 2);
+    assert(ex_n == 2 && wl_ex_raw[2] == 'z' && wl_ex_raw[11] == 'z');
+    assert(rds32(out0) == 32 && rds32(out1) == 17);
+
+    // c) Whole-list 0xFFFF 0-arg call (FF FF 00): offset advances by 3 and returns 1.
+    d = gp(data_c);
+    memset(d, 0, 16);
+    d[0] = 0xff;
+    d[1] = 0xff;
+    d[2] = 0;
+    wrs32(offp, 0);
+    wl_calls = 0;
+    wl_setup_cpu(&cpu, sp, avstr_params, data_c, offp, script, locals, outs, 0);
+    assert(fme_parse_params(&cpu) == 1 && cpu.eax == 1);
+    assert(rds32(offp) == 3 && wl_calls == 0);
+
+    // d) Whole-list 0xFFFF ActorValue (t == 5) call: emits n=1 + 2-byte int16 actor value code.
+    d = gp(data_d);
+    memset(d, 0, 64);
+    d[0] = 0xff;
+    d[1] = 0xff;
+    d[2] = 1;
+    assert(wl_put_var_expr(d, 3, var_id) == 11);
+    for (int code = 5; code <= 45; code++) {
+        wrsd(var + 8, (double)code);
+        wrs32(offp, 0);
+        wl_calls = 0;
+        wl_n = -1;
+        wl_arg_bytes = 0;
+        memset(wl_ex_raw, 0, sizeof wl_ex_raw);
+        wl_setup_cpu(&cpu, sp, getav_params, data_d, offp, script, locals, outs, 1);
+        assert(fme_parse_params(&cpu) == 1 && cpu.eax == 1);
+        assert(rds32(offp) == 11);
+        assert(wl_calls == 1 && wl_n == 1 && wl_arg_bytes == 2);
+        memcpy(&ex_n, wl_ex_raw, 2);
+        int16_t ex_av = 0;
+        memcpy(&ex_av, wl_ex_raw + 2, 2);
+        assert(ex_n == 1 && ex_av == code);
+        assert(wl_parsed[0].type == 5 && wl_parsed[0].u == (uint32_t)code);
+        assert(rds32(out0) == (uint32_t)code);
+    }
+
+    for (int k = 0; k < 4; k++)
+        wrs32(0x011d61c8u + 4u * (uint32_t)avs[k].code, saved_av[k]);
+    fme_str_clear_all();
+    heap = saved_heap;
+    fme_test_set_api(NULL);
+    fx = saved_fx;
+}
+
 static void test_vnv_expr_compile_precedence(void) {
     uint32_t saved_heap = heap;
     uint32_t lb = fixture_alloc(0x420), sb = fixture_alloc(0x100);
@@ -8855,5 +9146,6 @@ void test_vnv_handlers(void) {
     test_vnv_phase4_engine_gameplay();
     test_vnv_string_ownership();
     test_vnv_expr_compile_precedence();
+    test_vnv_whole_list_expr_args();
     fx = old;
 }

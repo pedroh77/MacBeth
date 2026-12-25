@@ -60,6 +60,11 @@ class CaravanVerifierTest(unittest.TestCase):
         self.assertIn('caps 18->0', out)
         self.assertIn('Ringo 14->32', out)
         self.assertIn('growth 50', out)
+        partial = self.verify(make_log(cvb=(1083, 13, 14, 1),
+                                       cvs=(0, 5, 22, 1),
+                                       cvr=(0, 5, 22, 1)))
+        self.assertIn('caps 13->5', partial)
+        self.assertIn('Ringo 14->22', partial)
         out = self.verify(make_log(), save_text(1000, 10), save_text(1050, 12))
         self.assertIn('growth 50', out)
 
@@ -78,6 +83,15 @@ class CaravanVerifierTest(unittest.TestCase):
             self.verify(make_log(cvs=(0, 0, 30, 1)))
         with self.assertRaises(SystemExit):
             self.verify(make_log(cvb=(1083, 0, 14, 1)))
+        # Zero transfer (caps unchanged) is not a settlement.
+        with self.assertRaises(SystemExit):
+            self.verify(make_log(cvs=(0, 18, 14, 1), cvr=(0, 18, 14, 1)))
+        # Ringo must gain exactly the caps the player lost, including partial antes.
+        with self.assertRaises(SystemExit):
+            self.verify(make_log(cvb=(1083, 13, 14, 1),
+                                 cvs=(0, 5, 23, 1), cvr=(0, 5, 23, 1)))
+        with self.assertRaises(SystemExit):
+            self.verify(make_log(cvs=(0, 0, 31, 1)))
 
     def test_stale_or_incomplete_reload(self):
         cases = [

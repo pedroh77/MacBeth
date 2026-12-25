@@ -1,10 +1,72 @@
 # Viva New Vegas compatibility audit
 
-For current clean-install and runtime coverage, see [Phase 6A](#phase-6a),
+For current clean-install and runtime coverage, see [Phase 6B](#phase-6b),
+[Phase 6A](#phase-6a),
 [Phase 5B](#phase-5b) and
 [VNV-PHASE5B-INSTALLATION-AUDIT.md](VNV-PHASE5B-INSTALLATION-AUDIT.md).
 For Phase 5A rendering coverage, see [Phase 5A](#phase-5a).
 Earlier sections record the behavior of the builds tested at the time.
+
+<a id="phase-6b"></a>
+## Phase 6B — `0xFFFF` whole-list argument encoding, live VUI+ `StatsMenu`, and regressions, 2026-12-24
+
+MacBeth pins `upstream/fme` `beaf2c9` (building on Phase 6A `0040bf4` / `798e315`).
+No real installation, profile, save, INI or download was touched. All live runs used the rebuilt
+disposable `build/vnv6a/fixed/Fallout New Vegas.app`.
+
+### `0xFFFF` whole-list xNVSE argument encoding fix
+
+* **Root cause:** `fme_parse_params()`, `expand_args()` and `extract_args()` only handled
+  per-argument `0xFFFF` expression markers, not the xNVSE/compiler-override whole-list encoding
+  (`[0xFF 0xFF] [u8 count] [u16 expr_len][expr_bytes]...`) emitted by scripts such as
+  `VUIplusScript` (`begin _MenuMode 1003`).
+* **Fix:**
+  * `upstream/fme/fme_expr.c` (`expand_args()`, `fme_parse_params()`): detects `raw_n == 0xFFFF`,
+    reads `u8` count (with 0-arg fast path advancing `*offp` by 3), evaluates each length-prefixed
+    expression via `eval_at()`, and rewrites into the engine's plain parameter format.
+  * `upstream/fme/fme.c` (`extract_args()`): handles `whole_expr` argument counts and post-parse
+    full-precision float / `0x2d` script-variable recovery.
+  * `tests/fme_vnv_test.c`: adds `test_vnv_whole_list_expr_args()` covering `ActorValueToStringC iS`
+    (`Strength`/`Barter`/`Unarmed`, not `Aggression`) with bounded string high-water, 2-arg
+    offsets, 0-arg offsets, and ActorValue type-5 (`GetAV iS`) emission.
+
+### Live evidence on rebuilt `build/vnv6a/fixed`
+
+* **VUI+ `StatsMenu` (`build/vnv6a/logs/vui-stats-6b.log`, `RC=0`):** with
+  `GetActiveMenuMode == 1003` and `GetQuestRunning 24000900 == 1`, `StatsMenu` traits updated with
+  real player values: `Strength\user1 = "5"`, `Luck\user1 = "5"`, `Barter\user1 = "15"`.
+  `VNV6AVUIAfter.fme` stayed compact: `72,608` bytes, `S=63`, `distinct=58`, `Aggression=0`,
+  `A=805`, `X=0`.
+* **Post-6B regressions (4/4 passed):**
+  * Base: `phase6b-base-exercise.log` (`verify`), `phase6b-base-roundtrip.log` (`verify-roundtrip`).
+  * Extended: `phase6b-ext-exercise.log` (`verify`), `phase6b-ext-roundtrip.log` (`verify-roundtrip`).
+* **Caravan replay update (`build/vnv6a/logs/caravan-live3.log`, `RC=0`):** updated
+  `tests/vnv_gameplay.py` and `tests/vnv_caravan_test.py` to step explicitly through Bet
+  (`CBM_AutoMatchButton = 1`, `CBM_AcceptButton = 1`), Deck Builder (`CDM_PlayButton = 1`), and
+  generalize `verify_caravan()` to exact positive cap conservation. In `caravan-live3`,
+  `CVBOARD visible=0` because the deck builder had not reached 30 cards yet, so
+  `CGM_ForfeitGameButton` closed the deck builder without a cap transfer (`13 -> 13`). Completing
+  the 30-card deck-builder automation remains open.
+
+### Deterministic suites and audit
+
+* `python3 tests/fme_compat_bridge_test.py` — PASS (both `WITH_FME` and no-FME builds;
+  `[string ownership]` `live=0 high-water=2` across 8/32/128/1024 iterations).
+* `python3 tests/vnv_caravan_test.py` — PASS (7/7).
+* `emit_hooks_test.py`, `modlist_io_test.py`, `vnv_particle_trace_test.py`,
+  `tickfix_discover_test.py` (expected `Fallout3.exe` skip), `heap_diagnostics_test.py` — PASS.
+* `python3 tools/build.py host-check --game fnv` — PASS (71/71).
+* `uv run tools/vnv_audit.py --check-render` — PASS (153/153 sources; Base 276/276, Extended
+  292/292 loose shaders).
+* `git diff --check` and `git -C upstream/fme diff --check` — clean.
+
+### Next steps (Phase 6C)
+
+1. Finish Caravan 30-card deck-builder automation so `CDG_MainRect/visible = 1` and
+   `verify-caravan` passes live on Extended.
+2. Automate VCG01/VCG02, crafting, and ISControl scenarios and repeat shared checks on Base.
+3. Establish a disposable TTW regression fixture and continue Category F/C parity (Climate Control
+   scheduling, Better Caravan, Viewmodel Shading Fix, B42 Optics secondary cameras).
 
 <a id="phase-6a"></a>
 ## Phase 6A — FME string ownership fix, live VUI+ growth A/B, and regression matrix, 2026-12-24
