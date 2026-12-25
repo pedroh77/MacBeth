@@ -8781,6 +8781,93 @@ static uint32_t phase6c_climate_this(uint32_t addr, uint32_t obj, int count, con
     return 0;
 }
 
+static uint32_t phase6c_attach_weap1, phase6c_attach_weap2;
+static uint32_t phase6c_attach_model1, phase6c_attach_stat_model1, phase6c_attach_stat_model2;
+static uint32_t phase6c_attach_stat1, phase6c_attach_stat2;
+static uint32_t phase6c_attach_third_root1, phase6c_attach_stat_root1, phase6c_attach_stat_root2;
+static uint32_t phase6c_attach_vt, phase6c_attach_loader;
+static uint32_t phase6c_attach_td_form, phase6c_attach_td_model;
+static uint32_t phase6c_attach_load_calls, phase6c_attach_bad_skip;
+static uint32_t phase6c_attach_ctor_calls, phase6c_attach_dtor_calls, phase6c_attach_clone_calls;
+static uint32_t phase6c_attach_clones[16];
+static int phase6c_attach_nclones;
+static uint32_t phase6c_attach_roots[16], phase6c_attach_children[16];
+static int phase6c_attach_nattached;
+
+static uint32_t phase6c_attach_call(uint32_t fn, int nargs, const uint32_t *args) {
+    assert(fn == 0x00ec43fbu && nargs == 5 && args);
+    assert(args[2] == phase6c_attach_td_form && args[3] == phase6c_attach_td_model);
+    uint32_t f = args[0];
+    if (f == phase6c_attach_weap1) return phase6c_attach_model1;
+    if (f == phase6c_attach_weap2) return 0;
+    if (f == phase6c_attach_stat1) return phase6c_attach_stat_model1;
+    if (f == phase6c_attach_stat2) return phase6c_attach_stat_model2;
+    assert(0);
+    return 0;
+}
+
+static uint32_t phase6c_attach_model_node(void) {
+    uint32_t model = fixture_alloc(0x40);
+    wrs32(model, phase6c_attach_vt);
+    uint32_t name = fixture_alloc(16);
+    strcpy(gp(name), "LensN");
+    wrs32(model + 8u, name);
+    return model;
+}
+
+static uint32_t phase6c_attach_this(uint32_t fn, uint32_t obj, int nargs, const uint32_t *args) {
+    switch (fn) {
+    case 0x447080u: {
+        assert(obj == phase6c_attach_loader && nargs == 6 && args);
+        phase6c_attach_load_calls++;
+        if (args[5] != 0) phase6c_attach_bad_skip++;
+        const char *path = (const char *)gp(args[0]);
+        assert(path);
+        if (!strcmp(path, "Weapons\\Weap1Third.nif")) return phase6c_attach_third_root1;
+        if (!strcmp(path, "Weapons\\Stat1.nif")) return phase6c_attach_stat_root1;
+        if (!strcmp(path, "Weapons\\Stat2.nif")) return phase6c_attach_stat_root2;
+        if (!strcmp(path, "B42\\Optics\\LensN.nif")) return phase6c_attach_model_node();
+        assert(0);
+        return 0;
+    }
+    case 0x004AD050u:
+        assert(nargs == 1 && args && args[0] == 0x3F800000u);
+        phase6c_attach_ctor_calls++;
+        return 0;
+    case 0x00A5D2C0u: {
+        assert(nargs == 1 && args);
+        phase6c_attach_clone_calls++;
+        uint32_t copy = fixture_alloc(0x40);
+        memcpy(gp(copy), gp(obj), 0x40);
+        wrs32(copy + 0x18u, 0);
+        assert(phase6c_attach_nclones < 16);
+        phase6c_attach_clones[phase6c_attach_nclones++] = copy;
+        return copy;
+    }
+    case 0x004AD270u:
+        assert(nargs == 0);
+        phase6c_attach_dtor_calls++;
+        return 0;
+    case 0x00A5000Cu:
+        assert(nargs == 0);
+        return obj;
+    case 0x00A500DCu:
+        assert(nargs == 2 && args && args[1] == 1u);
+        assert(phase6c_attach_nattached < 16);
+        phase6c_attach_roots[phase6c_attach_nattached] = obj;
+        phase6c_attach_children[phase6c_attach_nattached] = args[0];
+        phase6c_attach_nattached++;
+        wrs32(args[0] + 0x18u, obj);
+        return 1;
+    case 0x00A500A4u:
+        assert(nargs == 2 && args);
+        return 0;
+    default:
+        assert(0);
+        return 0;
+    }
+}
+
 static void test_vnv_phase6c_native_providers(void) {
     extern double fme_plugin_version(const char *);
     extern const char *fme_optional_signature(const char *);
@@ -8853,6 +8940,109 @@ static void test_vnv_phase6c_native_providers(void) {
     fme_climate_control_interior(sky);
     assert(phase6c_climate_calls == 1 && phase6c_climate_sky == sky && phase6c_climate_count == 0);
     fx = saved_fx;
+
+    // AttachModel: for TESObjectWEAP attach to the 3rd-person model and to every
+    // 1st-person TESObjectSTAT root at +0x250, cloning the loaded model for each root.
+    {
+        uint32_t saved_loader = rds32(0x11c3b3c);
+        uint32_t saved_player = rds32(FNV_PLAYER_PTR);
+        static FMEInterface attach_api;
+        memset(&attach_api, 0, sizeof attach_api);
+        attach_api.call = phase6c_attach_call;
+        attach_api.call_this = phase6c_attach_this;
+        attach_api.extract_args = fixture_args;
+        fx = &attach_api;
+        fme_test_set_api(&attach_api);
+        wrs32(FNV_PLAYER_PTR, 0);
+
+        memcpy(gp(0x01200000u), ".?AVTESForm@@", sizeof ".?AVTESForm@@");
+        memcpy(gp(0x01200100u), ".?AVTESModel@@", sizeof ".?AVTESModel@@");
+        phase6c_attach_td_form = 0x01200000u - 8u;
+        phase6c_attach_td_model = 0x01200100u - 8u;
+
+        uint32_t third_path = fixture_alloc(32), stat1_path = fixture_alloc(32), stat2_path = fixture_alloc(32);
+        strcpy(gp(third_path), "Weapons\\Weap1Third.nif");
+        strcpy(gp(stat1_path), "Weapons\\Stat1.nif");
+        strcpy(gp(stat2_path), "Weapons\\Stat2.nif");
+        phase6c_attach_loader = fixture_alloc(0x20);
+        wrs32(0x11c3b3c, phase6c_attach_loader);
+
+        phase6c_attach_vt = fixture_alloc(0x100);
+        wrs32(phase6c_attach_vt + 0x0cu, 0x00A5000Cu);
+        wrs32(phase6c_attach_vt + 0xa4u, 0x00A500A4u);
+        wrs32(phase6c_attach_vt + 0xdcu, 0x00A500DCu);
+        phase6c_attach_third_root1 = fixture_alloc(0x120);
+        phase6c_attach_stat_root1 = fixture_alloc(0x120);
+        phase6c_attach_stat_root2 = fixture_alloc(0x120);
+        wrs32(phase6c_attach_third_root1, phase6c_attach_vt);
+        wrs32(phase6c_attach_stat_root1, phase6c_attach_vt);
+        wrs32(phase6c_attach_stat_root2, phase6c_attach_vt);
+
+        phase6c_attach_weap1 = fixture_alloc(0x280);
+        phase6c_attach_weap2 = fixture_alloc(0x280);
+        wrs8(phase6c_attach_weap1 + 4u, 40);
+        wrs8(phase6c_attach_weap2 + 4u, 40);
+        phase6c_attach_stat1 = fixture_alloc(0x10);
+        phase6c_attach_stat2 = fixture_alloc(0x10);
+        wrs8(phase6c_attach_stat1 + 4u, 0x20);
+        wrs8(phase6c_attach_stat2 + 4u, 0x20);
+        wrs32(phase6c_attach_weap1 + 0x250u, phase6c_attach_stat1);
+        wrs32(phase6c_attach_weap2 + 0x250u, phase6c_attach_stat2);
+        phase6c_attach_model1 = fixture_alloc(8);
+        phase6c_attach_stat_model1 = fixture_alloc(8);
+        phase6c_attach_stat_model2 = fixture_alloc(8);
+        wrs32(phase6c_attach_model1 + 4u, third_path);
+        wrs32(phase6c_attach_stat_model1 + 4u, stat1_path);
+        wrs32(phase6c_attach_stat_model2 + 4u, stat2_path);
+
+        phase6c_attach_load_calls = phase6c_attach_bad_skip = 0;
+        phase6c_attach_ctor_calls = phase6c_attach_dtor_calls = phase6c_attach_clone_calls = 0;
+        phase6c_attach_nclones = phase6c_attach_nattached = 0;
+        memset(args_fixture, 0, sizeof args_fixture);
+        args_fixture[0].type = FME_PARAM_OBJECT_REF;
+        args_fixture[0].u = phase6c_attach_weap1;
+        args_fixture[1].type = FME_PARAM_INT;
+        args_fixture[1].u = 1;
+        args_fixture[2].type = FME_PARAM_STRING;
+        strcpy(args_fixture[2].s, "B42\\Optics\\LensN.nif");
+        for (int i = 3; i < 22; i++) args_fixture[i].type = FME_PARAM_ABSENT;
+        FMECall attach_call = {0};
+        double attach_r = 0;
+        assert(c_attach_model(&attach_call, &attach_r) == 1);
+        assert(attach_r == 1);
+        assert(phase6c_attach_load_calls == 3 && phase6c_attach_bad_skip == 0);
+        assert(phase6c_attach_nattached == 2 && phase6c_attach_nclones == 2);
+        assert(phase6c_attach_ctor_calls == 2 && phase6c_attach_dtor_calls == 2 &&
+               phase6c_attach_clone_calls == 2);
+        uint32_t child_third = 0, child_stat1 = 0;
+        for (int i = 0; i < phase6c_attach_nattached; i++) {
+            if (phase6c_attach_roots[i] == phase6c_attach_third_root1)
+                child_third = phase6c_attach_children[i];
+            if (phase6c_attach_roots[i] == phase6c_attach_stat_root1)
+                child_stat1 = phase6c_attach_children[i];
+        }
+        assert(child_third && child_stat1 && child_third != child_stat1);
+        assert(rds32(child_third + 0x18u) == phase6c_attach_third_root1);
+        assert(rds32(child_stat1 + 0x18u) == phase6c_attach_stat_root1);
+
+        args_fixture[0].u = phase6c_attach_weap2;
+        attach_r = 0;
+        assert(c_attach_model(&attach_call, &attach_r) == 1);
+        assert(attach_r == 1);
+        assert(phase6c_attach_load_calls == 5 && phase6c_attach_bad_skip == 0);
+        assert(phase6c_attach_nattached == 3 && phase6c_attach_nclones == 3);
+        assert(phase6c_attach_ctor_calls == 3 && phase6c_attach_dtor_calls == 3 &&
+               phase6c_attach_clone_calls == 3);
+        uint32_t root2 = phase6c_attach_roots[2], child2 = phase6c_attach_children[2];
+        assert(root2 == phase6c_attach_stat_root2);
+        assert(child2 && child2 != child_third && child2 != child_stat1);
+        assert(rds32(child2 + 0x18u) == phase6c_attach_stat_root2);
+
+        wrs32(0x11c3b3c, saved_loader);
+        wrs32(FNV_PLAYER_PTR, saved_player);
+        fme_test_set_api(NULL);
+        fx = saved_fx;
+    }
 
     // Extra camera commands are registered natively and have no optional stub signature.
     assert(fme_plugin_has("AttachExtraCamera") && fme_plugin_has("ProjectExtraCamera"));
