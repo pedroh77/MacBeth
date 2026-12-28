@@ -19,11 +19,21 @@ int host_import_count;
 extern const ShimTable d3d9_shims;
 
 static int native_pacing, pacing_changes;
+static int pacing_target_fps, pacing_track_gpu;
 int fnv_pp_claim_cpu_cap(void) { return !fnv_display_vsync() && fnv_display_max_fps() > 0; }
-void fnv_pp_set_native_pacing(int enabled) {
-    native_pacing = enabled;
+void fnv_pp_set_pacing_state(int native_enabled, int target_fps, int track_gpu) {
+    native_pacing = native_enabled;
+    pacing_target_fps = target_fps;
+    pacing_track_gpu = track_gpu;
     pacing_changes++;
 }
+void fnv_pp_set_native_pacing(int enabled) {
+    native_pacing = enabled;
+    pacing_target_fps = 0;
+    pacing_track_gpu = 0;
+    pacing_changes++;
+}
+uint32_t fnv_pp_take_gpu_us(void) { return 0; }
 
 void rt_trap(CPU *c, int kind, uint32_t address) {
     (void)c;
@@ -238,8 +248,9 @@ int main(void) {
         const char *pacing = getenv("FNV_FRAME_PACING");
         int is_native = pacing && !strcmp(pacing, "native");
         int is_cpu = pacing && !strcmp(pacing, "cpu");
-        int enabled = (is_native || is_cpu) && dlsym(lib, "mtld3d_set_max_fps") != NULL;
-        int init_native = is_native && enabled;
+        int is_adaptive = pacing && !strcmp(pacing, "adaptive");
+        int enabled = (is_native || is_cpu || is_adaptive) && dlsym(lib, "mtld3d_set_max_fps") != NULL;
+        int init_native = (is_native || is_adaptive) && enabled;
         dlclose(lib);
         const char *cfg = getenv("MTLD3D_CONFIG");
         const char *latency = getenv("FNV_FRAME_LATENCY");
@@ -253,7 +264,7 @@ int main(void) {
             else
                 CHECK(!cfg || !strstr(cfg, "present.maxFrameLatency"), "explicit non-numeric FNV_FRAME_LATENCY suppresses auto 2");
         } else if (init_native) {
-            CHECK(cfg && strstr(cfg, "present.maxFrameLatency=2"), "native mode defaults maxFrameLatency=2");
+            CHECK(cfg && strstr(cfg, "present.maxFrameLatency=2"), "native/adaptive mode defaults maxFrameLatency=2");
         } else {
             CHECK(!cfg || !strstr(cfg, "present.maxFrameLatency"), "default/cpu/unsupported mode leaves maxFrameLatency auto");
         }
@@ -261,17 +272,30 @@ int main(void) {
         CHECK(native_pacing == init_native && pacing_changes == init_native, "initial limiter");
         if (enabled && init_native) {
             CHECK(call_com(dev, 17, a_pres, 4) == 0 && pacing_changes == 1, "unchanged cap is cached");
+            if (is_adaptive) {
+                CHECK(pacing_target_fps > 0 && pacing_track_gpu == 1,
+                      "adaptive initial state enables GPU cost tracking");
+            }
             CHECK(d3d9_mtld3d_toggle_pacing(1) && native_pacing, "toggle waits for Present");
             uint32_t sc_out = gmalloc(4);
             CHECK(call_com(dev, 14, (uint32_t[]){0, sc_out}, 2) == 0, "GetSwapChain");
             uint32_t sc = G32(sc_out);
             CHECK(sc && call_com(sc, 3, (uint32_t[5]){0}, 5) == 0, "swap chain Present");
             CHECK(!native_pacing && pacing_changes == 2, "swap chain restored CPU cap via device");
+            if (is_adaptive) {
+                CHECK(pacing_target_fps == 0 && pacing_track_gpu == 0,
+                      "CPU toggle disables adaptive GPU cost tracking");
+            }
             call_com(sc, 2, NULL, 0);
             gfree(sc_out);
             CHECK(d3d9_mtld3d_toggle_pacing(1) && call_com(dev, 17, a_pres, 4) == 0 &&
                   native_pacing && pacing_changes == 3, "device restored native cap");
-            printf("PASS native -> CPU -> native pacing\n");
+            if (is_adaptive) {
+                CHECK(pacing_target_fps > 0 && pacing_track_gpu == 1,
+                      "toggle restores adaptive pacing and GPU cost tracking");
+            }
+            printf("PASS %s -> CPU -> %s pacing\n",
+                   is_adaptive ? "adaptive" : "native", is_adaptive ? "adaptive" : "native");
         } else if (enabled && is_cpu) {
             CHECK(call_com(dev, 17, a_pres, 4) == 0 && pacing_changes == 0, "unchanged CPU cap is cached");
             CHECK(d3d9_mtld3d_toggle_pacing(1), "toggle requests native");
@@ -287,6 +311,10 @@ int main(void) {
             gfree(sc_out);
             printf("PASS cpu -> native -> cpu pacing\n");
         }
+        d3d9_mtld3d_on_refresh_change(120);
+        CHECK(call_com(dev, 17, a_pres, 4) == 0, "Present after refresh change to 120 succeeds without blocking");
+        d3d9_mtld3d_on_refresh_change(60);
+        CHECK(call_com(dev, 17, a_pres, 4) == 0, "Present after refresh change to 60 succeeds without blocking");
 
         // 8. D3DXLoadSurfaceFromSurface: GPU render-target readback + DXT compression (issue #8).
         //    Oblivion's FaceGen skin texture is rendered into an A8R8G8B8 render target and then

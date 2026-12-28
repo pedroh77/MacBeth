@@ -39,6 +39,11 @@ int fnv_graphics_upscaler(void) { return 0; }
 int fnv_graphics_sharpness(void) { return 1; }
 // The mock dylib lacks the optional FPS API. It must never take over CPU pacing.
 void fnv_pp_set_native_pacing(int enabled) { (void)enabled; abort(); }
+void fnv_pp_set_pacing_state(int native_enabled, int target_fps, int track_gpu) {
+    (void)native_enabled; (void)target_fps; (void)track_gpu;
+    abort();
+}
+uint32_t fnv_pp_take_gpu_us(void) { abort(); }
 int fnv_mtld3d_present_hook(uint32_t phase, void *d, void *q, void *cb, void *l, void *dr, void *st,
                             uint64_t seq, void *ud) {
     (void)phase; (void)d; (void)q; (void)cb; (void)l; (void)dr; (void)st; (void)seq; (void)ud;

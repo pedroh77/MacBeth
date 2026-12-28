@@ -6,6 +6,7 @@
 int d3d9_mtld3d_active(void);
 // Returns whether the experiment owns Shift+F8. Queue a mode change only on key down.
 int d3d9_mtld3d_toggle_pacing(int toggle);
+void d3d9_mtld3d_on_refresh_change(int hz);
 
 // Scene depth capture for host post-processing (ReShade DEPTH). Optional: older
 // libmtld3d.dylib builds without the exports make both calls no-ops (NULL).

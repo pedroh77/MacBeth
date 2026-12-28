@@ -5,6 +5,8 @@ void fnv_post_process_prepare(void);
 int fnv_pp_claim_cpu_cap(void);
 void fnv_pp_wait(void);
 void fnv_pp_set_native_pacing(int enabled);
+void fnv_pp_set_pacing_state(int native_enabled, int target_fps, int track_gpu);
+uint32_t fnv_pp_take_gpu_us(void);
 
 // Optional C present hook registered with mtld3d_set_present_hook.
 // Phase 0 (pre-commit):

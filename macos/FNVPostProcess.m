@@ -9,6 +9,7 @@
 #import <MetalFX/MetalFX.h>
 #import <QuartzCore/CAMetalLayer.h>
 #include <mach/mach_time.h>
+#include <math.h>
 #include <os/lock.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -17,6 +18,7 @@
 #include <time.h>
 #include "FNVFrameGPUTrace.h"
 #include "FNVFramePolicy.h"
+#include "FNVFramePacing.h"
 #include "FNVAppleFG.h"
 #include "FNVDisplay.h"
 #include "FNVLSFG.h"
@@ -278,9 +280,22 @@ static void pp_pace_cpu(int target_fps) {
 static int pp_cpu_cap;
 static int pp_refresh_cadence;
 static atomic_bool pp_native_pacing;
+static atomic_int pp_override_target_fps;
+static atomic_bool pp_track_gpu;
+static atomic_uint pp_last_gpu_us;
+
+void fnv_pp_set_pacing_state(int native_enabled, int target_fps, int track_gpu) {
+    atomic_store(&pp_native_pacing, native_enabled != 0);
+    atomic_store(&pp_override_target_fps, target_fps);
+    atomic_store(&pp_track_gpu, track_gpu != 0);
+}
 
 void fnv_pp_set_native_pacing(int enabled) {
-    atomic_store(&pp_native_pacing, enabled != 0);
+    fnv_pp_set_pacing_state(enabled, 0, 0);
+}
+
+uint32_t fnv_pp_take_gpu_us(void) {
+    return atomic_exchange(&pp_last_gpu_us, 0u);
 }
 
 int fnv_pp_claim_cpu_cap(void) {
@@ -1062,21 +1077,26 @@ static int pp_present(
 
         // mtld3d always keeps layer.displaySyncEnabled = NO and paces via
         // presentDrawable:afterMinimumDuration: + returning paced (2 or 4).
-        int vsync_on = fnv_display_vsync ? fnv_display_vsync() : (getenv("FNV_NOVSYNC") ? 0 : 1);
-        int max_fps = fnv_display_max_fps ? fnv_display_max_fps() : (getenv("FNV_NOVSYNC") ? 0 : 60);
-        int ref_hz = fnv_display_refresh(); if (ref_hz <= 0) ref_hz = 60;
-        double vsync_dur = (vsync_on && ref_hz > 0) ? (1.0 / (double)ref_hz) : 0.0;
-        double cap_dur = (max_fps > 0) ? (1.0 / (double)max_fps) : 0.0;
-        double min_dur = (cap_dur > vsync_dur) ? cap_dur : vsync_dur;
-
-        // Match mtld3d's with_vsync_margin on a fixed-rate boundary. A generated
-        // series has its own shorter slots and needs the proportional safety margin.
-        double present_dur = min_dur;
-        if (ref_hz > 0 && min_dur > 0.002) {
-            int rate = (max_fps > 0 && (!vsync_on || max_fps < ref_hz)) ? max_fps : ref_hz;
-            if (rate > 0 && (ref_hz % rate == 0 || (lsfg_on && (2 * ref_hz) % rate == 0)))
-                present_dur -= lsfg_on ? fmin(0.0007, min_dur * 0.07) : 0.0005;
-        }
+        int native_on = atomic_load(&pp_native_pacing);
+        int override_fps = native_on ? atomic_load(&pp_override_target_fps) : 0;
+        int configured_max_fps = fnv_display_max_fps
+            ? fnv_display_max_fps() : (getenv("FNV_NOVSYNC") ? 0 : 60);
+        FNVPacingInput pin = {
+            .mode = native_on ? FNV_PACING_NATIVE : FNV_PACING_CPU,
+            .user_max_fps = (override_fps > 0) ? override_fps : configured_max_fps,
+            .refresh_hz = fnv_display_refresh(),
+            .vsync_on = fnv_display_vsync
+                ? fnv_display_vsync() : (getenv("FNV_NOVSYNC") ? 0 : 1),
+            .fg_mode = lsfg_mode_now,
+            .backend_cap_override = 0,
+            .backend_supports_api = native_on,
+            .adaptive_target_fps = 0,
+        };
+        FNVPacingPlan plan = fnv_pacing_resolve(&pin);
+        int max_fps = pin.user_max_fps;
+        int ref_hz = pin.refresh_hz > 0 ? pin.refresh_hz : 60;
+        double min_dur = plan.min_duration;
+        double present_dur = plan.present_duration;
 
         // VSync Off + an explicit FPS cap: hold the cadence on the CPU with a precise deadline
         // pacer and present immediately. presentDrawable:afterMinimumDuration: would snap the
@@ -1084,7 +1104,7 @@ static int pp_present(
         // NO, which is exactly the frame-rate cap that feels sluggish. VSync On and Frame
         // Generation keep the afterMinimumDuration: cadence below, margins intact.
         // In native pacing mode this hook owns the drawable, so mirror the backend duration.
-        int cpu_paced = (!vsync_on && max_fps > 0 && !lsfg_on && !atomic_load(&pp_native_pacing)) ? 1 : 0;
+        int cpu_paced = plan.pp_cpu_paced;
 
         // Draw ReShade Dear ImGui overlay (or fading startup banner) directly onto
         // drawable.texture right before presentDrawable:. Frame Gen is paused while
@@ -1115,7 +1135,7 @@ static int pp_present(
             pp_lsfg_last_ns = fnow;
 
             int lsfg_mode = lsfg_mode_now;
-            int fg_mult = (lsfg_mode == 4) ? 4 : 2;
+            int fg_mult = plan.fg_mult;
             const char *auto_fg = getenv("FNV_FG_AUTO");
             if (fg_mult == 4 && auto_fg && *auto_fg == '1')
                 fg_mult = fnv_auto_multiplier(&pp_multiplier, min_dur, pp_lsfg_ema_dt);
@@ -1300,6 +1320,15 @@ int fnv_mtld3d_present_hook(uint32_t phase, void *device, void *queue, void *cb,
                 (unsigned long long)seq, start, (pp_wait_end-pp_wait_begin)/1e6,
                 (start - pp_wait_end/1e9)*1000);
         pp_wait_begin = 0;
+    }
+    if (!phase && cb && atomic_load(&pp_track_gpu)) {
+        id<MTLCommandBuffer> tcb = (__bridge id<MTLCommandBuffer>)cb;
+        [tcb addCompletedHandler:^(id<MTLCommandBuffer> done) {
+            double gpu_start = done.GPUStartTime;
+            double gpu_end = done.GPUEndTime;
+            if (gpu_start > 0.0 && gpu_end > gpu_start)
+                atomic_store(&pp_last_gpu_us, (unsigned)llround((gpu_end - gpu_start) * 1e6));
+        }];
     }
     int rc = pp_present(phase, device, queue, cb, layer, drawable, source, seq, userdata);
     if (start) {

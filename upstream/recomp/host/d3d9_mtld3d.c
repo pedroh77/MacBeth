@@ -17,6 +17,7 @@
 #include "d3d9_mtld3d.h"
 #include "d3d9_backend.h"
 #include "FNVDisplay.h"
+#include "FNVFramePacing.h"
 #include "FNVFrameTrace.h"
 
 #define D3D_OK 0u
@@ -126,19 +127,35 @@ static int g_wait_at_guest_present;
 __attribute__((weak)) int fnv_pp_claim_cpu_cap(void) { return 0; }
 __attribute__((weak)) void fnv_pp_wait(void) {}
 extern void fnv_pp_set_native_pacing(int enabled) __attribute__((weak));
+extern void fnv_pp_set_pacing_state(int native_enabled, int target_fps, int track_gpu) __attribute__((weak));
+extern uint32_t fnv_pp_take_gpu_us(void) __attribute__((weak));
 typedef int32_t (*MtlD3DSetMaxFpsFn)(void *, uint32_t);
 static MtlD3DSetMaxFpsFn g_set_max_fps;
 static uint32_t g_pacing_fps;
-enum { PACING_DEFAULT, PACING_CPU, PACING_NATIVE };
 static int g_requested_pacing;
+static int g_experiment_native_mode = FNV_PACING_NATIVE;
+static int g_refresh_change_hz;
+static FNVAdaptivePacing g_adaptive;
+static uint64_t g_adapt_prev_wall_ns, g_adapt_prev_cpu_ns;
+static double g_adapt_last_cpu_ms, g_adapt_last_gpu_ms, g_adapt_last_wall_ms;
 
 // AppKit only queues a request. Calling the device here can deadlock with Reset.
 int d3d9_mtld3d_toggle_pacing(int toggle) {
     int mode = __atomic_load_n(&g_requested_pacing, __ATOMIC_ACQUIRE);
-    if (mode == PACING_DEFAULT) return 0;
-    if (toggle)
-        __atomic_store_n(&g_requested_pacing, mode == PACING_CPU ? PACING_NATIVE : PACING_CPU, __ATOMIC_RELEASE);
+    if (mode == FNV_PACING_DEFAULT) return 0;
+    if (toggle) {
+        for (;;) {
+            int next = mode == FNV_PACING_CPU ? g_experiment_native_mode : FNV_PACING_CPU;
+            if (__atomic_compare_exchange_n(&g_requested_pacing, &mode, next, 0,
+                                            __ATOMIC_RELEASE, __ATOMIC_ACQUIRE)) break;
+            if (mode == FNV_PACING_DEFAULT) return 0;
+        }
+    }
     return 1;
+}
+
+void d3d9_mtld3d_on_refresh_change(int hz) {
+    if (hz > 0) __atomic_store_n(&g_refresh_change_hz, hz, __ATOMIC_RELEASE);
 }
 static int g_scene_color_sent = -1;// last value pushed to g_host_set_scene_color_capture (-1 = unsent)
 static int g_scene_camera_capture_needed;
@@ -291,13 +308,16 @@ static int ensure_loaded(void) {
     }
     g_host_create9 = (Direct3DCreate9Fn)dlsym(g_dylib, "Direct3DCreate9");
     g_host_create9_ex = (Direct3DCreate9ExFn)dlsym(g_dylib, "Direct3DCreate9Ex");
-    const char *pacing = getenv("FNV_FRAME_PACING");
-    if (pacing && (!strcmp(pacing, "native") || !strcmp(pacing, "cpu"))) {
+    FNVPacingMode pacing = fnv_pacing_parse_mode(getenv("FNV_FRAME_PACING"));
+    if (pacing != FNV_PACING_DEFAULT) {
         g_set_max_fps = (MtlD3DSetMaxFpsFn)dlsym(g_dylib, "mtld3d_set_max_fps");
         if (g_pacing_fps && g_set_max_fps && fnv_pp_set_native_pacing) {
-            int mode = !strcmp(pacing, "native") ? PACING_NATIVE : PACING_CPU;
-            __atomic_store_n(&g_requested_pacing, mode, __ATOMIC_RELEASE);
-            if (mode == PACING_NATIVE) {
+            g_experiment_native_mode = (pacing == FNV_PACING_ADAPTIVE)
+                ? FNV_PACING_ADAPTIVE : FNV_PACING_NATIVE;
+            __atomic_store_n(&g_requested_pacing, pacing, __ATOMIC_RELEASE);
+            if (pacing == FNV_PACING_ADAPTIVE)
+                fnv_adaptive_reset(&g_adaptive, (int)g_pacing_fps, fnv_display_refresh());
+            if (pacing == FNV_PACING_NATIVE || pacing == FNV_PACING_ADAPTIVE) {
                 const char *latency = getenv("FNV_FRAME_LATENCY");
                 const char *cur = getenv("MTLD3D_CONFIG");
                 if ((!latency || !latency[0]) && !(cur && strstr(cur, "present.maxFrameLatency"))) {
@@ -491,6 +511,7 @@ typedef struct Wrap {
     uint32_t usage;                     // D3DUSAGE_* of a vertex/index buffer
     uint8_t usage_known;                // usage came from Create*; skip the lazy GetDesc
     uint8_t native_pacing;              // device only, preserved across Reset
+    uint32_t applied_fps;               // cap last applied to the device (preserved across Reset)
     LockRec *locks;                     // overflow array for 2nd..Nth active lock
     uint32_t nlocks, caplocks;
     LockRec inline_lock;                // 1st active lock: no malloc for the common case
@@ -1224,39 +1245,76 @@ static void M_Dev_ResetEx(CPU *c) { M_Dev_Reset_common(c, 1); }
 __attribute__((weak)) uint64_t fnv_frame_take_input(void) { return 0; }
 
 // Device methods may block, so hold neither the wrapper lock nor a presenter lock.
-static void apply_pacing(void *device, int mode) {
+static void apply_pacing(void *device, int mode, uint32_t target_fps, double cpu_ms,
+                         double gpu_ms, double ema_ms) {
+    int native = (mode == FNV_PACING_NATIVE || mode == FNV_PACING_ADAPTIVE);
+    uint32_t cap = native ? target_fps : 0;
     pthread_mutex_lock(&g_wrap_mu);
     uint32_t slot = ht_find(device);
-    int active = slot && g_wraps[slot - 1].native_pacing;
+    int active_native = slot && g_wraps[slot - 1].native_pacing;
+    uint32_t active_fps = slot ? g_wraps[slot - 1].applied_fps : 0;
+    if (!slot || (active_native == native && active_fps == cap)) {
+        pthread_mutex_unlock(&g_wrap_mu);
+        return;
+    }
     pthread_mutex_unlock(&g_wrap_mu);
-    int native = mode == PACING_NATIVE;
-    if (!slot || active == native) return;
+    if (!g_set_max_fps) return;
 
-    uint32_t cap = native ? g_pacing_fps : 0;
     int32_t hr = g_set_max_fps(device, cap);
     if (hr != 0) {
         fprintf(stderr, "[pacing] set_max_fps(%u) failed hr=%#x, keeping previous mode\n", cap, (uint32_t)hr);
-        __atomic_store_n(&g_requested_pacing, active ? PACING_NATIVE : PACING_CPU, __ATOMIC_RELEASE);
+        __atomic_store_n(&g_requested_pacing,
+                         active_native ? g_experiment_native_mode : FNV_PACING_CPU,
+                         __ATOMIC_RELEASE);
         return;
     }
     pthread_mutex_lock(&g_wrap_mu);
-    g_wraps[slot - 1].native_pacing = native;
+    slot = ht_find(device);
+    if (slot) {
+        g_wraps[slot - 1].native_pacing = (uint8_t)native;
+        g_wraps[slot - 1].applied_fps = cap;
+    }
     pthread_mutex_unlock(&g_wrap_mu);
-    fnv_pp_set_native_pacing(native);
-    fprintf(stderr, "[pacing] mode=%s fps=%u mtld3d_set_max_fps=%u\n",
-            native ? "native" : "cpu", g_pacing_fps, cap);
+    if (fnv_pp_set_pacing_state)
+        fnv_pp_set_pacing_state(native, (int)cap, mode == FNV_PACING_ADAPTIVE);
+    else if (fnv_pp_set_native_pacing)
+        fnv_pp_set_native_pacing(native);
+    const char *mode_name = mode == FNV_PACING_ADAPTIVE ? "adaptive"
+                          : (native ? "native" : "cpu");
+    if (mode == FNV_PACING_ADAPTIVE) {
+        fprintf(stderr, "[pacing] mode=%s fps=%u refresh=%d mtld3d_set_max_fps=%u cpu_ms=%.2f gpu_ms=%.2f ema_ms=%.2f\n",
+                mode_name, g_pacing_fps, fnv_display_refresh(), cap, cpu_ms, gpu_ms, ema_ms);
+    } else {
+        fprintf(stderr, "[pacing] mode=%s fps=%u refresh=%d mtld3d_set_max_fps=%u\n",
+                mode_name, g_pacing_fps, fnv_display_refresh(), cap);
+    }
 }
 
 static uint64_t before_present(void *host, int swap, uint32_t flags) {
+    int pending_hz = __atomic_exchange_n(&g_refresh_change_hz, 0, __ATOMIC_ACQ_REL);
     int mode = __atomic_load_n(&g_requested_pacing, __ATOMIC_ACQUIRE);
-    if (mode != PACING_DEFAULT && !(flags & 1u)) {
+    if (mode != FNV_PACING_DEFAULT && !(flags & 1u)) {
+        uint32_t target_fps = 0;
+        if (mode == FNV_PACING_NATIVE) {
+            target_fps = g_pacing_fps;
+        } else if (mode == FNV_PACING_ADAPTIVE) {
+            if (pending_hz > 0 || g_adaptive.tier_count == 0) {
+                fnv_adaptive_reset(&g_adaptive, (int)g_pacing_fps,
+                                   pending_hz > 0 ? pending_hz : fnv_display_refresh());
+                g_adapt_prev_wall_ns = 0;
+                g_adapt_prev_cpu_ns = 0;
+            }
+            target_fps = (uint32_t)fnv_adaptive_target(&g_adaptive);
+        }
         if (!swap) {
-            apply_pacing(host, mode);
+            apply_pacing(host, mode, target_fps, g_adapt_last_cpu_ms,
+                         g_adapt_last_gpu_ms, g_adaptive.ema_ms);
         } else {
             void *device = NULL;
             typedef int32_t (*GetDeviceFn)(void *, void **);
             if (((GetDeviceFn)host_vtbl(host)[8])(host, &device) == 0 && device) {
-                apply_pacing(device, mode);
+                apply_pacing(device, mode, target_fps, g_adapt_last_cpu_ms,
+                             g_adapt_last_gpu_ms, g_adaptive.ema_ms);
                 ((uint32_t (*)(void *))host_vtbl(device)[2])(device);
             }
         }
@@ -1283,6 +1341,21 @@ static void after_present_hooks(uint64_t start) {
                     (cpu-prev_cpu)/1e6, (end-start)/1e6);
         prev_end = end;
         prev_cpu = cpu;
+    }
+    if (__atomic_load_n(&g_requested_pacing, __ATOMIC_ACQUIRE) == FNV_PACING_ADAPTIVE) {
+        uint64_t wall_ns = trace_clock_ns(0);
+        uint64_t cpu_ns = trace_clock_ns(1);
+        double gpu_ms = fnv_pp_take_gpu_us ? (fnv_pp_take_gpu_us() / 1000.0) : 0.0;
+        if (g_adapt_prev_wall_ns && g_adapt_prev_cpu_ns) {
+            double cpu_ms = (double)(cpu_ns - g_adapt_prev_cpu_ns) / 1e6;
+            double wall_ms = (double)(wall_ns - g_adapt_prev_wall_ns) / 1e6;
+            fnv_adaptive_update(&g_adaptive, cpu_ms, gpu_ms, wall_ms);
+            g_adapt_last_cpu_ms = cpu_ms;
+            g_adapt_last_gpu_ms = gpu_ms;
+            g_adapt_last_wall_ms = wall_ms;
+        }
+        g_adapt_prev_wall_ns = wall_ns;
+        g_adapt_prev_cpu_ns = cpu_ns;
     }
     g_present_frames++;
     if (g_present_frames == 1 || g_present_frames == 60 || (g_present_frames % 300) == 0) {

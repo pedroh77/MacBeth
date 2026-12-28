@@ -149,6 +149,7 @@ extern void fnv_graphics_configure(int upscaler, int aa);
 extern void fnv_graphics_set_scene_fx(const FNVSceneFXConfig *cfg);
 extern void d3d9_mtld3d_sync_scene_hook(void) __attribute__((weak));
 extern int d3d9_mtld3d_toggle_pacing(int toggle) __attribute__((weak));
+extern void d3d9_mtld3d_on_refresh_change(int hz) __attribute__((weak));
 
 @interface FNVMetalView : NSView
 @end
@@ -1960,8 +1961,11 @@ static BOOL FNVNxmTargetsOtherGame(FNVNxmLink *link) {
 }
 
 - (void)windowDidChangeScreen:(NSNotification *)notification {
-    if (notification.object == self.window)
-        fnv_display_set_refresh((int)self.window.screen.maximumFramesPerSecond);
+    if (notification.object == self.window) {
+        int hz = (int)self.window.screen.maximumFramesPerSecond;
+        fnv_display_set_refresh(hz);
+        if (d3d9_mtld3d_on_refresh_change) d3d9_mtld3d_on_refresh_change(hz);
+    }
 }
 
 - (void)windowDidBecomeKey:(NSNotification *)notification {

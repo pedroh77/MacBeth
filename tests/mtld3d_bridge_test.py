@@ -40,6 +40,7 @@ with tempfile.TemporaryDirectory(prefix='fnv-mtld3d-bridge-') as temp:
         (None, {}),
         ('cpu', {}),
         ('native', {}),
+        ('adaptive', {}),
         ('native', {'FNV_FRAME_LATENCY': '1'}),
         ('native', {'FNV_FRAME_LATENCY': 'auto'}),
         ('native', {'MTLD3D_CONFIG': 'present.maxFrameLatency=3'}),
