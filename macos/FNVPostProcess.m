@@ -10,6 +10,7 @@
 #import <QuartzCore/CAMetalLayer.h>
 #include <mach/mach_time.h>
 #include <os/lock.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -276,6 +277,11 @@ static void pp_pace_cpu(int target_fps) {
 // when both rendering paths are paced here. A standalone hook retains its local timer.
 static int pp_cpu_cap;
 static int pp_refresh_cadence;
+static atomic_bool pp_native_pacing;
+
+void fnv_pp_set_native_pacing(int enabled) {
+    atomic_store(&pp_native_pacing, enabled != 0);
+}
 
 int fnv_pp_claim_cpu_cap(void) {
     const char *cadence = getenv("FNV_REFRESH_CADENCE");
@@ -288,8 +294,11 @@ int fnv_pp_claim_cpu_cap(void) {
 static _Thread_local uint64_t pp_wait_begin, pp_wait_end;
 void fnv_pp_wait(void) {
     if (fnv_frame_trace()) pp_wait_begin = trace_clock_ns(0);
-    if (pp_cpu_cap) pp_pace_cpu(pp_cpu_cap);
-    else if (fnv_lsfg_mode() >= 3) fnv_apple_fg_wait(pp_lsfg_ema_dt);
+    if (pp_cpu_cap) {
+        if (!atomic_load(&pp_native_pacing)) pp_pace_cpu(pp_cpu_cap);
+    } else if (fnv_lsfg_mode() >= 3) {
+        fnv_apple_fg_wait(pp_lsfg_ema_dt);
+    }
     if (pp_wait_begin) pp_wait_end = trace_clock_ns(0);
 }
 
@@ -1074,7 +1083,8 @@ static int pp_present(
         // present to a hardware vblank and add compositor latency even with displaySyncEnabled ==
         // NO, which is exactly the frame-rate cap that feels sluggish. VSync On and Frame
         // Generation keep the afterMinimumDuration: cadence below, margins intact.
-        int cpu_paced = (!vsync_on && max_fps > 0 && !lsfg_on) ? 1 : 0;
+        // In native pacing mode this hook owns the drawable, so mirror the backend duration.
+        int cpu_paced = (!vsync_on && max_fps > 0 && !lsfg_on && !atomic_load(&pp_native_pacing)) ? 1 : 0;
 
         // Draw ReShade Dear ImGui overlay (or fading startup banner) directly onto
         // drawable.texture right before presentDrawable:. Frame Gen is paused while
@@ -1292,6 +1302,13 @@ int fnv_mtld3d_present_hook(uint32_t phase, void *device, void *queue, void *cb,
         pp_wait_begin = 0;
     }
     int rc = pp_present(phase, device, queue, cb, layer, drawable, source, seq, userdata);
+    if (start) {
+        static _Thread_local int previous_rc = -1;
+        if (previous_rc != rc) {
+            fprintf(stderr, "[pacing] seq=%llu hook_rc=%d\n", (unsigned long long)seq, rc);
+            previous_rc = rc;
+        }
+    }
     // Even a declined hook uses this exact drawable and command buffer in mtld3d.
     if (start && cb && drawable && source && device)
         pp_trace_output((__bridge id<MTLCommandBuffer>)cb, (__bridge id<CAMetalDrawable>)drawable,

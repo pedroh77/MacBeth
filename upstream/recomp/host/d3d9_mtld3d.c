@@ -125,6 +125,21 @@ static void (*g_host_color_requirements)(int boundary, int snapshot);
 static int g_wait_at_guest_present;
 __attribute__((weak)) int fnv_pp_claim_cpu_cap(void) { return 0; }
 __attribute__((weak)) void fnv_pp_wait(void) {}
+extern void fnv_pp_set_native_pacing(int enabled) __attribute__((weak));
+typedef int32_t (*MtlD3DSetMaxFpsFn)(void *, uint32_t);
+static MtlD3DSetMaxFpsFn g_set_max_fps;
+static uint32_t g_pacing_fps;
+enum { PACING_DEFAULT, PACING_CPU, PACING_NATIVE };
+static int g_requested_pacing;
+
+// AppKit only queues a request. Calling the device here can deadlock with Reset.
+int d3d9_mtld3d_toggle_pacing(int toggle) {
+    int mode = __atomic_load_n(&g_requested_pacing, __ATOMIC_ACQUIRE);
+    if (mode == PACING_DEFAULT) return 0;
+    if (toggle)
+        __atomic_store_n(&g_requested_pacing, mode == PACING_CPU ? PACING_NATIVE : PACING_CPU, __ATOMIC_RELEASE);
+    return 1;
+}
 static int g_scene_color_sent = -1;// last value pushed to g_host_set_scene_color_capture (-1 = unsent)
 static int g_scene_camera_capture_needed;
 // God rays / screen-space contact shadows are the only consumers of the engine sun direction. Set from
@@ -208,6 +223,9 @@ static void configure_mtld3d_env(void) {
     // An explicit unsynced cap is paced once outside the present lock, including the
     // native no-effects path. Sync and frame generation retain the backend cap.
     g_wait_at_guest_present = max_fps > 0 && fnv_pp_claim_cpu_cap();
+    // Only replace an explicit CPU cap. Respect backend overrides, VSync and FG.
+    if (g_wait_at_guest_present && !(user_cfg && strstr(user_cfg, "present.maxFps")))
+        g_pacing_fps = (uint32_t)max_fps;
     const char *latency = getenv("FNV_FRAME_LATENCY");
     if (latency && (!strcmp(latency, "1") || !strcmp(latency, "2")) && n > 0 && (size_t)n < sizeof cfg)
         n += snprintf(cfg + n, sizeof cfg - (size_t)n, ";present.maxFrameLatency=%s", latency);
@@ -273,6 +291,28 @@ static int ensure_loaded(void) {
     }
     g_host_create9 = (Direct3DCreate9Fn)dlsym(g_dylib, "Direct3DCreate9");
     g_host_create9_ex = (Direct3DCreate9ExFn)dlsym(g_dylib, "Direct3DCreate9Ex");
+    const char *pacing = getenv("FNV_FRAME_PACING");
+    if (pacing && (!strcmp(pacing, "native") || !strcmp(pacing, "cpu"))) {
+        g_set_max_fps = (MtlD3DSetMaxFpsFn)dlsym(g_dylib, "mtld3d_set_max_fps");
+        if (g_pacing_fps && g_set_max_fps && fnv_pp_set_native_pacing) {
+            int mode = !strcmp(pacing, "native") ? PACING_NATIVE : PACING_CPU;
+            __atomic_store_n(&g_requested_pacing, mode, __ATOMIC_RELEASE);
+            if (mode == PACING_NATIVE) {
+                const char *latency = getenv("FNV_FRAME_LATENCY");
+                const char *cur = getenv("MTLD3D_CONFIG");
+                if ((!latency || !latency[0]) && !(cur && strstr(cur, "present.maxFrameLatency"))) {
+                    char next[2112];
+                    int len = snprintf(next, sizeof next, "%s%spresent.maxFrameLatency=2",
+                                       cur ? cur : "", (cur && cur[0]) ? ";" : "");
+                    if (len > 0 && (size_t)len < sizeof next)
+                        setenv("MTLD3D_CONFIG", next, 1);
+                }
+            }
+        } else {
+            fprintf(stderr, "[pacing] keeping default (eligible cap=%u, API=%d)\n",
+                    g_pacing_fps, g_set_max_fps != NULL);
+        }
+    }
     if (!g_host_create9) {
         fprintf(stderr, "[mtld3d-bridge] missing Direct3DCreate9 export in dylib\n");
         if (getenv("FNV_RENDERER_STRICT")) abort();
@@ -450,6 +490,7 @@ typedef struct Wrap {
     uint32_t saved_hwnd;
     uint32_t usage;                     // D3DUSAGE_* of a vertex/index buffer
     uint8_t usage_known;                // usage came from Create*; skip the lazy GetDesc
+    uint8_t native_pacing;              // device only, preserved across Reset
     LockRec *locks;                     // overflow array for 2nd..Nth active lock
     uint32_t nlocks, caplocks;
     LockRec inline_lock;                // 1st active lock: no malloc for the common case
@@ -1182,7 +1223,44 @@ static void M_Dev_ResetEx(CPU *c) { M_Dev_Reset_common(c, 1); }
 // Standalone bridge builds do not link DirectInput.
 __attribute__((weak)) uint64_t fnv_frame_take_input(void) { return 0; }
 
-static uint64_t before_present(uint32_t flags) {
+// Device methods may block, so hold neither the wrapper lock nor a presenter lock.
+static void apply_pacing(void *device, int mode) {
+    pthread_mutex_lock(&g_wrap_mu);
+    uint32_t slot = ht_find(device);
+    int active = slot && g_wraps[slot - 1].native_pacing;
+    pthread_mutex_unlock(&g_wrap_mu);
+    int native = mode == PACING_NATIVE;
+    if (!slot || active == native) return;
+
+    uint32_t cap = native ? g_pacing_fps : 0;
+    int32_t hr = g_set_max_fps(device, cap);
+    if (hr != 0) {
+        fprintf(stderr, "[pacing] set_max_fps(%u) failed hr=%#x, keeping previous mode\n", cap, (uint32_t)hr);
+        __atomic_store_n(&g_requested_pacing, active ? PACING_NATIVE : PACING_CPU, __ATOMIC_RELEASE);
+        return;
+    }
+    pthread_mutex_lock(&g_wrap_mu);
+    g_wraps[slot - 1].native_pacing = native;
+    pthread_mutex_unlock(&g_wrap_mu);
+    fnv_pp_set_native_pacing(native);
+    fprintf(stderr, "[pacing] mode=%s fps=%u mtld3d_set_max_fps=%u\n",
+            native ? "native" : "cpu", g_pacing_fps, cap);
+}
+
+static uint64_t before_present(void *host, int swap, uint32_t flags) {
+    int mode = __atomic_load_n(&g_requested_pacing, __ATOMIC_ACQUIRE);
+    if (mode != PACING_DEFAULT && !(flags & 1u)) {
+        if (!swap) {
+            apply_pacing(host, mode);
+        } else {
+            void *device = NULL;
+            typedef int32_t (*GetDeviceFn)(void *, void **);
+            if (((GetDeviceFn)host_vtbl(host)[8])(host, &device) == 0 && device) {
+                apply_pacing(device, mode);
+                ((uint32_t (*)(void *))host_vtbl(device)[2])(device);
+            }
+        }
+    }
     // D3DPRESENT_DONOTWAIT must never sleep. Old libraries lack the early wait hook.
     if (g_wait_at_guest_present && !(flags & 1u)) fnv_pp_wait();
     if (!fnv_frame_trace()) return 0;
@@ -1232,7 +1310,7 @@ static void M_Dev_Present(CPU *c) {
     if (__atomic_load_n(&g_scene_sun_capture_needed, __ATOMIC_ACQUIRE))
         macbeth_scene_sun_capture_present();
     typedef int32_t (*Fn)(void *, const void *, const void *, void *, const void *);
-    uint64_t start = before_present(0);
+    uint64_t start = before_present(host, 0, 0);
     int32_t hr = ((Fn)host_vtbl(host)[17])(host, sr ? MEM + sr : NULL, dr ? MEM + dr : NULL, NULL, NULL);
     after_present_hooks(start);
     RET(c, (uint32_t)hr, 5);
@@ -1247,7 +1325,7 @@ static void M_Dev_PresentEx(CPU *c) {
     if (__atomic_load_n(&g_scene_sun_capture_needed, __ATOMIC_ACQUIRE))
         macbeth_scene_sun_capture_present();
     typedef int32_t (*Fn)(void *, const void *, const void *, void *, const void *, uint32_t);
-    uint64_t start = before_present(flags);
+    uint64_t start = before_present(host, 0, flags);
     int32_t hr = ((Fn)host_vtbl(host)[121])(host, sr ? MEM + sr : NULL, dr ? MEM + dr : NULL, NULL, NULL, flags);
     after_present_hooks(start);
     RET(c, (uint32_t)hr, 6);
@@ -1262,7 +1340,7 @@ static void M_Swap_Present(CPU *c) {
     if (__atomic_load_n(&g_scene_sun_capture_needed, __ATOMIC_ACQUIRE))
         macbeth_scene_sun_capture_present();
     typedef int32_t (*Fn)(void *, const void *, const void *, void *, const void *, uint32_t);
-    uint64_t start = before_present(flags);
+    uint64_t start = before_present(host, 1, flags);
     int32_t hr = ((Fn)host_vtbl(host)[3])(host, sr ? MEM + sr : NULL, dr ? MEM + dr : NULL, NULL, NULL, flags);
     after_present_hooks(start);
     RET(c, (uint32_t)hr, 6);

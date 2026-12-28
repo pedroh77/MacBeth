@@ -2,6 +2,7 @@
 #import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #include <assert.h>
+#include <dlfcn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -16,6 +17,13 @@ uint8_t *MEM;
 HostImport host_imports[MAX_IMPORTS];
 int host_import_count;
 extern const ShimTable d3d9_shims;
+
+static int native_pacing, pacing_changes;
+int fnv_pp_claim_cpu_cap(void) { return !fnv_display_vsync() && fnv_display_max_fps() > 0; }
+void fnv_pp_set_native_pacing(int enabled) {
+    native_pacing = enabled;
+    pacing_changes++;
+}
 
 void rt_trap(CPU *c, int kind, uint32_t address) {
     (void)c;
@@ -91,6 +99,8 @@ int main(void) {
             fprintf(stderr, "SKIP: no Metal device\n");
             return 77;
         }
+        fnv_display_set_vsync(0);
+        fnv_display_set_max_fps(60);
         CHECK(d3d9_mtld3d_active(), "FNV_RENDERER=mtld3d must be active");
 
         MEM = fnv_reserve_guest();
@@ -222,6 +232,61 @@ int main(void) {
         hr = call_com(dev, 17, a_pres, 4);
         CHECK(hr == 0, "Device::Present succeeded");
         printf("PASS Clear + Present\n");
+
+        void *lib = dlopen(getenv("FNV_MTLD3D_DYLIB"), RTLD_NOLOAD | RTLD_NOW);
+        CHECK(lib, "loaded backend");
+        const char *pacing = getenv("FNV_FRAME_PACING");
+        int is_native = pacing && !strcmp(pacing, "native");
+        int is_cpu = pacing && !strcmp(pacing, "cpu");
+        int enabled = (is_native || is_cpu) && dlsym(lib, "mtld3d_set_max_fps") != NULL;
+        int init_native = is_native && enabled;
+        dlclose(lib);
+        const char *cfg = getenv("MTLD3D_CONFIG");
+        const char *latency = getenv("FNV_FRAME_LATENCY");
+        if (cfg && strstr(cfg, "present.maxFrameLatency=3")) {
+            CHECK(!strstr(cfg, "present.maxFrameLatency=2"), "user MTLD3D_CONFIG latency override preserved");
+        } else if (latency && latency[0]) {
+            if (!strcmp(latency, "1"))
+                CHECK(cfg && strstr(cfg, "present.maxFrameLatency=1") && !strstr(cfg, "present.maxFrameLatency=2"), "FNV_FRAME_LATENCY=1 preserved");
+            else if (!strcmp(latency, "2"))
+                CHECK(cfg && strstr(cfg, "present.maxFrameLatency=2"), "FNV_FRAME_LATENCY=2 preserved");
+            else
+                CHECK(!cfg || !strstr(cfg, "present.maxFrameLatency"), "explicit non-numeric FNV_FRAME_LATENCY suppresses auto 2");
+        } else if (init_native) {
+            CHECK(cfg && strstr(cfg, "present.maxFrameLatency=2"), "native mode defaults maxFrameLatency=2");
+        } else {
+            CHECK(!cfg || !strstr(cfg, "present.maxFrameLatency"), "default/cpu/unsupported mode leaves maxFrameLatency auto");
+        }
+        CHECK(d3d9_mtld3d_toggle_pacing(0) == enabled, "only opt-in supported backends own Shift+F8");
+        CHECK(native_pacing == init_native && pacing_changes == init_native, "initial limiter");
+        if (enabled && init_native) {
+            CHECK(call_com(dev, 17, a_pres, 4) == 0 && pacing_changes == 1, "unchanged cap is cached");
+            CHECK(d3d9_mtld3d_toggle_pacing(1) && native_pacing, "toggle waits for Present");
+            uint32_t sc_out = gmalloc(4);
+            CHECK(call_com(dev, 14, (uint32_t[]){0, sc_out}, 2) == 0, "GetSwapChain");
+            uint32_t sc = G32(sc_out);
+            CHECK(sc && call_com(sc, 3, (uint32_t[5]){0}, 5) == 0, "swap chain Present");
+            CHECK(!native_pacing && pacing_changes == 2, "swap chain restored CPU cap via device");
+            call_com(sc, 2, NULL, 0);
+            gfree(sc_out);
+            CHECK(d3d9_mtld3d_toggle_pacing(1) && call_com(dev, 17, a_pres, 4) == 0 &&
+                  native_pacing && pacing_changes == 3, "device restored native cap");
+            printf("PASS native -> CPU -> native pacing\n");
+        } else if (enabled && is_cpu) {
+            CHECK(call_com(dev, 17, a_pres, 4) == 0 && pacing_changes == 0, "unchanged CPU cap is cached");
+            CHECK(d3d9_mtld3d_toggle_pacing(1), "toggle requests native");
+            CHECK(call_com(dev, 17, a_pres, 4) == 0 && native_pacing == 1 && pacing_changes == 1,
+                  "device applied native cap");
+            CHECK(d3d9_mtld3d_toggle_pacing(1), "toggle requests CPU");
+            uint32_t sc_out = gmalloc(4);
+            CHECK(call_com(dev, 14, (uint32_t[]){0, sc_out}, 2) == 0, "GetSwapChain");
+            uint32_t sc = G32(sc_out);
+            CHECK(sc && call_com(sc, 3, (uint32_t[5]){0}, 5) == 0, "swap chain Present");
+            CHECK(!native_pacing && pacing_changes == 2, "swap chain restored CPU cap via device");
+            call_com(sc, 2, NULL, 0);
+            gfree(sc_out);
+            printf("PASS cpu -> native -> cpu pacing\n");
+        }
 
         // 8. D3DXLoadSurfaceFromSurface: GPU render-target readback + DXT compression (issue #8).
         //    Oblivion's FaceGen skin texture is rendered into an A8R8G8B8 render target and then

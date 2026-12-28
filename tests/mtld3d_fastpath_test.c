@@ -37,6 +37,8 @@ const char *fnv_display_adapter_description(void) { return "MacBeth fastpath tes
 int fnv_display_refresh(void) { return 60; }
 int fnv_graphics_upscaler(void) { return 0; }
 int fnv_graphics_sharpness(void) { return 1; }
+// The mock dylib lacks the optional FPS API. It must never take over CPU pacing.
+void fnv_pp_set_native_pacing(int enabled) { (void)enabled; abort(); }
 int fnv_mtld3d_present_hook(uint32_t phase, void *d, void *q, void *cb, void *l, void *dr, void *st,
                             uint64_t seq, void *ud) {
     (void)phase; (void)d; (void)q; (void)cb; (void)l; (void)dr; (void)st; (void)seq; (void)ud;

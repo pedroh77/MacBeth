@@ -6,6 +6,7 @@
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/CAMetalLayer.h>
+#include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -216,6 +217,72 @@ static void test_cpu_pacer(id<MTLDevice> dev, int fps, int frames, int early, in
     check(label, worst <= step_ms * 1.25);
 }
 
+// Capture scheduling without relying on timing noise to distinguish the two paths.
+@interface PacingCommandBuffer : NSObject
+@property (nonatomic, strong) id<MTLCommandBuffer> real;
+@property (nonatomic) int presents;
+@property (nonatomic) double duration;
+@end
+@implementation PacingCommandBuffer
+- (id)forwardingTargetForSelector:(SEL)selector { return self.real; }
+- (void)presentDrawable:(id<CAMetalDrawable>)drawable {
+    self.presents++;
+    [self.real presentDrawable:drawable];
+}
+- (void)presentDrawable:(id<CAMetalDrawable>)drawable afterMinimumDuration:(CFTimeInterval)duration {
+    self.presents++;
+    self.duration = duration;
+    [self.real presentDrawable:drawable afterMinimumDuration:duration];
+}
+@end
+
+static void test_native_pacing(id<MTLDevice> dev) {
+    const NSUInteger w = 320, h = 240;
+    fnv_display_configure(w, h);
+    fnv_display_set_refresh(60);
+    fnv_graphics_set_sharpness(0);
+    fnv_display_set_vsync(0);
+    fnv_display_set_max_fps(60);
+    fnv_lsfg_set_mode(0);
+    check("claim CPU cap before enabling native pacing", fnv_pp_claim_cpu_cap());
+
+    CAMetalLayer *layer = [CAMetalLayer layer];
+    layer.device = dev;
+    layer.pixelFormat = MTLPixelFormatBGRA8Unorm;
+    layer.drawableSize = CGSizeMake(w, h);
+    MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:layer.pixelFormat
+                                                                                  width:w height:h mipmapped:NO];
+    td.usage = MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
+    id<MTLTexture> source = [dev newTextureWithDescriptor:td];
+    id<MTLCommandQueue> q = [dev newCommandQueue];
+    id<MTLBuffer> staging = [dev newBufferWithLength:w * h * 4 options:MTLResourceStorageModeShared];
+    update_texture(q, source, staging, 0);
+
+    for (int frame = 0; frame < 4; frame++) @autoreleasepool {
+        int native = frame == 1 || frame == 2;
+        int aa = frame != 1;
+        fnv_pp_set_native_pacing(native);
+        fnv_graphics_configure(0, aa);
+        PacingCommandBuffer *cb = [PacingCommandBuffer new];
+        cb.real = [q commandBuffer];
+        id<CAMetalDrawable> drawable = [layer nextDrawable];
+        if (!drawable) { check("native pacing drawable", 0); return; }
+        int rc = fnv_mtld3d_present_hook(0, (__bridge void *)dev, (__bridge void *)q,
+                                         (__bridge void *)cb, (__bridge void *)layer,
+                                         (__bridge void *)drawable, (__bridge void *)source, frame, NULL);
+        if (rc == 0) [cb.real presentDrawable:drawable];
+        [cb.real commit];
+        [cb.real waitUntilCompleted];
+        if (!aa)
+            check("native fast path declines", rc == 0 && cb.presents == 0);
+        else if (native)
+            check("native AA uses capped duration once", rc == 2 && cb.presents == 1 &&
+                  fabs(cb.duration - (1.0 / 60.0 - 0.0005)) < 1e-9);
+        else
+            check("CPU AA presents immediately", rc == 2 && cb.presents == 1 && cb.duration == 0);
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
@@ -292,6 +359,7 @@ int main(void) {
         test_cpu_pacer(dev, 60, 24, 1, 1);
         test_cpu_pacer(dev, 120, 32, 1, 1);
         test_cpu_pacer(dev, 60, 24, 1, 0);
+        test_native_pacing(dev);
 
         fnv_lsfg_set_mode(0);
         fnv_lsfg_reset();

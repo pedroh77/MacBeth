@@ -148,6 +148,7 @@ extern void fnv_graphics_configure(int upscaler, int aa);
 // probe build, which links neither FNVSceneFX.m nor the mtld3d bridge, keeps working unchanged.
 extern void fnv_graphics_set_scene_fx(const FNVSceneFXConfig *cfg);
 extern void d3d9_mtld3d_sync_scene_hook(void) __attribute__((weak));
+extern int d3d9_mtld3d_toggle_pacing(int toggle) __attribute__((weak));
 
 @interface FNVMetalView : NSView
 @end
@@ -1228,6 +1229,14 @@ static NSString *exeHash(NSURL *url) {
                 if (!strongSelf.window.isKeyWindow && NSApp.isActive && strongSelf.gameContainer.fullscreenMode && !otherAppWindowKey) {
                     [strongSelf.window makeKeyWindow];
                 }
+                // Shift+F8 is reserved only while the pacing experiment is enabled.
+                if ((event.type == NSEventTypeKeyDown || event.type == NSEventTypeKeyUp) &&
+                    event.keyCode == 0x64 && (event.modifierFlags & NSEventModifierFlagShift) &&
+                    !(event.modifierFlags & (NSEventModifierFlagCommand | NSEventModifierFlagControl |
+                                             NSEventModifierFlagOption)) &&
+                    d3d9_mtld3d_toggle_pacing &&
+                    d3d9_mtld3d_toggle_pacing(event.type == NSEventTypeKeyDown && !event.isARepeat))
+                    return nil;
                 // Handle macOS Metal Performance HUD shortcuts:
                 //   Shift+F9  (0x65): toggle HUD visibility directly on the active CAMetalLayer
                 //   Shift+F7  (0x62): pass through to Metal HUD (logging / size)

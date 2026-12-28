@@ -4,6 +4,7 @@
 void fnv_post_process_prepare(void);
 int fnv_pp_claim_cpu_cap(void);
 void fnv_pp_wait(void);
+void fnv_pp_set_native_pacing(int enabled);
 
 // Optional C present hook registered with mtld3d_set_present_hook.
 // Phase 0 (pre-commit):
