@@ -353,6 +353,7 @@ The native mode can increase input latency. With effects active, MacBeth schedul
   * **`LSFG 3.1 2x (Perf)` / `LSFG 3.1 2x (Quality)`**: optional third-party mode using `libLSFGBridge.dylib` (`lsfg-metal`) and your own `Lossless.dll` from Steam (auto-detected from `~/Library/Application Support/MacBeth/LosslessScaling/Lossless.dll` via `./quick-install.sh --download-lossless`, or chosen with `DLL…`).
 * **Field of View:** Presets `Original (75° / 55°)`, `Expanded (90° / 60°)`, `Wide (100° / 65°)`, `Custom`, or `Keep FALLOUT.INI`, synchronized with **World FOV** (`75°–105°`, `fDefaultWorldFOV`) and **1st-Person FOV** (`55°–75°`, `fDefault1stPersonFOV`).
 * **Window / Mouse:** Display Mode (`Fullscreen`, opt-in `Borderless Fullscreen`, or `Windowed`), Vertical Sync, and Disable macOS mouse acceleration toggle (on by default).
+* **FOSE mode (experimental, Fallout 3 only)** supports GOG 1.7.0.3 and Steam 1.7.0.4. It is off by default. Enable it in the launcher or set `FO3_SCRIPT_EXT=1` (`0` to disable). See [FOSE and Fallout Wanderers Edition](#fose-and-fallout-wanderers-edition) for setup and limitations.
 * **NVSE mode (experimental, Fallout: New Vegas only)** is off by default. Enable it in the launcher or set `FNV_SCRIPT_EXT=1` (`0` to disable). The default build uses FNV-Mac-Extension for [supported mods and commands](#nvse-mod-support), including **Tale of Two Wastelands 3.4** and initial **ShowOff NVSE** support. Builds with `--legacy-script-ext` use the older, smaller `script_ext.c` command set.
 * **Environment overrides:** `FNV_PRESET=keep|low|medium|high|ultra`, `FNV_RENDER_SCALE=50..100`, `FNV_UPSCALER=temporal|metalfx|bilinear`, `FNV_AA=off|smaa|fxaa|msaa2x|msaa4x|msaa8x`, `FNV_SHARPNESS=0..3`, `FNV_SCENE_GTAO=0..2`, `FNV_SCENE_TONEMAP=0..2`, `FNV_SCENE_BLOOM=0|1`, `FNV_SCENE_GODRAYS=0|1`, `FNV_SCENE_CONTACT_SHADOWS=0|1`, `FNV_SCENE_DOF=0|1`, `FNV_MAX_FPS=0|60|80|90|120`, `FNV_NO_TICKFIX=1`, `FNV_LSFG=0|1|2|3|4|5`, `FNV_APPLE_FG_ENGINE=auto|ane|metalfx|vision`, `FNV_RENDERER=mtld3d|legacy`, `FNV_MTLD3D_CACHE_DIR`, `FNV_RECORD=<file.mov>`, `FNV_RECORD_SIZE=WxH`, `LSFG_DLL`, `LSFG_BRIDGE_DYLIB`, `FNV_FOV=75..105`, `FNV_1ST_PERSON_FOV=55..75`, `FNV_MOUSE_ACCEL=0|1`, `FNV_SCRIPT_EXT=0|1`, `FNV_WINDOWED=1`, `FNV_BORDERLESS=1`, `FNV_NOVSYNC=1`, `FNV_OUTPUT_WIDTH`/`FNV_OUTPUT_HEIGHT`, `FNV_SKIP_LAUNCHER=1`, `FNV_STEAM_NO_OVERLAY=1`, `FNV_STEAM_DISABLE=1`, `FNV_USER_DIR`, `FNV_ROOT`.
 
@@ -404,6 +405,18 @@ Mods are **not** unpacked into `Contents/Resources/GameData/Data/`. They live ou
 ### A note on `.dll` plugins
 
 The manager flags archives containing Windows x86 DLLs with `⚠️ DLL`. MacBeth cannot load those DLLs on ARM64. Textures, meshes, BSAs, audio, INI files and `.esp`/`.esm` plugins can still be used, provided their dependencies are available. ReShade presets and `.fx` shaders use the built-in Metal compiler.
+
+### FOSE and Fallout Wanderers Edition
+
+MacBeth uses [FNV-Mac-Extension](https://github.com/pedroh77/FNV-Mac-Extension/tree/macbeth) to run Fallout 3 scripts natively. Each supported executable has its own profile, selected by SHA-256. Steam 1.7.0.4 works without downgrading. The quick installer initializes the FME submodule for both versions. For a manual build, run `git submodule update --init upstream/fme` first.
+
+1. Enable **FOSE mode** and enter `GetFOSEVersion` in the console. Look for `GetFOSEVersion >> 1`.
+2. For **Fallout Wanderers Edition 6.03a**, start with a separate profile and a copy of your save. Install both main parts and the hotfix. Enable CRAFT, CALIBR, the FWE master and main plugin, and the matching FWE plugins for installed DLCs. Use one variant per optional feature, such as VATS timing, tracers, or Followers Enhanced.
+3. After leaving Vault 101, open **Pip-Boy → Items → Apparel** while out of combat and equip `< FWE Control Panel >`. If the item is missing, close and reopen the Pip-Boy. FWE adds it while a menu is open.
+
+The native subset registers all 70 distinct FOSE commands identified in the FWE 6.03a plugins surveyed, including equipment, form lists, weapon properties, controls and UI commands. Coverage varies by mod and configuration. Windows FOSE DLLs and the Windows loader are unsupported. To diagnose missing commands, launch with `FNV_TRACE_SCRIPT=1` and look for `[fose] unimplemented` entries with the opcode and script ID.
+
+See the [FOSE validation checklist](docs/FOSE-TESTING.md) for the tested scenarios and how to repeat them.
 
 ### NVSE mod support
 

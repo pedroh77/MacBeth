@@ -1,8 +1,9 @@
 """Build-time relocation patcher for extending the game's ScriptCommands table
 and fixing vanilla ScriptRunner::EvalExpression stack buffers.
 
-Two profiles can be applied to a translated TU:
+Profiles are selected by mode and exact executable hash:
 
+  mode='fose'    Fallout 3 GOG and Steam table references, command limits and load hooks
   mode='legacy'  the 40 ScriptCommands table relocations, 6 EvalExpression buffer
                  fixes, 1 LOD landscape specular fix, plus the three hand-written
                  hooks that needed host callbacks (kept for the pre-FME translation path)
@@ -120,6 +121,79 @@ _FNV_LEGACY_SCRIPT_EXT_HOOKS = {
     ),
 }
 
+# Fallout 3 GOG 1.7.0.3. The bytecode evaluator checks the exclusive opcode
+# limit, while lookups and condition setup compare against the last valid index.
+# The startup assertion at 519ab0 verifies the original image sentinel (unchanged).
+FO3_GOG_SHA256 = 'df9f0e1ec2c5413a9cef2db2dde6d926b99707d528049af4eb15538587d55f99'
+_FO3_GOG_RELOCS = {
+    # Reset per-script load notifications on save load and new game.
+    'L_6d103a:': (b'((V)0xe0ea08ULL)', b'(fose_on_load(), ((V)0xe0ea08ULL))', 1),
+    'L_680de7:': (b'g_c24b70(c);', b'g_c24b70(c);fose_on_load();', 1),
+    'L_50d514:': (b'((V)0x1238ULL)', _EX_MAX, 3),
+    'L_519ba7:': (b'((V)0xf5a43cULL)', b'((V)(host_script_cmd_base+40u*host_script_cmd_count+4u))', 3),
+    'L_53edab:': (b'((V)0x58c0ULL)', b'((V)(40u*host_script_cmd_count))', 3),
+    **{f'L_{pc:x}:': (b'((V)0x237ULL)', b'((V)(host_script_cmd_count-1u))', 3)
+       for pc in (0x519b19, 0x51ad4b, 0x51d98f, 0x5ae7ea, 0x5ae7fd, 0x5ae809)},
+}
+# Group instruction sites by the field of the 40-byte CommandInfo they read.
+for _field, _sites in {
+    0x00: (0x519b28, 0x51ad59, 0x51d99a, 0x53ecc5, 0x53ed31, 0x53ed49, 0x53ed7d, 0x53ed94, 0x5aebaf),
+    0x04: (0x519b79, 0x53ecdd, 0x53ed15, 0x53ed60),
+    0x08: (0x519c12,),
+    0x0c: (0x53ecad, 0x53ecf9),
+    0x10: (0x5ae5bf,),
+    0x12: (0x5aedb0, 0x5aedf1, 0x5aee3b, 0x5aef47, 0x5af0d9, 0x6f209b),
+    0x14: (0x5aedff, 0x5aee47, 0x5af03a, 0x5af0eb, 0x6f20c5),
+    0x20: (0x5ae5ae, 0x5aeac7),
+}.items():
+    for _pc in _sites:
+        _FO3_GOG_RELOCS[f'L_{_pc:x}:'] = (
+            f'((V)0x{0xf54b78 + _field:x}ULL)'.encode(), _off(_field) if _field else _EX_BASE, 1)
+
+# Steam 1.7.0.4 needs its own translated sites and matching runtime profile.
+FO3_STEAM_SHA256 = 'c3f97c2255fa041a851c17cf372d69aaadd8694e2dc4230ba556001bbfbd2f3e'
+_FO3_STEAM_RELOCS = {
+    # Reset per-script load notifications on save load and new game.
+    'L_9be682:': (b'((V)0xfa22d8ULL)', b'(fose_on_load(), ((V)0xfa22d8ULL))', 1),
+    # Steam emits this shared new-game tail inside both b_9671b0 and g_9671f0.
+    'L_9672c5:': (b'g_57afd0(c);', b'g_57afd0(c);fose_on_load();', 1, 2),
+    # Bounds/sentinel checks. L_78a06b ends the preceding table and is untouched.
+    'L_5cb202:': (b'((V)0x1238ULL)', _EX_MAX, 1),
+    'L_78a0a3:': (b'((V)0x1110c4cULL)', b'((V)(host_script_cmd_base+40u*host_script_cmd_count+4u))', 3),
+    'L_797200:': (b'((V)0x58c0ULL)', b'((V)(40u*host_script_cmd_count))', 3),
+    # Steam pre-folds ScriptCommands[opcode - 0x1000] to opcode * 40 + (base - 0x28000).
+    'L_789bae:': (b'((V)0x10e3388ULL)', b'((V)(host_script_cmd_base-0x28000u))', 1),
+    'L_78a16f:': (b'((V)0x10e3388ULL)', b'((V)(host_script_cmd_base-0x28000u))', 1),
+    **{f'L_{pc:x}:': (b'((V)0x237ULL)', b'((V)(host_script_cmd_count-1u))', 3)
+       for pc in (0x789ba0, 0x78a165, 0x78b6c9)},
+}
+# Group instruction sites by the field of the 40-byte CommandInfo they read.
+for _field, _sites in {
+    0x00: (0x6f7788, 0x78b6d7, 0x796fea, 0x797181, 0x797511, 0x797544, 0x79755c),
+    0x04: (0x78a075, 0x79708a, 0x797156, 0x797529),
+    0x08: (0x78a10c,),
+    0x0c: (0x796f4d, 0x797134),
+    0x10: (0x6f79d8,),
+    0x12: (0x7733c0, 0x7733e6, 0x77344c, 0x7734c6, 0x773517, 0x773680, 0x9cae0f),
+    0x14: (0x7733f2, 0x773458, 0x773527, 0x7735d6, 0x773690, 0x9cae2b),
+    0x20: (0x6f7679, 0x6f79c9),
+}.items():
+    for _pc in _sites:
+        _FO3_STEAM_RELOCS[f'L_{_pc:x}:'] = (
+            f'((V)0x{0x110b388 + _field:x}ULL)'.encode(), _off(_field) if _field else _EX_BASE, 1)
+
+_FOSE_PROFILES = {
+    FO3_GOG_SHA256: ('FME_FO3_GOG', _FO3_GOG_RELOCS),
+    FO3_STEAM_SHA256: ('FME_FO3_STEAM', _FO3_STEAM_RELOCS),
+}
+
+
+def fose_runtime_define(exe_sha256: str):
+    """Keep the host address profile paired with the matching translation sites."""
+    entry = _FOSE_PROFILES.get((exe_sha256 or '').lower())
+    return entry[0] if entry else None
+
+
 # Keyed by lowercase executable SHA-256 -> {label: (old_literal, replacement, expected_count)}.
 # FNV 1.4.0.525 has the same code layout in the GOG and Steam (after Steamless) builds, so both
 # share the relocation table; the fail-closed occurrence counts catch any profile/layout drift.
@@ -156,12 +230,15 @@ _EXTERN_DECL_FME = (
     b'extern uint32_t host_script_cmd_base, host_script_cmd_max_opcode, host_script_cmd_count;\n'
 )
 
-_EXTERN_DECLS = {'legacy': _EXTERN_DECL, 'fme': _EXTERN_DECL_FME}
+_EXTERN_DECLS = {'legacy': _EXTERN_DECL, 'fme': _EXTERN_DECL_FME, 'fose': _EXTERN_DECL_FME + b'extern void fose_on_load(void);\n'}
 
 
 def _profile(exe_sha256: str, mode: str = 'legacy'):
-    if mode not in _PROFILES_BY_MODE:
-        raise ValueError(f'Unknown ScriptCommands patch mode {mode!r}; expected one of {sorted(_PROFILES_BY_MODE)}')
+    if mode == 'fose':
+        entry = _FOSE_PROFILES.get((exe_sha256 or '').lower())
+        return entry[1] if entry else None
+    if mode not in _EXTERN_DECLS:
+        raise ValueError(f'Unknown ScriptCommands patch mode {mode!r}; expected one of {sorted(_EXTERN_DECLS)}')
     if not exe_sha256 or exe_sha256.lower() not in SCRIPT_EXT_PROFILES:
         return None
     return _PROFILES_BY_MODE[mode]
@@ -183,11 +260,12 @@ def patch_tu(content: bytes, exe_sha256: str, mode: str = 'legacy') -> tuple[byt
         return content, set()
 
     # Quick pre-filter so untouched TUs avoid line splitting.
-    if not any(old in content for old, _, _ in profile.values()):
+    if not any(spec[0] in content for spec in profile.values()):
         return content, set()
 
     lines = content.splitlines(keepends=True)
     matched: set[str] = set()
+    counts: dict[str, int] = {}
     i = 0
     while i < len(lines):
         line = lines[i]
@@ -195,7 +273,8 @@ def patch_tu(content: bytes, exe_sha256: str, mode: str = 'legacy') -> tuple[byt
             label = line.split(b':', 1)[0].decode('ascii', 'ignore') + ':'
             spec = profile.get(label)
             if spec is not None:
-                old, new, expected_count = spec
+                old, new, expected_count = spec[:3]
+                expected_occ = spec[3] if len(spec) > 3 else 1
                 j = i + 1
                 while j < len(lines) and not lines[j].startswith(b'L_') and not lines[j].startswith(b'}'):
                     j += 1
@@ -205,8 +284,10 @@ def patch_tu(content: bytes, exe_sha256: str, mode: str = 'legacy') -> tuple[byt
                     raise ValueError(
                         f'ScriptCommands patch mismatch at {label}: expected {expected_count} of {old!r}, got {actual_count}'
                     )
-                if label in matched:
+                seen = counts.get(label, 0) + 1
+                if seen > expected_occ:
                     raise ValueError(f'Duplicate ScriptCommands patch label {label}')
+                counts[label] = seen
                 patched_block = block.replace(old, new)
                 lines[i + 1:j] = patched_block.splitlines(keepends=True)
                 matched.add(label)
@@ -216,6 +297,13 @@ def patch_tu(content: bytes, exe_sha256: str, mode: str = 'legacy') -> tuple[byt
 
     if not matched:
         return content, matched
+    for label, seen in counts.items():
+        spec = profile[label]
+        expected_occ = spec[3] if len(spec) > 3 else 1
+        if seen != expected_occ:
+            raise ValueError(
+                f'ScriptCommands patch count mismatch at {label}: expected {expected_occ} occurrence(s), got {seen}'
+            )
 
     out = b''.join(lines)
     if b'#include "rt.h"\n' not in out:

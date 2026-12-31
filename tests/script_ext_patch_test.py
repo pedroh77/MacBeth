@@ -139,5 +139,37 @@ for sha in (GOG_SHA, STEAM_SHA):
     else:
         raise AssertionError('Expected ValueError for mismatched occurrence count (fme)')
 
+# --- Fallout 3 Steam FOSE profile checks -------------------------------------------------------
+steam_fose_sha = script_ext_patches.FO3_STEAM_SHA256
+assert script_ext_patches.fose_runtime_define(steam_fose_sha) == 'FME_FO3_STEAM'
+assert 'L_78a06b:' not in script_ext_patches.expected_labels(steam_fose_sha, mode='fose')
+steam_labels = ('L_9be682:', 'L_9672c5:', 'L_5cb202:', 'L_78a0a3:', 'L_797200:')
+chunks = ['#include "rt.h"\nvoid g_steam(CPU *c){\n']
+for label in steam_labels:
+    spec = script_ext_patches._FO3_STEAM_RELOCS[label]
+    old, _, count = spec[:3]
+    occ = spec[3] if len(spec) > 3 else 1
+    for rep in range(occ):
+        chunks.append(f'{label}\n')
+        for idx in range(count):
+            chunks.append(f'  t{rep}_{idx}={old.decode()};\n')
+chunks.append('}\n')
+steam_synthetic = ''.join(chunks).encode()
+steam_patched, steam_matched = script_ext_patches.patch_tu(steam_synthetic, steam_fose_sha, mode='fose')
+assert steam_matched == set(steam_labels)
+assert steam_patched.count(b'fose_on_load()') == 3
+assert b'host_script_cmd_max_opcode' in steam_patched
+assert b'(host_script_cmd_base+40u*host_script_cmd_count+4u)' in steam_patched
+assert b'40u*host_script_cmd_count' in steam_patched
+try:
+    script_ext_patches.patch_tu(b'#include "rt.h"\nvoid g_s(CPU *c){\nL_9672c5:\n  g_57afd0(c);\n}\n',
+                                steam_fose_sha, mode='fose')
+except ValueError:
+    pass
+else:
+    raise AssertionError('Expected ValueError when duplicated Steam label appears only once')
+untouched, none_matched = script_ext_patches.patch_tu(steam_synthetic, '0' * 64, mode='fose')
+assert untouched == steam_synthetic and none_matched == set()
+
 print('PASS: all 49 legacy / 46 fme ScriptCommands relocation + EvalExpression buffer specs verified for GOG + Steam '
       'with strict scoping and fail-closed checks')

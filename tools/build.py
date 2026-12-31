@@ -547,6 +547,14 @@ def main():
     fme_patch_active = bool(
         fme_build and not host_check and exe_sha and script_ext_patches.is_supported(exe_sha, mode='fme')
     )
+    fose_profile = None
+    if args.game == 'fallout3' and args.target == 'game':
+        fose_profile = script_ext_patches.fose_runtime_define(exe_sha)
+    if fose_profile and not (F / 'fme_fose.c').is_file():
+        p.error('FOSE requires the FME submodule. Run git submodule update --init upstream/fme')
+    ext_mode = 'legacy' if script_ext_active else 'fme' if fme_patch_active else None
+    if fose_profile:
+        ext_mode = 'fose'
     codec = validate_codecs(args.codec_prefix, 'macos') if args.codec_prefix else None
     if args.target == 'game' and not codec:
         p.error('game requires --codec-prefix for native sound decoding')
@@ -623,8 +631,10 @@ def main():
         if args.game == 'skyrim':
             sources.append(M / 'FNVXAudioMixer.c')
         excluded = {'d3d9_null.c', 'fallback.c'}
+        if not fose_profile:
+            excluded.update({'fose_macbeth.c', 'fose_input.c'})
         excluded.add('shims_xlive.c' if args.game == 'skyrim' else 'xaudio2.c')
-        if fme_build:
+        if fme_build or fose_profile:
             excluded.add('script_ext.c')       # upstream/fme/ replaces it (one or the other, never both)
         sources += [f for f in H.glob('*.c') if f.name not in excluded]
         if unicorn:
@@ -632,6 +642,8 @@ def main():
         sources += [H / 'dshow.m', R / 'rt_dispatch.c']
         if fme_build:
             sources += fme_sources()
+        elif fose_profile:
+            sources.append(F / 'fme_fose.c')
         if not host_check:
             sources += [args.generated / 'table.c', args.generated / 'stubs.c']
             sources += sorted(args.generated.glob('tu_*.c'))
@@ -685,9 +697,9 @@ def main():
                 content, patched = cache_fme_index(content)
             if args.game == 'skyrim' and is_generated:
                 content, patched = patch_generated_tu(content)
-            if (script_ext_active or fme_patch_active) and is_generated:
+            if ext_mode and is_generated:
                 content, se_matched = script_ext_patches.patch_tu(
-                    content, exe_sha, mode='legacy' if script_ext_active else 'fme')
+                    content, exe_sha, mode=ext_mode)
                 patched = patched or bool(se_matched)
             if probes and is_generated:
                 content, matched = instrument(content, probes)
@@ -727,6 +739,10 @@ def main():
                     flags.append(profile['define'])
                 if fme_build:
                     flags.append('-DWITH_FME')
+                elif fose_profile:
+                    flags += ['-DWITH_FOSE', '-D' + fose_profile]
+                    if source.name == 'fose_macbeth.c':
+                        flags += ['-I', str(F)]
                 if script_ext_active and source.name == 'script_ext.c':
                     flags.append('-DFNV_SCRIPT_EXT_PATCHED=1')
                 if codec:
@@ -796,18 +812,13 @@ def main():
             progress.restore_cursor()
         if probes and set(probes) != matched_probes:
             raise ValueError('Requested diagnostic entries absent from generated source')
-        if script_ext_active:
-            expected_se = script_ext_patches.expected_labels(exe_sha, mode='legacy')
+        if ext_mode:
+            expected_se = script_ext_patches.expected_labels(exe_sha, mode=ext_mode)
+            label = {'fose': 'FOSE', 'legacy': 'NVSE-lite', 'fme': 'FME'}[ext_mode]
             if matched_se != expected_se:
                 missing_se = sorted(expected_se - matched_se)
-                raise ValueError(f'Missing ScriptCommands relocation labels: {missing_se[:10]}')
-            print(f'  NVSE-lite: patched {len(matched_se)} ScriptCommands references across generated TUs', flush=True)
-        if fme_patch_active:
-            expected_se = script_ext_patches.expected_labels(exe_sha, mode='fme')
-            if matched_se != expected_se:
-                missing_se = sorted(expected_se - matched_se)
-                raise ValueError(f'Missing FME ScriptCommands relocation labels: {missing_se[:10]}')
-            print(f'  FME: patched {len(matched_se)} ScriptCommands references across generated TUs', flush=True)
+                raise ValueError(f'Missing {label} ScriptCommands relocation labels: {missing_se[:10]}')
+            print(f'  {label}: patched {len(matched_se)} ScriptCommands references across generated TUs', flush=True)
         if args.cache:
             merged_manifest = {
                 name: h for name, h in old_manifest.items()

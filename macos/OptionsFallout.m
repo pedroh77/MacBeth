@@ -11,6 +11,21 @@
 #include <stdlib.h>
 #include <string.h>
 
+#if defined(FNV_GAME_FALLOUT3) && defined(WITH_FOSE)
+#define FNV_HAS_SCRIPT_EXT 1
+#define FNV_SCRIPT_EXT_PREF @"FOSEMode"
+#define FNV_SCRIPT_EXT_ENV "FO3_SCRIPT_EXT"
+#define FNV_SCRIPT_EXT_TITLE @"FOSE mode"
+#define FNV_SCRIPT_EXT_TOOLTIP @"Experimental support for Fallout Wanderers Edition 6.03a on GOG 1.7.0.3 and Steam 1.7.0.4. Windows FOSE plugins are unsupported."
+#elif !defined(FNV_GAME_FALLOUT3)
+#define FNV_HAS_SCRIPT_EXT 1
+#define FNV_SCRIPT_EXT_PREF @"NVSEMode"
+#define FNV_SCRIPT_EXT_ENV "FNV_SCRIPT_EXT"
+#define FNV_SCRIPT_EXT_TITLE @"NVSE mode"
+#else
+#define FNV_HAS_SCRIPT_EXT 0
+#endif
+
 static BOOL isMtld3dBackend(void) {
     const char *r = getenv("FNV_RENDERER");
     if (r && strcasecmp(r, "legacy") == 0) return NO;
@@ -144,7 +159,7 @@ typedef struct {
     int firstPersonFov;          // 55..75  (fDefault1stPersonFOV)
     FNVDisplayMode displayMode;
     BOOL disableMouseAccel;
-    BOOL nvseMode;
+    BOOL scriptExtMode;
     BOOL skipLauncher;
 
     // Enhanced Visuals (Metal) -- native Metal SceneFX, persisted independently of the quality preset.
@@ -496,9 +511,9 @@ static FalloutOptions loadFalloutOptions(void) {
     if (fxDof) fx.dof = [fxDof boolValue] ? 1 : 0;
     opts.sceneFX = fx;
     opts.sceneFXPreset = FNVSceneFXPresetForConfig(fx);
-#ifndef FNV_GAME_FALLOUT3
-    id nvObj = [ud objectForKey:prefKey(@"NVSEMode")];
-    opts.nvseMode = nvObj ? [nvObj boolValue] : NO;
+#if FNV_HAS_SCRIPT_EXT
+    id extObj = [ud objectForKey:prefKey(FNV_SCRIPT_EXT_PREF)];
+    opts.scriptExtMode = extObj ? [extObj boolValue] : NO;
 #endif
 
     const char *envPreset = getenv("FNV_PRESET");
@@ -545,9 +560,9 @@ static FalloutOptions loadFalloutOptions(void) {
     }
     const char *envMA = getenv("FNV_MOUSE_ACCEL");
     if (envMA && envMA[0]) opts.disableMouseAccel = (atoi(envMA) == 0);
-#ifndef FNV_GAME_FALLOUT3
-    const char *envNvse = getenv("FNV_SCRIPT_EXT");
-    if (envNvse && envNvse[0]) opts.nvseMode = (atoi(envNvse) != 0);
+#if FNV_HAS_SCRIPT_EXT
+    const char *envExt = getenv(FNV_SCRIPT_EXT_ENV);
+    if (envExt && envExt[0]) opts.scriptExtMode = (atoi(envExt) != 0);
 #endif
     const char *envBorderless = getenv("FNV_BORDERLESS");
     if (envBorderless && envBorderless[0] && atoi(envBorderless) != 0) {
@@ -615,8 +630,8 @@ static void saveFalloutOptions(FalloutOptions opts) {
     [ud setInteger:opts.displayMode forKey:prefKey(@"DisplayMode")];
     [ud setBool:(opts.displayMode != FNVDisplayModeWindowed) forKey:prefKey(@"Fullscreen")];
     [ud setBool:opts.disableMouseAccel forKey:prefKey(@"DisableMouseAccel")];
-#ifndef FNV_GAME_FALLOUT3
-    [ud setBool:opts.nvseMode forKey:prefKey(@"NVSEMode")];
+#if FNV_HAS_SCRIPT_EXT
+    [ud setBool:opts.scriptExtMode forKey:prefKey(FNV_SCRIPT_EXT_PREF)];
 #endif
     [ud setBool:opts.skipLauncher forKey:prefKey(@"SkipLauncher")];
 
@@ -667,7 +682,7 @@ static void saveFalloutOptions(FalloutOptions opts) {
 @property (nonatomic, strong) NSTextField *firstPersonFovValueLabel;
 @property (nonatomic, strong) NSTextField *fovTipLabel;
 @property (nonatomic, strong) NSButton *mouseAccelCheck;
-@property (nonatomic, strong) NSButton *nvseModeCheck;
+@property (nonatomic, strong) NSButton *scriptExtModeCheck;
 @property (nonatomic, strong) NSButton *skipLauncherCheck;
 
 // Enhanced Visuals (Metal): SceneFX preset row + Customize… modal sheet.
@@ -1422,9 +1437,11 @@ static void saveFalloutOptions(FalloutOptions opts) {
     opts.firstPersonFov = clampInt((int)llround(self.firstPersonFovSlider.doubleValue), 55, 75);
     opts.displayMode = (FNVDisplayMode)self.displayPopup.selectedItem.tag;
     opts.disableMouseAccel = (self.mouseAccelCheck.state == NSControlStateValueOn);
-    if (self.nvseModeCheck) {
-        opts.nvseMode = (self.nvseModeCheck.state == NSControlStateValueOn);
+#if FNV_HAS_SCRIPT_EXT
+    if (self.scriptExtModeCheck) {
+        opts.scriptExtMode = (self.scriptExtModeCheck.state == NSControlStateValueOn);
     }
+#endif
     opts.skipLauncher = (self.skipLauncherCheck.state == NSControlStateValueOn);
     opts.sceneFX = self.workingSceneFX;
     opts.sceneFXPreset = FNVSceneFXPresetForConfig(opts.sceneFX);
@@ -1476,9 +1493,9 @@ static void saveFalloutOptions(FalloutOptions opts) {
     if (getenv("FNV_WINDOWED")) opts.displayMode = FNVDisplayModeWindowed;
     const char *envMA = getenv("FNV_MOUSE_ACCEL");
     if (envMA && envMA[0]) opts.disableMouseAccel = (atoi(envMA) == 0);
-#ifndef FNV_GAME_FALLOUT3
-    const char *envNvse = getenv("FNV_SCRIPT_EXT");
-    if (envNvse && envNvse[0]) opts.nvseMode = (atoi(envNvse) != 0);
+#if FNV_HAS_SCRIPT_EXT
+    const char *envExt = getenv(FNV_SCRIPT_EXT_ENV);
+    if (envExt && envExt[0]) opts.scriptExtMode = (atoi(envExt) != 0);
 #endif
     const char *envFpsLaunch = getenv("FNV_MAX_FPS");
     if (envFpsLaunch && envFpsLaunch[0]) {
@@ -1560,10 +1577,10 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
     self.workingOpts = opts;
     self.workingSceneFX = opts.sceneFX;
 
-#ifdef FNV_GAME_FALLOUT3
-    CGFloat extraH = 14;
-#else
+#if FNV_HAS_SCRIPT_EXT
     CGFloat extraH = 38;
+#else
+    CGFloat extraH = 14;
 #endif
     const CGFloat fpsH = 62;
     const CGFloat casH = 31;
@@ -1837,12 +1854,15 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
     mouseTip.frame = NSMakeRect(42, 79 + extraH, 414, 28);
     [cv addSubview:mouseTip];
 
-#ifndef FNV_GAME_FALLOUT3
-    self.nvseModeCheck = [NSButton checkboxWithTitle:@"NVSE mode"
+#if FNV_HAS_SCRIPT_EXT
+    self.scriptExtModeCheck = [NSButton checkboxWithTitle:FNV_SCRIPT_EXT_TITLE
                                               target:nil action:nil];
-    self.nvseModeCheck.frame = NSMakeRect(24, 92, 432, 18);
-    self.nvseModeCheck.state = opts.nvseMode ? NSControlStateValueOn : NSControlStateValueOff;
-    [cv addSubview:self.nvseModeCheck];
+    self.scriptExtModeCheck.frame = NSMakeRect(24, 92, 432, 18);
+    self.scriptExtModeCheck.state = opts.scriptExtMode ? NSControlStateValueOn : NSControlStateValueOff;
+#ifdef FNV_SCRIPT_EXT_TOOLTIP
+    self.scriptExtModeCheck.toolTip = FNV_SCRIPT_EXT_TOOLTIP;
+#endif
+    [cv addSubview:self.scriptExtModeCheck];
 #endif
 
     self.skipLauncherCheck = [NSButton checkboxWithTitle:@"Skip this window on next launch (hold Option ⌥ to reopen)"
@@ -1887,8 +1907,8 @@ static NSString *const kReShadePresetPrefSuffix = @"ReShadePreset";
                           outW:(unsigned)outW
                           outH:(unsigned)outH {
     FalloutOptions opts = self.hasSavedOpts ? self.savedOpts : loadFalloutOptions();
-#ifndef FNV_GAME_FALLOUT3
-    setenv("FNV_SCRIPT_EXT", opts.nvseMode ? "1" : "0", 1);
+#if FNV_HAS_SCRIPT_EXT
+    setenv(FNV_SCRIPT_EXT_ENV, opts.scriptExtMode ? "1" : "0", 1);
 #endif
     NSFileManager *fm = NSFileManager.defaultManager;
 

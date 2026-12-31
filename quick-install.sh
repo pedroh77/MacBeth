@@ -2320,11 +2320,14 @@ GEN_DIR="$TRANS_WORK/generated"
 mkdir -p "$TRANS_WORK"
 
 # Ensure the FNV-Mac-Extension git submodule is populated and matches the commit
-# pinned by this checkout when building Fallout: New Vegas with FME enabled, so
+# pinned by this checkout when building either native script extension, so
 # plain `git clone` / `git pull` (without --recurse-submodules) keeps working.
-if [ "$GAME_ID" = fnv ] && [ "$LEGACY_SCRIPT_EXT" = no ]; then
+if { [ "$GAME_ID" = fnv ] && [ "$LEGACY_SCRIPT_EXT" = no ]; } ||
+   { [ "$GAME_ID" = fallout3 ] && { [ "$ACTUAL_SHA" = "$F3_GOG_EXE_SHA256" ] || [ "$ACTUAL_SHA" = "$F3_STEAM_EXE_SHA256" ]; }; }; then
 	FME_NEEDS_SUBMODULE_SYNC=no
-	if [ ! -f "$SCRIPT_DIR/upstream/fme/fme.c" ]; then
+	FME_ENTRY=fme.c
+	if [ "$GAME_ID" = fallout3 ]; then FME_ENTRY=fme_fose.c; fi
+	if [ ! -f "$SCRIPT_DIR/upstream/fme/$FME_ENTRY" ]; then
 		FME_NEEDS_SUBMODULE_SYNC=yes
 	elif [ -e "$SCRIPT_DIR/.git" ]; then
 		case "$(git -C "$SCRIPT_DIR" submodule status -- upstream/fme 2>/dev/null || true)" in
@@ -2341,13 +2344,13 @@ if [ "$GAME_ID" = fnv ] && [ "$LEGACY_SCRIPT_EXT" = no ]; then
 					git -C "$SCRIPT_DIR" submodule update --init upstream/fme \
 					|| die "Failed to update the FNV-Mac-Extension submodule (upstream/fme)." \
 						"Run: git -C \"$SCRIPT_DIR\" submodule update --init upstream/fme" \
-						"Or pass --legacy-script-ext to build without FNV-Mac-Extension."
+						"For New Vegas only, --legacy-script-ext also allows building without FNV-Mac-Extension."
 			fi
 		else
 			die "FNV-Mac-Extension sources (upstream/fme) are missing." \
 				"GitHub ZIP downloads do not include git submodules. Clone via git instead:" \
 				"  git clone --recurse-submodules https://github.com/pedroh77/MacBeth.git" \
-				"Or pass --legacy-script-ext to build without FNV-Mac-Extension."
+				"For New Vegas only, --legacy-script-ext also allows building without FNV-Mac-Extension."
 		fi
 	fi
 fi
