@@ -254,6 +254,7 @@ static inline U PACKSSDW(U a, U b, int n) { U r = 0; int k = n / 4; for (int i =
 #endif
 static inline U RSQRTSS(U d, U s) { return SETF(d, 0, 1.0f / sqrtf(LANEF(s, 0))); }
 static inline U PSHUFLW(U s, U imm) { U r = s & (~(U)0 << 64); for (int i = 0; i < 4; i++) r |= ((s >> (16 * ((int)(imm >> (2 * i)) & 3))) & 0xffff) << (16 * i); return r; }
+static inline U PSHUFHW(U s, U imm) { U r = s & MASK(8); for (int i = 0; i < 4; i++) r |= ((s >> (64 + 16 * ((int)(imm >> (2 * i)) & 3))) & 0xffff) << (64 + 16 * i); return r; }
 
 // ---- fast path (narrow values, cached registers) ----------------------------------------------
 typedef uint64_t V;

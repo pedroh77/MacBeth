@@ -24,7 +24,7 @@ SUPPORTED_OPS = {
 }
 SUPPORTED_USEROPS = {
     "LOCK", "UNLOCK", "rdtsc", "xinuse", "movmskps", "minps", "maxps", "divps", "rsqrtps",
-    "rcpps", "rsqrtss", "sqrtps", "paddusw", "pshufb", "pshuflw", "psllw", "packssdw",
+    "rcpps", "rsqrtss", "sqrtps", "paddusw", "pshufb", "pshuflw", "pshufhw", "psllw", "packssdw",
     "fsin", "fcos", "fptan", "fpatan", "fscale", "log2", "f2xm1",
 }
 
@@ -67,7 +67,7 @@ def _callother_supported(name, out, args):
     arity = {
         "movmskps": 1, "rsqrtps": 1, "rcpps": 1, "rsqrtss": 1, "sqrtps": 1,
         "minps": 2, "maxps": 2, "divps": 2, "paddusw": 2,
-        "pshufb": 2, "psllw": 2, "packssdw": 2, "pshuflw": 3,
+        "pshufb": 2, "psllw": 2, "packssdw": 2, "pshuflw": 3, "pshufhw": 3,
         "fsin": 1, "fcos": 1, "fptan": 1, "fpatan": 2, "fscale": 2, "log2": 1,
         "f2xm1": 1,
     }.get(name)
@@ -132,7 +132,7 @@ def summarize_regs(fn, userops=(), hook_addrs=(), no_st=False):
                         uop = None
                     if not isinstance(uop, str):
                         opaque = True
-                    elif "_avx512" in uop or "_avx2" in uop:
+                    elif "_avx512" in uop or "_avx2" in uop or uop == "pcmpistri":
                         has_avx_trap = True
                     elif uop not in SUPPORTED_USEROPS or not _callother_supported(uop, out, inputs[1:]):
                         opaque = True
