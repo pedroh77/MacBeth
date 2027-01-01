@@ -13,6 +13,8 @@ outside the app bundle, so installing mods never changes a signed `.app`.
 | Load-order sorter | `macos/FNVPluginSorter.{h,m}` | `TES4` headers, LOOT v0.26 masterlist, topological sort |
 | Nexus Mods client | `macos/FNVNexusClient.{h,m}`, `macos/FNVApp.m`, `tools/build.py` | API v1, `nxm://` handling, downloads |
 | Modlist interchange | `macos/FNVModlistIO.{h,m}` | `.macbethlist.json`, Wabbajack / Collections inspection |
+| Wabbajack & batch download queue | `macos/FNVWabbajack.{h,m}`, `macos/FNVWabbajackWindow.{h,m}`, `macos/FNVWabbajackInstall.{h,m}`, `macos/FNVWabbajackProfile.{h,m}` | Wabbajack gallery/installer, `.macbethlist.json` batch downloads, resumable queue |
+| Script compatibility scanners | `upstream/recomp/host/fme_macbeth_shim.{h,c}`, `upstream/recomp/host/skse_compat.c`, `upstream/recomp/host/skse_compat_table.h` | in-process FNV (FME) and Skyrim (SKSE/Papyrus) Scripts column |
 | Save diagnostics (Skyrim) | `macos/FNVSaveDiagnostics.{h,m}`, `macos/FNVSaveDiagnosticsWindow.{h,m}`, `upstream/recomp/host/skyrim_{bsa,pex,save_reader}.{h,c}` | read-only `.ess` & `.macbeth-skse` compatibility analysis |
 
 ## Design philosophy & why native VFS instead of symlinks
@@ -216,6 +218,10 @@ Sorting is Foundation-only and offline-first:
 * **Streaming SHA-256.** 64 KiB chunks through `CC_SHA256`; archives are matched by exact or
   case-insensitive file name first, then by a SHA-256 scan over the files present in
   `Downloads/<Game>/`, so a renamed download still resolves.
+* **Batch Nexus downloads for `.macbethlist.json`.** Missing files with recorded Nexus ids enter
+  the resumable Download Queue; Premium accounts download automatically, while free accounts use a
+  sequential browser / `nxm://` confirmation flow. Recorded archive SHA-256 values are verified
+  before the files are accepted, and the queue remains available from the Profiles menu.
 * **Wabbajack / Nexus Collections inspector.** Parses a `.wabbajack` package, a raw Wabbajack JSON,
   a Nexus `collection.json`, and `.7z`/`.zip` archives containing either (via `/usr/bin/bsdtar`,
   no network). Every entry gets an ARM64 verdict: compatible, *ships a Windows x86 DLL / script
@@ -271,9 +277,14 @@ Sorting is Foundation-only and offline-first:
 
 ### Phase 3D — FME script compatibility & smarter binary classification
 
-Wired to the native FNV-Mac-Extension (`upstream/fme/`), in-process and subprocess-free. Everything
-here is gated on `fme_macbeth_compat_available()`, so Fallout 3, Oblivion, Skyrim and
-`--legacy-script-ext` builds keep exactly the table, columns and warnings they had.
+Wired to the native FNV-Mac-Extension (`upstream/fme/`), in-process and subprocess-free. FME-specific
+binary classification and last-run TSV reporting remain gated on `WITH_FME`. Under `WITH_SKSE`
+(Skyrim Classic), `fme_macbeth_compat_available()` and `fme_macbeth_compat_scan_plugin()` in
+`fme_macbeth_shim.c` route to `skse_compat_scan_plugin()`, which scans matching BSAs, loose
+`Scripts/*.pex` files and `SKSE/Plugins/*.dll` against `skse_papyrus.c` and
+`skse_compat_table.h`. Results are cached by plugin and matching `.bsa` size/mtime; the summary label
+shows **SKSE: On/Off**, and the badge tooltip notes when SKSE is disabled. Fallout 3, Oblivion and
+`--legacy-script-ext` builds keep the original table without the Scripts column.
 
 * **In-process scanner bridge.** `upstream/recomp/host/fme_macbeth_shim.{h,c}` expose
   `fme_macbeth_compat_scan_plugin()` (a serialised forward to `upstream/fme/fme_compat.c`'s
@@ -300,6 +311,16 @@ here is gated on `fme_macbeth_compat_available()`, so Fallout 3, Oblivion, Skyri
   `FNVModCompatProvidedByFme` (compatible, installable) and explains JIP LN / JohnnyGuitar as partial
   support, instead of calling the whole mod un-runnable.
 
+### Phase 3E — Skyrim read-only Save Diagnostics (FNVSaveDiagnostics, FNVSaveDiagnosticsWindow)
+
+Skyrim's **Save Diagnostics…** button appears in the Mod Manager bottom bar. The analyzer is strictly
+read-only: it does not modify saves, sidecars, game files or installed mods. Its parsers read
+`TESV_SAVEGAME` v9 saves, `.macbeth-skse` v1/v2 sidecars, BSA v103/v104 archives and PEX scripts.
+VFS precedence resolution accounts for `.mohidden` files and disabled mods; Papyrus logs can be
+correlated with the save and compared across a reload. Reports export as JSON, CSV or text, with
+optional redaction. For USLEEP 3.0.16 save troubleshooting and the distinction between mod and save
+compatibility, see [Skyrim Save Diagnostics](SKYRIM-SAVE-DIAGNOSTICS.md).
+
 ## Automated verification suite
 
 All suites are self-contained: they compile the real implementation against a synthetic fixture
@@ -311,20 +332,23 @@ root and need no game files, no network access and no built `.app`.
 | FOMOD parser | `python3 tests/fomod_parser_test.py` | `ModuleConfig.xml` / `info.xml` encodings, group types, dependency flags, `conditionalFileInstalls`, priority merge, choice replay | 67 |
 | Plugin sorter | `python3 tests/plugin_sorter_test.py` | `TES4` header parse (20/24-byte), DLC order, Kahn tiers, LOOT YAML (anchors, groups, `after`/`req`/`inc`, messages, regex), tri-state conditions, `userlist.json`, cycle handling | 113 |
 | Nexus client | `python3 tests/nexus_client_test.py` | `nxm://` and web URL parsing, domain/gameDir mapping, archive-name mod-id guessing, version comparison, `nexus.json` `0600` permissions, JSON parsers | 157 |
-| Modlist IO | `python3 tests/modlist_io_test.py` | `.macbethlist.json` round-trip, streaming SHA-256, cached-archive resolution, Wabbajack / Collection inspection, x86-DLL flagging, FME-aware verdicts | 136 |
+| Modlist IO | `python3 tests/modlist_io_test.py` | `.macbethlist.json` round-trip, streaming SHA-256, cached-archive resolution, Wabbajack / Collection inspection, x86-DLL flagging, FME-aware verdicts | 231 |
 | FME compatibility | `python3 tests/fme_compat_bridge_test.py` | in-process scan bridge: PLAIN / OK / PARTIAL / NO over synthetic TES4+SCPT+SCDA plugins, report text, `fme_missing.tsv` last-run (filtered and not), non-FME build reports unavailable | 51 |
 | Binary classifier | `python3 tests/fme_binary_classify_test.py` | `FNVClassifyModBinaries`: unprovided x86 DLL/ASI, FME-provided extender DLLs, native `Data/FME/Plugins/*.dylib`, `.mohidden`, case-insensitivity, Data-root `fme`/`dylib` | 30 |
 
-**Total: 639 checks.** The Objective-C suites print `N checks, 0 failures`; the VFS and FME-bridge
+**Total: 734 checks.** The Objective-C suites print `N checks, 0 failures`; the VFS and FME-bridge
 suites print one `PASS`/`FAIL` line per check. Every suite exits non-zero on failure, so they compose
 into `bash tests/run.sh` and CI as-is.
 
+Additional offline Skyrim/SKSE/Save Diagnostics suites include `skse_scripts_test.py`,
+`skse_test.py`, `skyrim_array_assignment_test.py`, `skyrim_save_reader_test.py`,
+`skyrim_save_diagnostics_test.py` and `skyrim_save_diagnostics_ui_test.py`; FOSE suites include
+`fose_test.py` and `fose_install_test.py`.
+
 ## Possible future improvements (Phase 4+)
 
-* **Batch Nexus downloads.** Turn a `.macbethlist.json` or an inspected Nexus Collection into a
-  queue: a single-click multi-file download for Premium keys, and a sequential browser-opener flow
-  for free accounts, both landing in `Downloads/<Game>/` so the existing install path can replay
-  the list without further interaction.
+* **Nexus Collections batch downloads.** Turn an inspected Nexus Collection into a resumable queue;
+  `.macbethlist.json` batch downloads are implemented in Phase 3B.
 * **BSA browser & virtual BSA-vs-loose conflicts.** Enumerate archive contents, and report when a
   loose mod file overrides an asset packed inside a vanilla or mod `.bsa`, the case Archive
   Invalidation exists to handle and the one place where "which file actually wins" is currently

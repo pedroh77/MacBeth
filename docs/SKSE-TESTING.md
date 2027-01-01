@@ -12,6 +12,8 @@ This experimental mode targets [SkyUI 5.1](https://www.nexusmods.com/skyrim/mods
 
 `macos/OptionsSkyrim.m` persists the checkbox as `SkyrimSKSEMode` (default off), lets `SKYRIM_SCRIPT_EXT=0/1` override it for one launch, and preserves an explicit `bGamepadEnable=0` (preferring `[MAIN]` over other sections).
 
+The dedicated SKSE mode row in `OptionsSkyrim.m` is reflected by the Mod Manager's **SKSE: On/Off** summary indicator. Its Papyrus **Scripts** compatibility column is implemented by `upstream/recomp/host/skse_compat.c` and `skse_compat_table.h`, routed through `fme_macbeth_shim.c` under `WITH_SKSE`; it reports mod compatibility, not save compatibility. **Save Diagnostics…** is a separate, read-only tool for save compatibility; see [Skyrim Save Diagnostics](SKYRIM-SAVE-DIAGNOSTICS.md), including the USLEEP 3.0.16 troubleshooting example. That example found 27 missing script types and 119 runtime warnings from previously removed scripted mods identically with or without USLEEP; resaving/reloading a disposable test cleared 52 removed variables and 15 `ObjectReference` → `Actor` type changes, while 12 `CritterSpawn..OnLoad` stack warnings persisted. The native Papyrus implementation includes `Game.GetModByName` and the object-array element assignment fix covered by `tests/skyrim_array_assignment_test.py`.
+
 To return to vanilla, disable both SKSE mode and SkyUI and use an unmodified save. Keep each `.macbeth-skse` sidecar file next to its matching `.ess` save. Version 2 `.macbeth-skse` sidecars record the active plugin table alongside event registrations and remap mod-index bytes on load (dropping handles from uninstalled plugins while preserving `0xFF` dynamic forms); legacy v1 sidecars remain readable without remapping.
 
 ## Audio muting and isolation
@@ -27,7 +29,9 @@ To return to vanilla, disable both SKSE mode and SkyUI and use an unmodified sav
 Run these from the repository root (no game assets required):
 
 ```sh
-for t in skse_scripts_test skse_test skse_qa_test skse_crafting_qa_test audio_mute_test \
+for t in skse_scripts_test skse_test skse_qa_test skse_crafting_qa_test \
+         skyrim_array_assignment_test skyrim_save_reader_test \
+         skyrim_save_diagnostics_test skyrim_save_diagnostics_ui_test audio_mute_test \
          mtld3d_fastpath_test script_ext_patch_test script_ext_test fose_test \
          fme_shim_test fme_compat_bridge_test fme_binary_classify_test \
          fme_ui_path_test modlist_io_test; do
