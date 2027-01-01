@@ -8,6 +8,7 @@ extern int skse_active, skse_trace;
 void skse_init(void);
 void skse_hook(CPU *, uint32_t, uint32_t, uint32_t);
 void skse_papyrus(CPU *, uint32_t);
+int skse_papyrus_is_implemented(const char *owner, const char *name);
 void skse_movie(CPU *, uint32_t);
 void skse_translate(CPU *, uint32_t);
 void skse_extend_item(CPU *, uint32_t, uint32_t, uint32_t);

@@ -506,7 +506,11 @@ static void FNVClassifyModBinaries(NSString *root,
     NSMutableArray<NSString *> *provided = [NSMutableArray array];
     NSMutableArray<NSString *> *unprovided = [NSMutableArray array];
     __block BOOL hasNativeDylib = NO;
+#ifdef WITH_FME
     BOOL fmeAvailable = fme_macbeth_compat_available() != 0;
+#else
+    BOOL fmeAvailable = NO;
+#endif
     NSDictionary<NSString *, NSString *> *fmeProvided = fmeAvailable ? FNVFmeProvidedDlls() : @{};
 
     if (FNVIsDirectory(root)) {
@@ -2095,10 +2099,20 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
     for (FNVPluginRow *row in self.plugins) {
         if (row.enabled) pluginCount++;
     }
-    self.summaryLabel.stringValue = [NSString stringWithFormat:@"%@ · %lu mods (%lu active) · %lu plugins",
+    NSString *skseTag = @"";
+#ifdef WITH_SKSE
+    if (FNVIsSkyrim(self.gameDir)) {
+        const char *envSkse = getenv("SKYRIM_SCRIPT_EXT");
+        BOOL skseOn = (envSkse && envSkse[0])
+            ? (atoi(envSkse) != 0)
+            : [NSUserDefaults.standardUserDefaults boolForKey:@"SkyrimSKSEMode"];
+        skseTag = skseOn ? @" · SKSE: On" : @" · SKSE: Off";
+    }
+#endif
+    self.summaryLabel.stringValue = [NSString stringWithFormat:@"%@ · %lu mods (%lu active) · %lu plugins%@",
                                      self.activeProfile ?: kFNVDefaultProfileName,
                                      (unsigned long)modCount, (unsigned long)active,
-                                     (unsigned long)pluginCount];
+                                     (unsigned long)pluginCount, skseTag];
     [self updateOverwriteButton];
 }
 
@@ -2214,13 +2228,22 @@ static BOOL FNVSearchMatches(NSString *needle, NSArray<NSString *> *haystacks) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSDictionary *attributes = [fm attributesOfItemAtPath:path error:NULL];
     if (!attributes) return [path.lowercaseString stringByAppendingString:@"|?"];
-    NSString *tsvPath = [self fmeMissingTsvPath];
-    NSDictionary *tsvAttr = tsvPath.length ? [fm attributesOfItemAtPath:tsvPath error:NULL] : nil;
-    unsigned long long tsvSize = tsvAttr ? tsvAttr.fileSize : 0;
-    long long tsvMtime = tsvAttr ? (long long)tsvAttr.fileModificationDate.timeIntervalSince1970 : 0;
+    unsigned long long auxSize = 0;
+    long long auxMtime = 0;
+    if (FNVIsSkyrim(self.gameDir)) {
+        NSString *bsaPath = [path.stringByDeletingPathExtension stringByAppendingPathExtension:@"bsa"];
+        NSDictionary *bsaAttr = [fm attributesOfItemAtPath:bsaPath error:NULL];
+        auxSize = bsaAttr ? bsaAttr.fileSize : 0;
+        auxMtime = bsaAttr ? (long long)bsaAttr.fileModificationDate.timeIntervalSince1970 : 0;
+    } else {
+        NSString *tsvPath = [self fmeMissingTsvPath];
+        NSDictionary *tsvAttr = tsvPath.length ? [fm attributesOfItemAtPath:tsvPath error:NULL] : nil;
+        auxSize = tsvAttr ? tsvAttr.fileSize : 0;
+        auxMtime = tsvAttr ? (long long)tsvAttr.fileModificationDate.timeIntervalSince1970 : 0;
+    }
     return [NSString stringWithFormat:@"%@|%llu|%lld|%llu|%lld", path.lowercaseString,
             attributes.fileSize, (long long)attributes.fileModificationDate.timeIntervalSince1970,
-            tsvSize, tsvMtime];
+            auxSize, auxMtime];
 }
 
 // The scan itself, as a pure function of its arguments: no `self`, no UI state, so it is safe on the
@@ -2789,6 +2812,21 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
         [tip appendString:@"Called last run and not implemented yet:\n"];
         [tip appendString:plugin.compatLastRun];
     }
+#ifdef WITH_SKSE
+    if (FNVIsSkyrim(self.gameDir) &&
+        (plugin.compatStatus == FME_MACBETH_COMPAT_OK ||
+         plugin.compatStatus == FME_MACBETH_COMPAT_PARTIAL ||
+         plugin.compatStatus == FME_MACBETH_COMPAT_NO)) {
+        const char *envSkse = getenv("SKYRIM_SCRIPT_EXT");
+        BOOL skseOn = (envSkse && envSkse[0])
+            ? (atoi(envSkse) != 0)
+            : [NSUserDefaults.standardUserDefaults boolForKey:@"SkyrimSKSEMode"];
+        if (!skseOn) {
+            if (tip.length) [tip appendString:@"\n\n"];
+            [tip appendString:@"Note: SKSE mode is currently disabled in the launcher."];
+        }
+    }
+#endif
 
     NSTextField *label = [NSTextField labelWithString:text];
     label.font = [NSFont systemFontOfSize:11 weight:NSFontWeightMedium];
@@ -5397,8 +5435,16 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
             : @"This load-order entry has no plugin file (it is listed in plugins.txt but missing).\n"];
     }
     [text appendFormat:@"\nPlugin file: %@\n", plugin.path.length ? plugin.path : @"(not found)"];
-    NSString *tsv = [self fmeMissingTsvPath];
-    if (tsv.length) [text appendFormat:@"Run-time misses: %@\n", tsv];
+    if (FNVIsSkyrim(self.gameDir)) {
+        const char *envSkse = getenv("SKYRIM_SCRIPT_EXT");
+        BOOL skseOn = (envSkse && envSkse[0])
+            ? (atoi(envSkse) != 0)
+            : [NSUserDefaults.standardUserDefaults boolForKey:@"SkyrimSKSEMode"];
+        [text appendFormat:@"SKSE mode: %@ (configured in launcher)\n", skseOn ? @"Enabled" : @"Disabled"];
+    } else {
+        NSString *tsv = [self fmeMissingTsvPath];
+        if (tsv.length) [text appendFormat:@"Run-time misses: %@\n", tsv];
+    }
 
     NSTextView *textView = [self monospacedTextView:text frame:NSMakeRect(0, 0, 620, 380)];
     NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 620, 380)];
@@ -5408,8 +5454,11 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
 
     NSAlert *alert = [[NSAlert alloc] init];
     alert.messageText = [NSString stringWithFormat:@"Script compatibility — %@", plugin.name ?: @""];
-    alert.informativeText = @"What this plugin's compiled scripts call, and whether the native "
-                            @"FNV-Mac-Extension implements it.";
+    alert.informativeText = FNVIsSkyrim(self.gameDir)
+        ? @"What this plugin's Papyrus scripts (.pex) call, and whether MacBeth's native "
+          @"SKSE compatibility layer implements it."
+        : @"What this plugin's compiled scripts call, and whether the native "
+          @"FNV-Mac-Extension implements it.";
     alert.accessoryView = scroll;
     [alert addButtonWithTitle:@"Close"];
     [alert addButtonWithTitle:@"Copy Report"];

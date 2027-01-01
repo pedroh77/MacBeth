@@ -1156,6 +1156,13 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
 
 - (void)modsClicked:(id)sender {
     (void)sender;
+#ifdef WITH_SKSE
+    if (self.scriptExtModeCheck) {
+        BOOL on = (self.scriptExtModeCheck.state == NSControlStateValueOn);
+        [NSUserDefaults.standardUserDefaults setBool:on forKey:kPrefSKSEMode];
+        [NSUserDefaults.standardUserDefaults synchronize];
+    }
+#endif
     [FNVModManager presentFromWindow:self.optionsWindow
                              gameDir:GAME_DIR
                             gameRoot:[FNVModManager defaultGameRootForGameDir:GAME_DIR]
@@ -1353,11 +1360,16 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.workingSceneFX = opts.sceneFX;
 
     const CGFloat vsyncH = 29;
+#ifdef WITH_SKSE
+    const CGFloat skseH = 24;
+#else
+    const CGFloat skseH = 0;
+#endif
     const CGFloat fpsH = 62 + vsyncH;
     const CGFloat casH = 31;
     const CGFloat rsH = 31;
     const CGFloat sfxH = 31;
-    NSRect rect = NSMakeRect(0, 0, 480, 543 + fpsH + casH + rsH + sfxH);
+    NSRect rect = NSMakeRect(0, 0, 480, 543 + fpsH + casH + rsH + sfxH + skseH);
     self.optionsWindow = [[NSWindow alloc] initWithContentRect:rect
                                                      styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable)
                                                        backing:NSBackingStoreBuffered
@@ -1369,7 +1381,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
 
     NSTextField *title = [NSTextField labelWithString:@"Graphics & Input Options"];
     title.font = [NSFont boldSystemFontOfSize:15];
-    title.frame = NSMakeRect(24, 507 + fpsH + casH + rsH + sfxH, 432, 22);
+    title.frame = NSMakeRect(24, 507 + fpsH + casH + rsH + sfxH + skseH, 432, 22);
     [cv addSubview:title];
 
     NSString *dispStr = (self.backingW != self.nativeW || self.backingH != self.nativeH)
@@ -1380,10 +1392,10 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     NSTextField *sub = [NSTextField labelWithString:dispStr];
     sub.font = [NSFont systemFontOfSize:12];
     sub.textColor = NSColor.secondaryLabelColor;
-    sub.frame = NSMakeRect(24, 487 + fpsH + casH + rsH + sfxH, 432, 16);
+    sub.frame = NSMakeRect(24, 487 + fpsH + casH + rsH + sfxH + skseH, 432, 16);
     [cv addSubview:sub];
 
-    NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(24, 478 + fpsH + casH + rsH + sfxH, 432, 1)];
+    NSBox *sep1 = [[NSBox alloc] initWithFrame:NSMakeRect(24, 478 + fpsH + casH + rsH + sfxH + skseH, 432, 1)];
     sep1.boxType = NSBoxSeparator;
     [cv addSubview:sep1];
 
@@ -1400,8 +1412,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
         return p;
     };
 
-    mkLabel(@"Quality Preset:", 444 + fpsH + casH + rsH + sfxH);
-    self.presetPopup = mkPopup(442 + fpsH + casH + rsH + sfxH);
+    mkLabel(@"Quality Preset:", 444 + fpsH + casH + rsH + sfxH + skseH);
+    self.presetPopup = mkPopup(442 + fpsH + casH + rsH + sfxH + skseH);
     [self.presetPopup addItemWithTitle:@"Ultra"]; self.presetPopup.lastItem.tag = 4;
     [self.presetPopup addItemWithTitle:@"High (Recommended)"]; self.presetPopup.lastItem.tag = 3;
     [self.presetPopup addItemWithTitle:@"Medium"]; self.presetPopup.lastItem.tag = 2;
@@ -1411,8 +1423,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.presetPopup.target = self;
     self.presetPopup.action = @selector(presetChanged:);
 
-    mkLabel(@"Render Scale:", 413 + fpsH + casH + rsH + sfxH);
-    self.scalePopup = mkPopup(411 + fpsH + casH + rsH + sfxH);
+    mkLabel(@"Render Scale:", 413 + fpsH + casH + rsH + sfxH + skseH);
+    self.scalePopup = mkPopup(411 + fpsH + casH + rsH + sfxH + skseH);
     struct { NSString *label; NSInteger tag; } scaleItems[] = {
         {@"100% (Native)", 100}, {@"85% (Quality)", 85}, {@"75% (Recommended)", 75},
         {@"67% (Balanced)", 67}, {@"50% (Performance)", 50},
@@ -1433,11 +1445,11 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.resPreviewLabel = [NSTextField labelWithString:@""];
     self.resPreviewLabel.font = [NSFont systemFontOfSize:11];
     self.resPreviewLabel.textColor = NSColor.secondaryLabelColor;
-    self.resPreviewLabel.frame = NSMakeRect(198, 392 + fpsH + casH + rsH + sfxH, 258, 15);
+    self.resPreviewLabel.frame = NSMakeRect(198, 392 + fpsH + casH + rsH + sfxH + skseH, 258, 15);
     [cv addSubview:self.resPreviewLabel];
 
-    mkLabel(@"Upscaler:", 364 + fpsH + casH + rsH + sfxH);
-    self.upscalerPopup = mkPopup(362 + fpsH + casH + rsH + sfxH);
+    mkLabel(@"Upscaler:", 364 + fpsH + casH + rsH + sfxH + skseH);
+    self.upscalerPopup = mkPopup(362 + fpsH + casH + rsH + sfxH + skseH);
     if (isMtld3dBackend()) {
         [self.upscalerPopup addItemWithTitle:@"MetalFX Temporal"]; self.upscalerPopup.lastItem.tag = 2;
     }
@@ -1450,8 +1462,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
         ? @"MetalFX Temporal upscales the 3D scene with subpixel jitter while keeping the HUD at native resolution (replaces SMAA/FXAA/MSAA). MetalFX Spatial upscales the final frame."
         : @"MetalFX Spatial upscales the final frame; Bilinear uses simple linear filtering.";
 
-    mkLabel(@"Sharpness (CAS):", 364 + fpsH + rsH + sfxH);
-    self.sharpnessPopup = mkPopup(362 + fpsH + rsH + sfxH);
+    mkLabel(@"Sharpness (CAS):", 364 + fpsH + rsH + sfxH + skseH);
+    self.sharpnessPopup = mkPopup(362 + fpsH + rsH + sfxH + skseH);
     [self.sharpnessPopup addItemWithTitle:@"Off"]; self.sharpnessPopup.lastItem.tag = 0;
     [self.sharpnessPopup addItemWithTitle:@"Light"]; self.sharpnessPopup.lastItem.tag = 1;
     [self.sharpnessPopup addItemWithTitle:@"Balanced"]; self.sharpnessPopup.lastItem.tag = 2;
@@ -1460,8 +1472,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.sharpnessPopup.toolTip = @"FidelityFX Contrast Adaptive Sharpening (CAS). Restores fine detail after upscaling or at native resolution without ringing.";
 
     // Enhanced Visuals (Metal): preset selector + Customize… sheet for individual effects.
-    mkLabel(@"Enhanced Visuals:", 364 + fpsH + sfxH);
-    self.sceneFXPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(196, 362 + fpsH + sfxH, 160, 26) pullsDown:NO];
+    mkLabel(@"Enhanced Visuals:", 364 + fpsH + sfxH + skseH);
+    self.sceneFXPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(196, 362 + fpsH + sfxH + skseH, 160, 26) pullsDown:NO];
     [cv addSubview:self.sceneFXPopup];
     [self.sceneFXPopup addItemWithTitle:@"Off (zero cost)"]; self.sceneFXPopup.lastItem.tag = FNVSceneFXPresetOff;
     [self.sceneFXPopup addItemWithTitle:@"Subtle"]; self.sceneFXPopup.lastItem.tag = FNVSceneFXPresetSubtle;
@@ -1472,25 +1484,25 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.sceneFXPopup.action = @selector(sceneFXPresetChanged:);
     self.sceneFXPopup.toolTip = @"Native Metal post-processing applied under the HUD before it is drawn. Off is the zero-overhead default; Subtle enables Medium GTAO + Subtle tone mapping; Enhanced (SE Style) enables High GTAO, LDR-safe Bloom, Warm (SE Style) tone mapping, God Rays, and Contact Shadows.";
     NSButton *sfxCustomizeBtn = [NSButton buttonWithTitle:@"Customize…" target:self action:@selector(sceneFXCustomizeClicked:)];
-    sfxCustomizeBtn.frame = NSMakeRect(362, 362 + fpsH + sfxH, 94, 26);
+    sfxCustomizeBtn.frame = NSMakeRect(362, 362 + fpsH + sfxH + skseH, 94, 26);
     sfxCustomizeBtn.toolTip = @"Configure individual Enhanced Visuals (Metal) effects.";
     [cv addSubview:sfxCustomizeBtn];
 
     // Native ReShade: profile-synced preset selector; Manage… opens the Mod Manager.
-    mkLabel(@"ReShade:", 364 + fpsH);
-    self.reshadePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(196, 362 + fpsH, 168, 26) pullsDown:NO];
+    mkLabel(@"ReShade:", 364 + fpsH + skseH);
+    self.reshadePopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(196, 362 + fpsH + skseH, 168, 26) pullsDown:NO];
     [cv addSubview:self.reshadePopup];
     self.reshadePopup.toolTip = [FNVReShade isCompilerAvailable]
         ? @"Native Metal ReShade preset, saved to the active profile. Manage… (or Mods…) imports presets and downloads shader packs. Press Shift+F2 (or Home) in-game for the overlay, Shift+F10 to toggle effects."
         : @"libmacbeth_reshade.dylib not found. Build or bundle it to enable native ReShade.";
     NSButton *manageBtn = [NSButton buttonWithTitle:@"Manage…" target:self action:@selector(modsClicked:)];
-    manageBtn.frame = NSMakeRect(370, 362 + fpsH, 86, 26);
+    manageBtn.frame = NSMakeRect(370, 362 + fpsH + skseH, 86, 26);
     manageBtn.toolTip = @"Open the Mod Manager to import ReShade presets and download shader packs.";
     [cv addSubview:manageBtn];
     [self populateReShadePresets];
 
-    mkLabel(@"Anti-Aliasing:", 333 + fpsH);
-    self.aaPopup = mkPopup(331 + fpsH);
+    mkLabel(@"Anti-Aliasing:", 333 + fpsH + skseH);
+    self.aaPopup = mkPopup(331 + fpsH + skseH);
     [self.aaPopup addItemWithTitle:@"Off"]; self.aaPopup.lastItem.tag = 0;
     [self.aaPopup addItemWithTitle:@"SMAA (Post-Process)"]; self.aaPopup.lastItem.tag = 1;
     [self.aaPopup addItemWithTitle:@"FXAA (Fast, Post-Process)"]; self.aaPopup.lastItem.tag = 2;
@@ -1501,8 +1513,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     }
     if (![self.aaPopup selectItemWithTag:opts.antiAliasing]) [self.aaPopup selectItemWithTag:0];
 
-    mkLabel(@"Anisotropic Filtering:", 302 + fpsH);
-    self.anisoPopup = mkPopup(300 + fpsH);
+    mkLabel(@"Anisotropic Filtering:", 302 + fpsH + skseH);
+    self.anisoPopup = mkPopup(300 + fpsH + skseH);
     [self.anisoPopup addItemWithTitle:@"16 Samples (Max)"]; self.anisoPopup.lastItem.tag = 16;
     [self.anisoPopup addItemWithTitle:@"8 Samples"]; self.anisoPopup.lastItem.tag = 8;
     [self.anisoPopup addItemWithTitle:@"4 Samples"]; self.anisoPopup.lastItem.tag = 4;
@@ -1510,8 +1522,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     [self.anisoPopup addItemWithTitle:@"Off (best performance)"]; self.anisoPopup.lastItem.tag = 0;
     if (![self.anisoPopup selectItemWithTag:opts.anisotropy]) [self.anisoPopup selectItemWithTag:8];
 
-    mkLabel(@"Display Mode:", 271 + fpsH);
-    self.displayPopup = mkPopup(269 + fpsH);
+    mkLabel(@"Display Mode:", 271 + fpsH + skseH);
+    self.displayPopup = mkPopup(269 + fpsH + skseH);
     [self.displayPopup addItemWithTitle:@"Fullscreen"]; self.displayPopup.lastItem.tag = FNVDisplayModeFullscreen;
     [self.displayPopup addItemWithTitle:(self.fullPanelH > self.nativeH) ? @"Borderless Fullscreen (Full Panel)" : @"Borderless Fullscreen"];
     self.displayPopup.lastItem.tag = FNVDisplayModeBorderlessFullscreen;
@@ -1524,8 +1536,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.displayPopup.toolTip = @"Fullscreen uses a native macOS Space and triggers Game Mode. Borderless Fullscreen covers the full panel including beside the camera notch, but macOS Game Mode and Spaces will not engage, and Skyrim's top compass may sit behind the camera housing.";
     [self updateOptionsPreview];
 
-    mkLabel(@"Frame Rate Limit:", 302 + vsyncH);
-    self.fpsPopup = mkPopup(300 + vsyncH);
+    mkLabel(@"Frame Rate Limit:", 302 + vsyncH + skseH);
+    self.fpsPopup = mkPopup(300 + vsyncH + skseH);
     [self.fpsPopup addItemWithTitle:@"60 FPS (Default)"]; self.fpsPopup.lastItem.tag = 60;
     [self.fpsPopup addItemWithTitle:@"80 FPS (ProMotion)"]; self.fpsPopup.lastItem.tag = 80;
     [self.fpsPopup addItemWithTitle:@"90 FPS"]; self.fpsPopup.lastItem.tag = 90;
@@ -1534,8 +1546,8 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     if (![self.fpsPopup selectItemWithTag:opts.maxFps]) [self.fpsPopup selectItemWithTag:60];
     self.fpsPopup.toolTip = @"Above 60 FPS automatically enables the dynamic Skyrim Havok Fix (adjusts fMaxTime and fMaxTimeComplex per frame; 120 FPS is the recommended safe maximum). 120 Hz Apple ProMotion panels only step at 60 / 80 / 120 Hz, so 90 FPS rounds down to 80 Hz: pick 80 FPS (ProMotion) for an exact cadence.";
 
-    mkLabel(@"Frame Generation:", 271 + vsyncH);
-    self.lsfgPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(196, 269 + vsyncH, 192, 26) pullsDown:NO];
+    mkLabel(@"Frame Generation:", 271 + vsyncH + skseH);
+    self.lsfgPopup = [[NSPopUpButton alloc] initWithFrame:NSMakeRect(196, 269 + vsyncH + skseH, 192, 26) pullsDown:NO];
     [cv addSubview:self.lsfgPopup];
     [self.lsfgPopup addItemWithTitle:@"Off"]; self.lsfgPopup.lastItem.tag = 0;
     [self.lsfgPopup addItemWithTitle:@"Apple Frame Gen 2x (Performance)"]; self.lsfgPopup.lastItem.tag = 3;
@@ -1552,19 +1564,19 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.lsfgPopup.toolTip = @"Apple Frame Gen (Performance) runs off-GPU on the Neural Engine (macOS 26+) — recommended for base M1/M2 Macs. Apple Frame Gen 2x (Quality · GPU) runs MetalFX Frame Interpolation on the GPU with real scene depth, camera motion vectors, and native HUD separation — best on stronger Apple Silicon GPUs. LSFG 3.1 requires libLSFGBridge.dylib and your own Lossless.dll from Steam (Lossless Scaling).";
 
     self.lsfgDllBtn = [NSButton buttonWithTitle:@"DLL…" target:self action:@selector(chooseLSFGDll:)];
-    self.lsfgDllBtn.frame = NSMakeRect(392, 268 + vsyncH, 64, 28);
+    self.lsfgDllBtn.frame = NSMakeRect(392, 268 + vsyncH + skseH, 64, 28);
     const char *foundDll = fnv_lsfg_find_dll();
     self.lsfgDllBtn.toolTip = foundDll ? [NSString stringWithFormat:@"Lossless.dll: %s", foundDll] : @"Locate your Lossless.dll from Lossless Scaling";
     [cv addSubview:self.lsfgDllBtn];
 
     self.vsyncCheck = [NSButton checkboxWithTitle:@"Vertical Sync" target:nil action:nil];
-    self.vsyncCheck.frame = NSMakeRect(196, 272, 260, 18);
+    self.vsyncCheck.frame = NSMakeRect(196, 272 + skseH, 260, 18);
     self.vsyncCheck.state = opts.vsync ? NSControlStateValueOn : NSControlStateValueOff;
     self.vsyncCheck.toolTip = @"iPresentInterval. Vertical Sync eliminates screen tearing by pacing presents to the display refresh, but below 60 FPS it can drop to half rate (30 FPS); turning it off avoids those half-rate drops and reduces input latency. Recommended off when using a frame limiter or Frame Generation.";
     [cv addSubview:self.vsyncCheck];
 
-    mkLabel(@"FOV Preset:", 240);
-    self.fovPresetPopup = mkPopup(238);
+    mkLabel(@"FOV Preset:", 240 + skseH);
+    self.fovPresetPopup = mkPopup(238 + skseH);
     [self.fovPresetPopup addItemWithTitle:@"Original (65° / 65°)"]; self.fovPresetPopup.lastItem.tag = 1;
     [self.fovPresetPopup addItemWithTitle:@"Expanded (85° / 80°)"]; self.fovPresetPopup.lastItem.tag = 2;
     [self.fovPresetPopup addItemWithTitle:@"Wide (95° / 85°)"]; self.fovPresetPopup.lastItem.tag = 3;
@@ -1574,9 +1586,9 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.fovPresetPopup.target = self;
     self.fovPresetPopup.action = @selector(fovPresetChanged:);
 
-    mkLabel(@"World FOV:", 211);
+    mkLabel(@"World FOV:", 211 + skseH);
     self.worldFovSlider = [NSSlider sliderWithValue:opts.worldFov minValue:65 maxValue:105 target:self action:@selector(fovSliderChanged:)];
-    self.worldFovSlider.frame = NSMakeRect(196, 208, 214, 24);
+    self.worldFovSlider.frame = NSMakeRect(196, 208 + skseH, 214, 24);
     self.worldFovSlider.numberOfTickMarks = 9;
     self.worldFovSlider.allowsTickMarkValuesOnly = NO;
     self.worldFovSlider.continuous = YES;
@@ -1585,12 +1597,12 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.worldFovValueLabel = [NSTextField labelWithString:@""];
     self.worldFovValueLabel.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
     self.worldFovValueLabel.alignment = NSTextAlignmentRight;
-    self.worldFovValueLabel.frame = NSMakeRect(414, 211, 42, 20);
+    self.worldFovValueLabel.frame = NSMakeRect(414, 211 + skseH, 42, 20);
     [cv addSubview:self.worldFovValueLabel];
 
-    mkLabel(@"1st-Person FOV:", 183);
+    mkLabel(@"1st-Person FOV:", 183 + skseH);
     self.firstPersonFovSlider = [NSSlider sliderWithValue:opts.firstPersonFov minValue:65 maxValue:95 target:self action:@selector(fovSliderChanged:)];
-    self.firstPersonFovSlider.frame = NSMakeRect(196, 180, 214, 24);
+    self.firstPersonFovSlider.frame = NSMakeRect(196, 180 + skseH, 214, 24);
     self.firstPersonFovSlider.numberOfTickMarks = 7;
     self.firstPersonFovSlider.allowsTickMarkValuesOnly = NO;
     self.firstPersonFovSlider.continuous = YES;
@@ -1599,7 +1611,7 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.firstPersonFovValueLabel = [NSTextField labelWithString:@""];
     self.firstPersonFovValueLabel.font = [NSFont monospacedDigitSystemFontOfSize:12 weight:NSFontWeightRegular];
     self.firstPersonFovValueLabel.alignment = NSTextAlignmentRight;
-    self.firstPersonFovValueLabel.frame = NSMakeRect(414, 183, 42, 20);
+    self.firstPersonFovValueLabel.frame = NSMakeRect(414, 183 + skseH, 42, 20);
     [cv addSubview:self.firstPersonFovValueLabel];
 
     self.fovTipLabel = [NSTextField labelWithString:@""];
@@ -1607,12 +1619,12 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     self.fovTipLabel.textColor = NSColor.secondaryLabelColor;
     self.fovTipLabel.lineBreakMode = NSLineBreakByWordWrapping;
     self.fovTipLabel.maximumNumberOfLines = 2;
-    self.fovTipLabel.frame = NSMakeRect(198, 150, 258, 26);
+    self.fovTipLabel.frame = NSMakeRect(198, 150 + skseH, 258, 26);
     [cv addSubview:self.fovTipLabel];
 
     self.mouseAccelCheck = [NSButton checkboxWithTitle:@"Disable in-game mouse acceleration (smoother mouse)"
                                                 target:nil action:nil];
-    self.mouseAccelCheck.frame = NSMakeRect(24, 124, 432, 18);
+    self.mouseAccelCheck.frame = NSMakeRect(24, 124 + skseH, 432, 18);
     self.mouseAccelCheck.state = opts.mouseAcceleration ? NSControlStateValueOff : NSControlStateValueOn;
     [cv addSubview:self.mouseAccelCheck];
 
@@ -1620,21 +1632,21 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     mouseTip.font = [NSFont systemFontOfSize:11];
     mouseTip.textColor = NSColor.secondaryLabelColor;
     mouseTip.maximumNumberOfLines = 2;
-    mouseTip.frame = NSMakeRect(42, 93, 414, 28);
+    mouseTip.frame = NSMakeRect(42, 93 + skseH, 414, 28);
     [cv addSubview:mouseTip];
 
 #ifdef WITH_SKSE
     self.scriptExtModeCheck = [NSButton checkboxWithTitle:@"SKSE mode"
                                                    target:nil action:nil];
-    self.scriptExtModeCheck.frame = NSMakeRect(338, 68, 118, 18);
+    self.scriptExtModeCheck.frame = NSMakeRect(24, 92, 432, 18);
     self.scriptExtModeCheck.state = opts.scriptExtMode ? NSControlStateValueOn : NSControlStateValueOff;
-    self.scriptExtModeCheck.toolTip = @"Experimental native SKSE compatibility for SkyUI 5.1. Windows SKSE plugins are unsupported.";
+    self.scriptExtModeCheck.toolTip = @"Enable native SKSE compatibility (Papyrus functions, Scaleform/UI extensions, and sidecar events for SkyUI 5.1). Windows SKSE DLL plugins are unsupported.";
     [cv addSubview:self.scriptExtModeCheck];
 #endif
 
     self.skipLauncherCheck = [NSButton checkboxWithTitle:@"Skip launcher (hold Option ⌥ to reopen)"
                                                   target:nil action:nil];
-    self.skipLauncherCheck.frame = NSMakeRect(24, 68, 310, 18);
+    self.skipLauncherCheck.frame = NSMakeRect(24, 68, 432, 18);
     self.skipLauncherCheck.state = opts.skipLauncher ? NSControlStateValueOn : NSControlStateValueOff;
     [cv addSubview:self.skipLauncherCheck];
 

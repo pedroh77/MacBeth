@@ -37,6 +37,15 @@ static const Native functions[] = {
 };
 #define COUNT (sizeof functions / sizeof functions[0])
 
+int skse_papyrus_is_implemented(const char *owner, const char *name) {
+    if (!owner || !name) return 0;
+    for (unsigned i = 0; i < COUNT; i++) {
+        if (!strcasecmp(functions[i].owner, owner) && !strcasecmp(functions[i].name, name))
+            return 1;
+    }
+    return 0;
+}
+
 static uint32_t vmtype(char type) {
     switch (type) {
     case 's': return 2; case 'i': return 3; case 'f': return 4; case 'b': return 5;

@@ -736,8 +736,17 @@ void fme_macbeth_pre_load(uint8_t *mem, uint64_t size) {
 }
 void fme_macbeth_post_init(CPU *c) { (void)c; }
 
-// No WITH_FME: the mod manager keeps its plugin table exactly as it was (no compatibility column)
-// and never scans. These stubs report that explicitly rather than silently pretending to succeed.
+#ifdef WITH_SKSE
+extern int skse_compat_scan_plugin(const char *plugin_path, FmeMacbethCompat *out);
+
+int fme_macbeth_compat_available(void) { return 1; }
+
+int fme_macbeth_compat_scan_plugin(const char *plugin_path, FmeMacbethCompat *out) {
+    return skse_compat_scan_plugin(plugin_path, out);
+}
+#else
+// No WITH_FME / WITH_SKSE: the mod manager keeps its plugin table exactly as it was (no
+// compatibility column) and never scans. These stubs report that explicitly.
 int fme_macbeth_compat_available(void) { return 0; }
 
 int fme_macbeth_compat_scan_plugin(const char *plugin_path, FmeMacbethCompat *out) {
@@ -747,6 +756,7 @@ int fme_macbeth_compat_scan_plugin(const char *plugin_path, FmeMacbethCompat *ou
     out->status = FME_MACBETH_COMPAT_UNAVAILABLE;
     return 0;
 }
+#endif
 
 int fme_macbeth_compat_last_run(const char *tsv_path, const char *mod, char *report, size_t cap) {
     (void)tsv_path;
