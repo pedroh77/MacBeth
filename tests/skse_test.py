@@ -81,5 +81,6 @@ with tempfile.TemporaryDirectory() as tmp:
     subprocess.run([*COMPILER, *PLATFORM_FLAGS, '-std=gnu11', '-O1', '-DWITH_SKSE',
                     '-DFNV_GAME_SKYRIM', '-I', h, '-I', r, '-I', ROOT / 'macos',
                     ROOT / 'tests/skse_test.c', h / 'script_bridge.c',
-                    *sorted(h.glob('skse_*.c')), *LIBRARIES, '-o', binary], check=True)
+                    h / 'skyrim_bsa.c',
+                    *sorted(h.glob('skse_*.c')), *LIBRARIES, '-lz', '-o', binary], check=True)
     subprocess.run([binary], check=True)

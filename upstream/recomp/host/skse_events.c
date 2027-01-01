@@ -10,6 +10,7 @@
 #include <string.h>
 #include <strings.h>
 #include "script_bridge.h"
+#include "skse_sidecar_format.h"
 
 // Provided by the SKSE core/Papyrus bridge.
 extern uint32_t skse_registry;
@@ -25,8 +26,8 @@ enum {
     SKSE_DATA_HANDLER_MOD_COUNT = 0x69Cu,
     SKSE_DATA_HANDLER_MODS = 0x6A0u,
     SKSE_MODINFO_NAME = 0x20u,
-    SKSE_MAX_PLUGINS = 255u,
-    SKSE_MAX_PLUGIN_NAME = 260u,
+    SKSE_MAX_PLUGINS = SKSE_SIDECAR_MAX_PLUGINS,
+    SKSE_MAX_PLUGIN_NAME = SKSE_SIDECAR_MAX_PLUGIN_NAME,
     SKSE_MENU_MANAGER_PTR = 0x012E3548u,
     SKSE_MENU_OPEN_CLOSE_DISPATCHER = 0x04u,
     SKSE_INPUT_EVENT_DISPATCHER_PTR = 0x01B2E724u,
@@ -90,17 +91,17 @@ enum {
     SKSE_FORM_MIN_SIZE = 0x14u,
 
     // Bounded registration tables.
-    SKSE_MAX_MENUS = 1024,
-    SKSE_MAX_KEYS = 1024,
-    SKSE_MAX_CONTROLS = 1024,
-    SKSE_MAX_MODS = 1024,
-    SKSE_MAX_NAME = 128,
+    SKSE_MAX_MENUS = SKSE_SIDECAR_MAX_MENUS,
+    SKSE_MAX_KEYS = SKSE_SIDECAR_MAX_KEYS,
+    SKSE_MAX_CONTROLS = SKSE_SIDECAR_MAX_CONTROLS,
+    SKSE_MAX_MODS = SKSE_SIDECAR_MAX_MODS,
+    SKSE_MAX_NAME = SKSE_SIDECAR_MAX_NAME,
     SKSE_MAX_DYNAMIC_STR = 1024,
 
-    SKSE_IO_MAGIC = 0x534B4556u,      // 'SKEV'
-    SKSE_IO_VERSION_V1 = 1u,
-    SKSE_IO_VERSION = 2u,
-    SKSE_IO_TRAILER = 0x534B454Eu     // 'SKEN'
+    SKSE_IO_MAGIC = SKSE_SIDECAR_MAGIC,
+    SKSE_IO_VERSION_V1 = SKSE_SIDECAR_VERSION_V1,
+    SKSE_IO_VERSION = SKSE_SIDECAR_VERSION_V2,
+    SKSE_IO_TRAILER = SKSE_SIDECAR_TRAILER
 };
 
 typedef struct {
@@ -193,8 +194,8 @@ static int valid_cstr(const char *s, size_t limit) {
 }
 
 static int guest_cstr_copy(uint32_t addr, char *dst, size_t cap) {
-    if (!addr || !dst || cap == 0u || !guest_ok(addr, 1u)) return 0;
-    for (size_t i = 0; i + 1u < cap; ++i) {
+    if (!MEM || !addr || !dst || cap == 0u || !guest_ok(addr, 1u)) return 0;
+    for (size_t i = 0; i < cap; ++i) {
         uint32_t p = addr + (uint32_t)i;
         if (!guest_ok(p, 1u)) return 0;
         char ch = (char)MEM[p];
@@ -1081,20 +1082,48 @@ static int io_name(FILE *fp, char *s, int writing) {
     return io_str(fp, s, SKSE_MAX_NAME, writing);
 }
 
-static size_t read_current_plugins(SksePluginEntry *out) {
+static int current_plugin_table(uint32_t *mods, uint32_t *count) {
     if (!MEM) return 0;
     uint32_t dh = G32(SKSE_DATA_HANDLER_PTR);
     if (!guest_ok(dh, SKSE_DATA_HANDLER_MOD_COUNT + 4u)) return 0;
-    uint32_t count = G32(dh + SKSE_DATA_HANDLER_MOD_COUNT);
-    if (count == 0u || count > SKSE_MAX_PLUGINS) return 0;
-    if (!guest_ok(dh, SKSE_DATA_HANDLER_MODS + count * 4u)) return 0;
+    uint32_t n = G32(dh + SKSE_DATA_HANDLER_MOD_COUNT);
+    if (n == 0u || n > SKSE_MAX_PLUGINS) return 0;
+    uint32_t table = dh + SKSE_DATA_HANDLER_MODS;
+    if (!guest_ok(table, n * 4u)) return 0;
+    *mods = table;
+    *count = n;
+    return 1;
+}
+
+static int current_plugin_name(uint32_t mods, uint32_t slot, char *name) {
+    uint32_t mod = G32(mods + slot * 4u);
+    return guest_ok(mod, SKSE_MODINFO_NAME + 1u) &&
+           guest_cstr_copy(mod + SKSE_MODINFO_NAME, name, SKSE_MAX_PLUGIN_NAME) &&
+           name[0];
+}
+
+uint32_t skse_get_mod_by_name(uint32_t guest_name) {
+    char requested[SKSE_MAX_PLUGIN_NAME];
+    if (!MEM || !guest_cstr_copy(guest_name, requested, sizeof requested) ||
+        !requested[0])
+        return 255u;
+    uint32_t mods, count;
+    if (!current_plugin_table(&mods, &count)) return 255u;
+    for (uint32_t i = 0; i < count; ++i) {
+        char name[SKSE_MAX_PLUGIN_NAME];
+        if (current_plugin_name(mods, i, name) && !strcasecmp(name, requested))
+            return i;
+    }
+    return 255u;
+}
+
+static size_t read_current_plugins(SksePluginEntry *out) {
+    uint32_t mods, count;
+    if (!current_plugin_table(&mods, &count)) return 0;
     size_t n = 0;
     for (uint32_t i = 0; i < count; ++i) {
-        uint32_t mod = G32(dh + SKSE_DATA_HANDLER_MODS + i * 4u);
-        if (!guest_ok(mod, SKSE_MODINFO_NAME + 1u)) continue;
         char name[SKSE_MAX_PLUGIN_NAME];
-        if (!guest_cstr_copy(mod + SKSE_MODINFO_NAME, name, sizeof name) || !name[0])
-            continue;
+        if (!current_plugin_name(mods, i, name)) continue;
         out[n].mod_index = (uint8_t)i;
         memcpy(out[n].name, name, strlen(name) + 1u);
         ++n;

@@ -17,6 +17,10 @@ jobs:
       - run: python3 tests/tickfix_discover_test.py
       - run: python3 tests/skse_scripts_test.py
       - run: python3 tests/skse_test.py
+      - run: python3 tests/skyrim_array_assignment_test.py
+      - run: python3 tests/skyrim_save_reader_test.py
+      - run: python3 tests/skyrim_save_diagnostics_test.py
+      - run: python3 tests/skyrim_save_diagnostics_ui_test.py
       - run: python3 tests/audio_mute_test.py
       - run: python3 tests/skse_qa_test.py
       - run: python3 tests/skse_crafting_qa_test.py

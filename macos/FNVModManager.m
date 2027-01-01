@@ -16,6 +16,9 @@
 #ifdef WITH_SKSE
 #include "skse_script_manifest.h"
 #endif
+#ifdef FNV_GAME_SKYRIM
+#import "FNVSaveDiagnosticsWindow.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -1400,6 +1403,17 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     archiveCheck.toolTip = @"Loose mod files override vanilla BSAs and older archive entries (bInvalidateOlderFiles).";
     [bottomBar addSubview:archiveCheck];
     self.archiveInvalidationCheck = archiveCheck;
+
+#ifdef FNV_GAME_SKYRIM
+    if (FNVIsSkyrim(self.gameDir)) {
+        NSButton *saveDiagBtn = [NSButton buttonWithTitle:@"Save Diagnostics…"
+                                                   target:self
+                                                   action:@selector(saveDiagnosticsClicked:)];
+        saveDiagBtn.frame = NSMakeRect(208, 7, 146, 30);
+        saveDiagBtn.toolTip = @"Inspect Skyrim Classic (.ess) saves against the active profile (read-only).";
+        [bottomBar addSubview:saveDiagBtn];
+    }
+#endif
 
     // Right-aligned action cluster. Positions are laid out for the 900pt default width and
     // shift left with NSViewMinXMargin; at the 760pt minimum the overwrite button starts at
@@ -3941,6 +3955,38 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
         }
     }
 }
+
+#ifdef FNV_GAME_SKYRIM
+- (void)saveDiagnosticsClicked:(id)sender {
+    (void)sender;
+    BOOL skseEnabled = NO;
+    const char *envSkse = getenv("SKYRIM_SCRIPT_EXT");
+    if (envSkse && envSkse[0]) skseEnabled = (atoi(envSkse) != 0);
+    else skseEnabled = [NSUserDefaults.standardUserDefaults boolForKey:@"SkyrimSKSEMode"];
+
+    NSString *skseDir = nil;
+    const char *envDir = getenv("SKYRIM_SKSE_SCRIPTS_DIR");
+    if (envDir && envDir[0] == '/') {
+        skseDir = @(envDir);
+    } else {
+        const char *home = getenv("HOME");
+        if (home && home[0] == '/') {
+            skseDir = [@(home) stringByAppendingPathComponent:@"Library/Application Support/MacBeth/SKSE/1.7.3"];
+        } else {
+            skseDir = [@"~/Library/Application Support/MacBeth/SKSE/1.7.3" stringByExpandingTildeInPath];
+        }
+    }
+    [FNVSaveDiagnosticsWindow presentFromWindow:self.window
+                                       gameRoot:self.gameRoot
+                                        userDir:self.userDir
+                                modsStorageRoot:[NSURL fileURLWithPath:self.storageRoot isDirectory:YES]
+                                    profileName:self.activeProfile
+                           profileSpecificSaves:self.profileSpecificSaves
+                                    skseEnabled:skseEnabled
+                                 skseScriptsDir:skseDir
+                                          cache:nil];
+}
+#endif
 
 - (void)openProfileSavesClicked:(id)sender {
     (void)sender;

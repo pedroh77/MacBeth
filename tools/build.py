@@ -171,6 +171,40 @@ def patch_generated_tu(content):
         if label in content:
             content = content.replace(label, label + guard, 1)
             patched = True
+
+    # Papyrus ArraySetElement compares the incoming type with the old slot, which
+    # can still carry a derived script type from a save (e.g. BYOHWorkbenchScript
+    # in an ObjectReference[]). Accept the exact declared element class and let
+    # the original VM perform its locked, reference-counted replacement.
+    header = b'void g_c611c0(CPU *c){'
+    if header in content or b'L_c611c0:' in content:
+        if content.count(header) != 1:
+            raise ValueError('unexpected Skyrim g_c611c0 definition')
+        start = content.index(header)
+        # The emitter puts the closing function brace alone in column zero.
+        end = content.index(b'\n}', start)
+        body = content[start:end]
+        entry = b'L_c611c0: /* SUB ESP,0x818 */'
+        array = b'L_c6124e: /* MOV ECX,dword ptr [ESP + 0x83c] */'
+        branch = b'L_c6134f: /* JZ 0x00c615d6 */'
+        labels = (entry, array, b'L_c6134d: /* CMP EDX,dword ptr [EDI] */',
+                  branch, b'L_c615d6: /* TEST BL,BL */')
+        positions = [body.find(label) for label in labels]
+        if positions != sorted(positions) or any(body.count(label) != 1 for label in labels):
+            raise ValueError('unexpected Skyrim g_c611c0 array-assignment instructions')
+
+        # An object array tag is the aligned class pointer with bit 0 set.
+        # EDI holds the array before the VM checks bounds and looks up its slot.
+        body = body.replace(entry, b'  uint32_t skyrim_array_type=0;\n' + entry)
+        body = body.replace(array, array + b'\n  skyrim_array_type=(uint32_t)LDM(edi,4);')
+        body = body.replace(branch, branch + (
+            b'\n  if(!fZF && skyrim_array_type==(edx|1u) && edx>=0x1000u && !(edx&3u)){'
+            b'\n    uint32_t old_type=(uint32_t)LDM(edi,4);'
+            b'\n    if(old_type>=0x1000u && !(old_type&3u)){RT_BRANCH(0xc6134fu);goto L_c615d6;}'
+            b'\n  }'
+        ))
+        content = content[:start] + body + content[end:]
+        patched = True
     return content, patched
 
 
@@ -632,7 +666,10 @@ def main():
                     M / 'FNVAudioMixer.c', M / 'FNVNativeMedia.m', M / 'FNVNativeVideo.m']
         if args.game == 'skyrim':
             sources.append(M / 'FNVXAudioMixer.c')
+            sources += [M / 'FNVSaveDiagnostics.m', M / 'FNVSaveDiagnosticsWindow.m']
         excluded = {'d3d9_null.c', 'fallback.c'}
+        if args.game != 'skyrim':
+            excluded.update({'skyrim_bsa.c', 'skyrim_pex.c', 'skyrim_save_reader.c'})
         if not skse_build:
             excluded.update(f.name for f in H.glob('skse_*.c'))
         if not fose_profile:

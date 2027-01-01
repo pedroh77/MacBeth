@@ -514,8 +514,8 @@ def check_log_health(log_text: str, *, expect_skse=True):
             r'\[skse\] registered (\d+) Papyrus functions\b', log_text)]
         if not counts:
             issues.append('missing registered Papyrus functions marker')
-        elif any(n != 61 for n in counts):
-            issues.append(f'expected 61 Papyrus functions on each registration, got {counts}')
+        elif any(n != 62 for n in counts):
+            issues.append(f'expected 62 Papyrus functions on each registration, got {counts}')
         seen_widget = False
         for line in log_text.splitlines():
             if ('[skse:ev] mod SKIWF_widgetLoaded ' in line or

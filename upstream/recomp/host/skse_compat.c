@@ -5,6 +5,7 @@
 #include "fme_macbeth_shim.h"
 #include "skse.h"
 #include "skse_compat_table.h"
+#include "skyrim_bsa.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -542,133 +543,25 @@ static void pex_scan_calls(ScanCtx *ctx, const uint8_t *data, size_t len) {
     strtable_free(&st);
 }
 
-// ---- Skyrim Classic BSA (v104) reader ------------------------------------------------------------
-static uint32_t rd_u32le(const uint8_t *p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
+// ---- Skyrim Classic BSA (v103/v104) reader (shared with skyrim_bsa.c) --------------------------
 static int has_suffix_ci(const char *s, const char *suf) {
     size_t sl = strlen(s), sufl = strlen(suf);
     return sl >= sufl && strcasecmp(s + sl - sufl, suf) == 0;
 }
 
 static void collect_bsa_pex(ScanCtx *ctx, const char *bsa_path) {
-    FILE *fp = fopen(bsa_path, "rb");
-    if (!fp) return;
-    struct stat st;
-    if (fstat(fileno(fp), &st) != 0 || st.st_size < 36) { fclose(fp); return; }
-    size_t fsize = (size_t)st.st_size;
-
-    uint8_t hdr[36];
-    if (fread(hdr, 1, 36, fp) != 36) { fclose(fp); return; }
-    if (memcmp(hdr, "BSA\0", 4) != 0) { fclose(fp); return; }
-    uint32_t ver = rd_u32le(hdr + 4);
-    uint32_t off = rd_u32le(hdr + 8);
-    uint32_t arch_flags = rd_u32le(hdr + 12);
-    uint32_t folder_cnt = rd_u32le(hdr + 16);
-    uint32_t file_cnt = rd_u32le(hdr + 20);
-    uint32_t total_folder_len = rd_u32le(hdr + 24);
-    uint32_t total_file_len = rd_u32le(hdr + 28);
-    if ((ver != 103 && ver != 104) || off != 36 || folder_cnt == 0 || file_cnt == 0 ||
-        folder_cnt > 100000 || file_cnt > 500000) {
-        fclose(fp);
-        return;
-    }
-
-    // Read only the directory/header tables (not the entire BSA body — USLEEP is 600 MB!).
-    size_t folder_rec_bytes = (size_t)folder_cnt * 16;
-    size_t file_blocks_bytes = (size_t)folder_cnt + (size_t)total_folder_len + (size_t)file_cnt * 16;
-    size_t meta_bytes = folder_rec_bytes + file_blocks_bytes + (size_t)total_file_len;
-    if (off + meta_bytes > fsize || meta_bytes > 64u * 1024u * 1024u) {
-        fclose(fp);
-        return;
-    }
-    uint8_t *meta = malloc(meta_bytes);
-    if (!meta) { fclose(fp); return; }
-    if (fread(meta, 1, meta_bytes, fp) != meta_bytes) { free(meta); fclose(fp); return; }
-
-    typedef struct { uint32_t raw_size, data_off; int comp; } BsaEntry;
-    BsaEntry *entries = malloc((size_t)file_cnt * sizeof *entries);
-    if (!entries) { free(meta); fclose(fp); return; }
-
-    size_t fidx = 0;
-    size_t last_end = folder_rec_bytes;
-    int default_comp = (arch_flags & 0x4u) != 0;
-    for (uint32_t fi = 0; fi < folder_cnt; fi++) {
-        const uint8_t *frec = meta + (size_t)fi * 16;
-        uint32_t cnt = rd_u32le(frec + 8);
-        uint32_t foff = rd_u32le(frec + 12);
-        if (foff < total_file_len + off) { free(entries); free(meta); fclose(fp); return; }
-        size_t p = (size_t)(foff - total_file_len - off);
-        if (arch_flags & 0x1u) {
-            if (p >= meta_bytes) { free(entries); free(meta); fclose(fp); return; }
-            uint8_t nlen = meta[p];
-            p += 1u + nlen;
-        }
-        if (p + (size_t)cnt * 16 > meta_bytes) { free(entries); free(meta); fclose(fp); return; }
-        for (uint32_t j = 0; j < cnt && fidx < file_cnt; j++, fidx++) {
-            const uint8_t *er = meta + p + (size_t)j * 16;
-            uint32_t sz = rd_u32le(er + 8);
-            uint32_t doff = rd_u32le(er + 12);
-            entries[fidx].comp = default_comp ^ ((sz & (1u << 30)) != 0);
-            entries[fidx].raw_size = sz & 0x3FFFFFFFu;
-            entries[fidx].data_off = doff;
-        }
-        p += (size_t)cnt * 16;
-        if (p > last_end) last_end = p;
-    }
-
-    // Walk the null-terminated filename block starting at last_end.
-    size_t np = last_end;
-    size_t name_end = last_end + total_file_len;
-    if (name_end > meta_bytes) name_end = meta_bytes;
-    for (size_t i = 0; i < fidx && np < name_end; i++) {
-        const char *fname = (const char *)(meta + np);
-        size_t rem = name_end - np;
-        size_t slen = strnlen(fname, rem);
-        np += slen + (slen < rem ? 1 : 0);
-        if (!has_suffix_ci(fname, ".pex")) continue;
-
-        uint32_t doff = entries[i].data_off;
-        uint32_t rsz = entries[i].raw_size;
-        if (rsz == 0 || rsz > 16u * 1024u * 1024u || (size_t)doff + rsz > fsize) continue;
-        if (fseeko(fp, (off_t)doff, SEEK_SET) != 0) continue;
-        uint8_t *raw = malloc(rsz);
-        if (!raw) continue;
-        if (fread(raw, 1, rsz, fp) != rsz) { free(raw); continue; }
-
-        uint8_t *payload = raw;
-        size_t plen = rsz;
-        if (arch_flags & 0x100u) { // embedded filename prefix in data block
-            uint8_t elen = payload[0];
-            if ((size_t)1 + elen >= plen) { free(raw); continue; }
-            payload += 1 + elen;
-            plen -= 1 + elen;
-        }
-        if (entries[i].comp) {
-            if (plen < 5) { free(raw); continue; }
-            uint32_t uncomp = rd_u32le(payload);
-            if (uncomp == 0 || uncomp > 16u * 1024u * 1024u) { free(raw); continue; }
-            uint8_t *out = malloc(uncomp);
-            if (!out) { free(raw); continue; }
-            uLongf destLen = uncomp;
-            if (uncompress(out, &destLen, payload + 4, (uLong)(plen - 4)) == Z_OK) {
-                ctx_add_blob(ctx, out, (size_t)destLen);
-            } else {
-                free(out);
-            }
-            free(raw);
-        } else {
-            if (payload != raw) {
-                memmove(raw, payload, plen);
-            }
-            ctx_add_blob(ctx, raw, plen);
+    SkyrimBsaIndex idx;
+    if (!skyrim_bsa_open(bsa_path, &idx, NULL, 0)) return;
+    for (size_t i = 0; i < idx.script_count; i++) {
+        uint8_t *buf = NULL;
+        size_t len = 0;
+        if (skyrim_bsa_extract_entry(&idx, idx.scripts[i].entry_index,
+                                     &buf, &len, SKYRIM_BSA_DEFAULT_MAX_UNCOMPRESSED,
+                                     NULL, 0)) {
+            ctx_add_blob(ctx, buf, len);
         }
     }
-
-    free(entries);
-    free(meta);
-    fclose(fp);
+    skyrim_bsa_close(&idx);
 }
 
 static void collect_loose_pex_dir(ScanCtx *ctx, const char *dir_path) {

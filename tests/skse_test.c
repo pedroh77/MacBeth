@@ -1022,6 +1022,44 @@ int main(void) {
             P32(dh + 0x6A0u + i * 4u, mi);
         }
 
+        assert(skse_papyrus_is_implemented("Game", "GetModByName"));
+        assert(skse_papyrus_is_implemented("game", "getmodbyname"));
+        assert(!skse_papyrus_is_implemented("Game", "GetModByMissing"));
+        uint32_t mod_name = gmalloc(260u);
+        strcpy(GSTR(mod_name), "skyrim.esm");
+        assert(skse_get_mod_by_name(mod_name) == 0u);
+        strcpy(GSTR(mod_name), "sKyUi.EsP");
+        assert(skse_get_mod_by_name(mod_name) == 5u);
+        assert(skse_get_mod_by_name(0u) == 255u);
+        GSTR(mod_name)[0] = '\0';
+        assert(skse_get_mod_by_name(mod_name) == 255u);
+        strcpy(GSTR(mod_name), "Missing.esp");
+        assert(skse_get_mod_by_name(mod_name) == 255u);
+        assert(skse_get_mod_by_name(0xFFF00000u) == 255u);
+        uint32_t removed_mod = G32(dh + 0x6A0u + 6u * 4u);
+        memset(GSTR(mod_name), 'x', 260u);
+        memset(GSTR(removed_mod + 0x20u), 'x', 260u);
+        assert(skse_get_mod_by_name(mod_name) == 255u);
+        GSTR(mod_name)[259] = GSTR(removed_mod + 0x20u)[259] = '\0';
+        assert(skse_get_mod_by_name(mod_name) == 6u);
+        strcpy(GSTR(removed_mod + 0x20u), "Removed.esp");
+        uint32_t hole_mod = G32(dh + 0x6A0u + 4u * 4u);
+        P32(dh + 0x6A0u + 4u * 4u, 0u);
+        strcpy(GSTR(mod_name), "SkyUI.esp");
+        assert(skse_get_mod_by_name(mod_name) == 5u);
+        P32(dh + 0x6A0u + 4u * 4u, hole_mod);
+        assert(skse_get_mod_by_name(mod_name) == 5u);
+        P32(0x012E2CB8u, 0u);
+        assert(skse_get_mod_by_name(mod_name) == 255u);
+        P32(0x012E2CB8u, 0xFFF00000u);
+        assert(skse_get_mod_by_name(mod_name) == 255u);
+        P32(0x012E2CB8u, dh);
+        P32(dh + 0x69Cu, 0u);
+        assert(skse_get_mod_by_name(mod_name) == 255u);
+        P32(dh + 0x69Cu, 256u);
+        assert(skse_get_mod_by_name(mod_name) == 255u);
+        P32(dh + 0x69Cu, 7u);
+
         skse_events_reset();
         uint64_t h_skyui_form  = (0x0000FFFFULL << 32) | 0x05000814u;
         uint64_t h_skyui_alias = (0x00020003ULL << 32) | 0x0500082Au;
@@ -1057,6 +1095,10 @@ int main(void) {
             strcpy(GSTR(mi + 0x20u), new_names[i]);
             P32(dh + 0x6A0u + i * 4u, mi);
         }
+        strcpy(GSTR(mod_name), "SkyUI.esp");
+        assert(skse_get_mod_by_name(mod_name) == 8u);
+        strcpy(GSTR(mod_name), "Removed.esp");
+        assert(skse_get_mod_by_name(mod_name) == 255u);
 
         skse_events_reset();
         rewind(v2fp);

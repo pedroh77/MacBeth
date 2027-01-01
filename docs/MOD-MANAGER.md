@@ -13,6 +13,7 @@ outside the app bundle, so installing mods never changes a signed `.app`.
 | Load-order sorter | `macos/FNVPluginSorter.{h,m}` | `TES4` headers, LOOT v0.26 masterlist, topological sort |
 | Nexus Mods client | `macos/FNVNexusClient.{h,m}`, `macos/FNVApp.m`, `tools/build.py` | API v1, `nxm://` handling, downloads |
 | Modlist interchange | `macos/FNVModlistIO.{h,m}` | `.macbethlist.json`, Wabbajack / Collections inspection |
+| Save diagnostics (Skyrim) | `macos/FNVSaveDiagnostics.{h,m}`, `macos/FNVSaveDiagnosticsWindow.{h,m}`, `upstream/recomp/host/skyrim_{bsa,pex,save_reader}.{h,c}` | read-only `.ess` & `.macbeth-skse` compatibility analysis |
 
 ## Design philosophy & why native VFS instead of symlinks
 

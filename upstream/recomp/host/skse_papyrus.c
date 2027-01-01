@@ -34,6 +34,7 @@ static const Native functions[] = {
     {"Actor","UnequipItemEx","voib"}, {"Game","IsObjectFavorited","bo"},
     {"Armor","GetSlotMask","i"}, {"Weapon","GetWeaponType","i"},
     {"Weapon","GetEquipType","e"}, {"Spell","GetEquipType","e"},
+    {"Game","GetModByName","is"},
 };
 #define COUNT (sizeof functions / sizeof functions[0])
 
@@ -126,6 +127,8 @@ uint32_t skse_setting(CPU *c,uint32_t name) {
 
 static uint32_t dispatch(CPU *c,const Native *n,uint64_t handle,const uint32_t *a) {
     const char *fn=n->name;
+    if (!strcmp(n->owner,"Game") && !strcmp(fn,"GetModByName"))
+        return skse_get_mod_by_name(a[0]);
     const char *str=a[0] && n->signature[1]=='s' ? GSTR(a[0]) : "";
 #define IS(x) (!strcmp(fn,x))
     if (IS("LeftShift")) return a[1]<32 ? a[0]<<a[1] : 0;
