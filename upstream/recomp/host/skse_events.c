@@ -21,6 +21,12 @@ extern int skse_trace;
 
 enum {
     // Skyrim 1.9.32.0.8 guest ABI addresses and offsets (SKSE 1.7.3).
+    SKSE_DATA_HANDLER_PTR = 0x012E2CB8u,
+    SKSE_DATA_HANDLER_MOD_COUNT = 0x69Cu,
+    SKSE_DATA_HANDLER_MODS = 0x6A0u,
+    SKSE_MODINFO_NAME = 0x20u,
+    SKSE_MAX_PLUGINS = 255u,
+    SKSE_MAX_PLUGIN_NAME = 260u,
     SKSE_MENU_MANAGER_PTR = 0x012E3548u,
     SKSE_MENU_OPEN_CLOSE_DISPATCHER = 0x04u,
     SKSE_INPUT_EVENT_DISPATCHER_PTR = 0x01B2E724u,
@@ -91,9 +97,10 @@ enum {
     SKSE_MAX_NAME = 128,
     SKSE_MAX_DYNAMIC_STR = 1024,
 
-    SKSE_IO_MAGIC = 0x534B4556u,   // 'SKEV'
-    SKSE_IO_VERSION = 1u,
-    SKSE_IO_TRAILER = 0x534B454Eu // 'SKEN'
+    SKSE_IO_MAGIC = 0x534B4556u,      // 'SKEV'
+    SKSE_IO_VERSION_V1 = 1u,
+    SKSE_IO_VERSION = 2u,
+    SKSE_IO_TRAILER = 0x534B454Eu     // 'SKEN'
 };
 
 typedef struct {
@@ -117,6 +124,11 @@ typedef struct {
     char callback[SKSE_MAX_NAME];
 } SkseModReg;
 
+typedef struct {
+    uint8_t mod_index;
+    char name[SKSE_MAX_PLUGIN_NAME];
+} SksePluginEntry;
+
 static pthread_mutex_t g_event_lock = PTHREAD_MUTEX_INITIALIZER;
 static pthread_mutex_t g_vtable_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -132,6 +144,8 @@ static SkseMenuReg g_load_menus[SKSE_MAX_MENUS];
 static SkseKeyReg g_load_keys[SKSE_MAX_KEYS];
 static SkseControlReg g_load_controls[SKSE_MAX_CONTROLS];
 static SkseModReg g_load_mods[SKSE_MAX_MODS];
+static SksePluginEntry g_io_plugins[SKSE_MAX_PLUGINS];
+static SksePluginEntry g_cur_plugins[SKSE_MAX_PLUGINS];
 
 static uint32_t g_args_vtable;
 static uint32_t g_menu_sink_vtable;
@@ -1043,30 +1057,84 @@ static int io_u16(FILE *fp, uint16_t *v, int writing) {
     return 1;
 }
 
-static int io_name(FILE *fp, char *s, int writing) {
+static int io_u8(FILE *fp, uint8_t *v, int writing) {
+    return io_bytes(fp, v, 1u, writing);
+}
+
+static int io_str(FILE *fp, char *s, size_t max_buf, int writing) {
     if (writing) {
         size_t len = strlen(s);
-        if (len == 0u || len >= SKSE_MAX_NAME) return 0;
+        if (len == 0u || len >= max_buf) return 0;
         uint16_t n = (uint16_t)len;
         if (!io_u16(fp, &n, 1)) return 0;
         return io_bytes(fp, s, len, 1);
     }
     uint16_t n = 0;
-    if (!io_u16(fp, &n, 0) || n == 0u || n >= SKSE_MAX_NAME) return 0;
+    if (!io_u16(fp, &n, 0) || n == 0u || (size_t)n >= max_buf) return 0;
     if (!io_bytes(fp, s, n, 0)) return 0;
     if (memchr(s, '\0', n) != NULL) return 0;
     s[n] = '\0';
     return 1;
 }
 
+static int io_name(FILE *fp, char *s, int writing) {
+    return io_str(fp, s, SKSE_MAX_NAME, writing);
+}
+
+static size_t read_current_plugins(SksePluginEntry *out) {
+    if (!MEM) return 0;
+    uint32_t dh = G32(SKSE_DATA_HANDLER_PTR);
+    if (!guest_ok(dh, SKSE_DATA_HANDLER_MOD_COUNT + 4u)) return 0;
+    uint32_t count = G32(dh + SKSE_DATA_HANDLER_MOD_COUNT);
+    if (count == 0u || count > SKSE_MAX_PLUGINS) return 0;
+    if (!guest_ok(dh, SKSE_DATA_HANDLER_MODS + count * 4u)) return 0;
+    size_t n = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint32_t mod = G32(dh + SKSE_DATA_HANDLER_MODS + i * 4u);
+        if (!guest_ok(mod, SKSE_MODINFO_NAME + 1u)) continue;
+        char name[SKSE_MAX_PLUGIN_NAME];
+        if (!guest_cstr_copy(mod + SKSE_MODINFO_NAME, name, sizeof name) || !name[0])
+            continue;
+        out[n].mod_index = (uint8_t)i;
+        memcpy(out[n].name, name, strlen(name) + 1u);
+        ++n;
+    }
+    return n;
+}
+
+static int remap_handle(uint64_t h, const int16_t mod_map[256], uint64_t *out,
+                        size_t *remapped, size_t *dropped) {
+    uint8_t old_mod = (uint8_t)((uint32_t)h >> 24);
+    int16_t new_mod = mod_map[old_mod];
+    if (new_mod < 0) {
+        (*dropped)++;
+        return 0;
+    }
+    uint64_t nh = (h & 0xFFFFFFFF00FFFFFFULL) | ((uint64_t)(uint8_t)new_mod << 24);
+    if ((uint8_t)new_mod != old_mod) (*remapped)++;
+    *out = nh;
+    return 1;
+}
+
 void skse_events_io(FILE *fp, int writing) {
     if (!fp) return;
     int ok = 0;
+    size_t saved_plugins = 0, remapped_handles = 0, dropped_handles = 0;
+    int did_remap = 0;
     pthread_mutex_lock(&g_event_lock);
 
     if (writing) {
         uint32_t magic = SKSE_IO_MAGIC, version = SKSE_IO_VERSION;
         if (!io_u32(fp, &magic, 1) || !io_u32(fp, &version, 1)) goto out;
+
+        saved_plugins = read_current_plugins(g_io_plugins);
+        uint32_t pn = (uint32_t)saved_plugins;
+        if (!io_u32(fp, &pn, 1)) goto out;
+        for (size_t i = 0; i < saved_plugins; ++i) {
+            uint8_t idx = g_io_plugins[i].mod_index;
+            if (!io_u8(fp, &idx, 1) ||
+                !io_str(fp, g_io_plugins[i].name, SKSE_MAX_PLUGIN_NAME, 1)) goto out;
+        }
 
         uint32_t n = (uint32_t)g_menu_count;
         if (!io_u32(fp, &n, 1)) goto out;
@@ -1099,7 +1167,25 @@ void skse_events_io(FILE *fp, int writing) {
     } else {
         uint32_t magic = 0, version = 0;
         if (!io_u32(fp, &magic, 0) || magic != SKSE_IO_MAGIC ||
-            !io_u32(fp, &version, 0) || version != SKSE_IO_VERSION) goto out;
+            !io_u32(fp, &version, 0) ||
+            (version != SKSE_IO_VERSION_V1 && version != SKSE_IO_VERSION)) goto out;
+
+        if (version == SKSE_IO_VERSION) {
+            uint32_t pn = 0;
+            if (!io_u32(fp, &pn, 0) || pn > SKSE_MAX_PLUGINS) goto out;
+            uint8_t seen[SKSE_MAX_PLUGINS];
+            memset(seen, 0, sizeof seen);
+            saved_plugins = pn;
+            for (size_t i = 0; i < saved_plugins; ++i) {
+                uint8_t idx = 0;
+                if (!io_u8(fp, &idx, 0) || idx >= SKSE_MAX_PLUGINS || seen[idx])
+                    goto out;
+                seen[idx] = 1;
+                if (!io_str(fp, g_io_plugins[i].name, SKSE_MAX_PLUGIN_NAME, 0))
+                    goto out;
+                g_io_plugins[i].mod_index = idx;
+            }
+        }
 
         size_t mn = 0, kn = 0, cn = 0, modn = 0;
         uint32_t n = 0;
@@ -1141,14 +1227,63 @@ void skse_events_io(FILE *fp, int writing) {
         if (!io_u32(fp, &trailer, 0) || trailer != SKSE_IO_TRAILER) goto out;
         if (fgetc(fp) != EOF) goto out;
 
-        memcpy(g_menus, g_load_menus, mn * sizeof g_menus[0]);
-        memcpy(g_keys, g_load_keys, kn * sizeof g_keys[0]);
-        memcpy(g_controls, g_load_controls, cn * sizeof g_controls[0]);
-        memcpy(g_mods, g_load_mods, modn * sizeof g_mods[0]);
-        g_menu_count = mn;
-        g_key_count = kn;
-        g_control_count = cn;
-        g_mod_count = modn;
+        int16_t mod_map[256];
+        if (version == SKSE_IO_VERSION && saved_plugins > 0) {
+            size_t cur_plugins = read_current_plugins(g_cur_plugins);
+            if (cur_plugins > 0) {
+                did_remap = 1;
+                for (int i = 0; i < 255; ++i) mod_map[i] = -1;
+                mod_map[255] = 0xFF;
+                for (size_t i = 0; i < saved_plugins; ++i) {
+                    for (size_t j = 0; j < cur_plugins; ++j) {
+                        if (name_equal(g_io_plugins[i].name, g_cur_plugins[j].name)) {
+                            mod_map[g_io_plugins[i].mod_index] = g_cur_plugins[j].mod_index;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        if (did_remap) {
+            g_menu_count = 0;
+            g_key_count = 0;
+            g_control_count = 0;
+            g_mod_count = 0;
+            for (size_t i = 0; i < mn; ++i) {
+                uint64_t nh = 0;
+                if (remap_handle(g_load_menus[i].handle, mod_map, &nh,
+                                 &remapped_handles, &dropped_handles))
+                    add_menu_locked(g_load_menus[i].name, nh);
+            }
+            for (size_t i = 0; i < kn; ++i) {
+                uint64_t nh = 0;
+                if (remap_handle(g_load_keys[i].handle, mod_map, &nh,
+                                 &remapped_handles, &dropped_handles))
+                    add_key_locked(g_load_keys[i].key, nh);
+            }
+            for (size_t i = 0; i < cn; ++i) {
+                uint64_t nh = 0;
+                if (remap_handle(g_load_controls[i].handle, mod_map, &nh,
+                                 &remapped_handles, &dropped_handles))
+                    add_control_locked(g_load_controls[i].name, nh);
+            }
+            for (size_t i = 0; i < modn; ++i) {
+                uint64_t nh = 0;
+                if (remap_handle(g_load_mods[i].handle, mod_map, &nh,
+                                 &remapped_handles, &dropped_handles))
+                    add_mod_locked(g_load_mods[i].event, g_load_mods[i].callback, nh);
+            }
+        } else {
+            memcpy(g_menus, g_load_menus, mn * sizeof g_menus[0]);
+            memcpy(g_keys, g_load_keys, kn * sizeof g_keys[0]);
+            memcpy(g_controls, g_load_controls, cn * sizeof g_controls[0]);
+            memcpy(g_mods, g_load_mods, modn * sizeof g_mods[0]);
+            g_menu_count = mn;
+            g_key_count = kn;
+            g_control_count = cn;
+            g_mod_count = modn;
+        }
         ok = 1;
     }
 
@@ -1164,6 +1299,9 @@ out:
                 for (size_t i = 0; i < g_key_count; ++i)
                     fprintf(stderr, "%s%u", i ? "," : "", g_keys[i].key);
                 fputc('\n', stderr);
+                if (did_remap && (remapped_handles || dropped_handles))
+                    fprintf(stderr, "[skse:ev] remapped plugins=%zu handles=%zu dropped=%zu\n",
+                            saved_plugins, remapped_handles, dropped_handles);
             }
         } else if (!writing)
             fprintf(stderr, "[skse:ev] rejected malformed sidecar\n");

@@ -1007,6 +1007,171 @@ int main(void) {
     assert(uq_item==ta_form && uq_extra==ta_plain && uq_count==1);
     assert(eq_item==ta_form && eq_extra==ta_tempered);
 
+    // (l) Load-order remapping in v2 .macbeth-skse sidecars and v1 compatibility.
+    {
+        uint32_t dh = gmalloc(0xAA0);
+        P32(0x012E2CB8u, dh);
+        const char *old_names[7] = {
+            "Skyrim.esm", "Update.esm", "Dawnguard.esm",
+            "HearthFires.esm", "Dragonborn.esm", "SkyUI.esp", "Removed.esp"
+        };
+        P32(dh + 0x69Cu, 7u);
+        for (uint32_t i = 0; i < 7u; ++i) {
+            uint32_t mi = gmalloc(0x140);
+            strcpy(GSTR(mi + 0x20u), old_names[i]);
+            P32(dh + 0x6A0u + i * 4u, mi);
+        }
+
+        skse_events_reset();
+        uint64_t h_skyui_form  = (0x0000FFFFULL << 32) | 0x05000814u;
+        uint64_t h_skyui_alias = (0x00020003ULL << 32) | 0x0500082Au;
+        uint64_t h_dg_form     = (0x0000FFFFULL << 32) | 0x02001234u;
+        uint64_t h_dyn_form    = (0x0000FFFFULL << 32) | 0xFF000042u;
+        uint64_t h_removed     = (0x0000FFFFULL << 32) | 0x06000099u;
+
+        skse_event_register(c, "RegisterForMenu", h_skyui_form, "RemapMenu", NULL, 0);
+        skse_event_register(c, "RegisterForMenu", h_removed, "RemapMenu", NULL, 0);
+        skse_event_register(c, "RegisterForKey", h_skyui_alias, "72", "OnKey", 72);
+        skse_event_register(c, "RegisterForKey", h_dyn_form, "72", "OnKey", 72);
+        skse_event_register(c, "RegisterForKey", h_removed, "72", "OnKey", 72);
+        skse_event_register(c, "RegisterForControl", h_skyui_form, "RemapCtrl", NULL, 0);
+        skse_event_register(c, "RegisterForControl", h_removed, "RemapCtrl", NULL, 0);
+        skse_event_register(c, "RegisterForModEvent", h_skyui_alias, "RemapEv", "OnRemap", 0);
+        skse_event_register(c, "RegisterForModEvent", h_dg_form, "RemapEv", "OnRemap", 0);
+        skse_event_register(c, "RegisterForModEvent", h_removed, "RemapEv", "OnRemap", 0);
+
+        FILE *v2fp = tmpfile();
+        assert(v2fp);
+        skse_events_io(v2fp, 1);
+
+        // Shift load order: insert 3 new plugins before SkyUI (0x05 -> 0x08),
+        // change SkyUI filename casing, keep Dawnguard at 0x02, drop Removed.esp.
+        const char *new_names[9] = {
+            "Skyrim.esm", "Update.esm", "Dawnguard.esm",
+            "HearthFires.esm", "Dragonborn.esm",
+            "ExtraA.esp", "ExtraB.esp", "ExtraC.esp", "skyui.esp"
+        };
+        P32(dh + 0x69Cu, 9u);
+        for (uint32_t i = 0; i < 9u; ++i) {
+            uint32_t mi = gmalloc(0x140);
+            strcpy(GSTR(mi + 0x20u), new_names[i]);
+            P32(dh + 0x6A0u + i * 4u, mi);
+        }
+
+        skse_events_reset();
+        rewind(v2fp);
+        skse_events_io(v2fp, 0);
+
+        uint64_t exp_skyui_form  = (0x0000FFFFULL << 32) | 0x08000814u;
+        uint64_t exp_skyui_alias = (0x00020003ULL << 32) | 0x0800082Au;
+
+        // Menu dispatch: only remapped SkyUI form fires, Removed.esp dropped.
+        uint32_t rm_name = skse_string("RemapMenu");
+        uint32_t rm_ev = gmalloc(8);
+        P32(rm_ev, rm_name); MEM[rm_ev + 4] = 1;
+        sink_dispatches = 0; dispatched_count = 0;
+        guest_call_thiscall(c, menu_fn, test_menu_sink, 1, &rm_ev);
+        assert(sink_dispatches == 1 && dispatched_count == 1);
+        assert(dispatched_handles[0] == exp_skyui_form);
+
+        // Key + Control dispatch: remapped SkyUI alias + preserved 0xFF dynamic + remapped control.
+        uint32_t rc_name = skse_string("RemapCtrl");
+        P32(key_event + 0x10, rc_name);
+        P32(key_event + 0x14, 72);
+        P32(key_event + 0x18, 1);
+        sink_dispatches = 0; dispatched_count = 0;
+        guest_call_thiscall(c, input_fn, test_input_sink, 1, &key_list);
+        assert(sink_dispatches == 3 && dispatched_count == 3);
+        int saw_alias = 0, saw_dyn = 0, saw_ctrl = 0;
+        for (int i = 0; i < dispatched_count; ++i) {
+            if (dispatched_handles[i] == exp_skyui_alias) saw_alias = 1;
+            else if (dispatched_handles[i] == h_dyn_form) saw_dyn = 1;
+            else if (dispatched_handles[i] == exp_skyui_form) saw_ctrl = 1;
+        }
+        assert(saw_alias && saw_dyn && saw_ctrl);
+        P32(key_event + 0x10, 0);
+
+        // ModEvent dispatch: remapped SkyUI alias + unchanged Dawnguard, Removed.esp dropped.
+        sink_dispatches = 0; dispatched_count = 0;
+        skse_send_mod(c, "RemapEv", "", 0.0f, 0);
+        assert(sink_dispatches == 2 && dispatched_count == 2);
+        int saw_mod_alias = 0, saw_mod_dg = 0;
+        for (int i = 0; i < dispatched_count; ++i) {
+            if (dispatched_handles[i] == exp_skyui_alias) saw_mod_alias = 1;
+            else if (dispatched_handles[i] == h_dg_form) saw_mod_dg = 1;
+        }
+        assert(saw_mod_alias && saw_mod_dg);
+
+        // Malformed v2 sidecars (bad version, 0xFF mod index, duplicate mod index,
+        // plugin_count > 255) must be rejected without clobbering live state.
+        const uint8_t bad_v3[12] = {
+            'V','E','K','S', 3,0,0,0, 0,0,0,0
+        };
+        const uint8_t bad_pcount[12] = {
+            'V','E','K','S', 2,0,0,0, 0,1,0,0 // plugin_count = 256
+        };
+        const uint8_t bad_ff_idx[] = {
+            'V','E','K','S', 2,0,0,0, 1,0,0,0,
+            0xFF, 5,0, 'A','.','e','s','p',
+            0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
+            'N','E','K','S'
+        };
+        const uint8_t bad_dup_idx[] = {
+            'V','E','K','S', 2,0,0,0, 2,0,0,0,
+            5, 5,0, 'A','.','e','s','p',
+            5, 5,0, 'B','.','e','s','p',
+            0,0,0,0, 0,0,0,0, 0,0,0,0, 0,0,0,0,
+            'N','E','K','S'
+        };
+        const struct { const uint8_t *buf; size_t len; } bad_v2_cases[] = {
+            { bad_v3, sizeof bad_v3 },
+            { bad_pcount, sizeof bad_pcount },
+            { bad_ff_idx, sizeof bad_ff_idx },
+            { bad_dup_idx, sizeof bad_dup_idx },
+        };
+        for (size_t ci = 0; ci < sizeof bad_v2_cases / sizeof bad_v2_cases[0]; ++ci) {
+            FILE *bfp = tmpfile();
+            assert(bfp);
+            assert(fwrite(bad_v2_cases[ci].buf, 1, bad_v2_cases[ci].len, bfp) ==
+                   bad_v2_cases[ci].len);
+            rewind(bfp);
+            skse_events_io(bfp, 0);
+            fclose(bfp);
+            // Live remapped registrations must still be intact.
+            sink_dispatches = 0; dispatched_count = 0;
+            skse_send_mod(c, "RemapEv", "", 0.0f, 0);
+            assert(sink_dispatches == 2 && dispatched_count == 2);
+        }
+
+        // Legacy v1 sidecar (no plugin table) still loads verbatim.
+        const uint8_t v1_sidecar[] = {
+            'V','E','K','S', 1,0,0,0,
+            0,0,0,0, // 0 menus
+            1,0,0,0, // 1 key
+            0x14,0x08,0x00,0x05, 0xFF,0xFF,0x00,0x00, // handle 0x0000FFFF05000814
+            73,0,0,0, // key 73
+            0,0,0,0, // 0 controls
+            0,0,0,0, // 0 mods
+            'N','E','K','S'
+        };
+        FILE *v1fp = tmpfile();
+        assert(v1fp);
+        assert(fwrite(v1_sidecar, 1, sizeof v1_sidecar, v1fp) == sizeof v1_sidecar);
+        rewind(v1fp);
+        skse_events_reset();
+        skse_events_io(v1fp, 0);
+        fclose(v1fp);
+        P32(key_event + 0x14, 73);
+        P32(key_event + 0x18, 1);
+        sink_dispatches = 0; dispatched_count = 0;
+        guest_call_thiscall(c, input_fn, test_input_sink, 1, &key_list);
+        assert(sink_dispatches == 1 && dispatched_count == 1);
+        assert(dispatched_handles[0] == h_skyui_form);
+
+        fclose(v2fp);
+        P32(0x012E2CB8u, 0u);
+    }
+
     skse_active_effects_reset();
 
     free(MEM);

@@ -156,7 +156,7 @@ def merchant_log_text(gold_b=None, armor_b='0', events=None, *, gold_a=34,
 
 
 def sidecar_bytes(*, menus=None, keys=None, controls=None, mods=None,
-                  key_codes=(59, 60, 61, 64)):
+                  key_codes=(59, 60, 61, 64), version=2, plugins=None):
     if menus is None:
         menus = [(0x1000 + i, f'Menu{i}') for i in range(16)]
     if keys is None:
@@ -165,7 +165,13 @@ def sidecar_bytes(*, menus=None, keys=None, controls=None, mods=None,
         controls = []
     if mods is None:
         mods = [(0x4000 + i, f'Event{i}', f'Callback{i}') for i in range(27)]
-    out = struct.pack('<II', 0x534B4556, 1)
+    out = struct.pack('<II', 0x534B4556, version)
+    if version == 2:
+        plist = [] if plugins is None else list(plugins)
+        out += struct.pack('<I', len(plist))
+        for mod_idx, name in plist:
+            raw = name.encode('utf-8')
+            out += struct.pack('<BH', mod_idx, len(raw)) + raw
     out += struct.pack('<I', len(menus))
     for handle, name in menus:
         raw = name.encode('utf-8')
@@ -618,24 +624,55 @@ class HarnessTest(unittest.TestCase):
         controls = [(0x31, 'Activate')]
         mods = [(0x41, 'SKIFM_groupAdd', 'OnGroupAdd'),
                 (0x42, 'SKIWF_widgetLoaded', 'OnWidget')]
-        data = sidecar_bytes(menus=menus, keys=keys, controls=controls, mods=mods)
+        plugins = [(0, 'Skyrim.esm'), (5, 'SkyUI.esp')]
+        data_v1 = sidecar_bytes(menus=menus, keys=keys, controls=controls,
+                                mods=mods, version=1)
+        data = sidecar_bytes(menus=menus, keys=keys, controls=controls,
+                             mods=mods, version=2, plugins=plugins)
         with tempfile.TemporaryDirectory() as tmp:
             path = Path(tmp) / 'test.macbeth-skse'
+            path.write_bytes(data_v1)
+            parsed_v1 = harness.parse_sidecar(path)
+            self.assertEqual(parsed_v1['version'], 1)
+            self.assertEqual(parsed_v1['plugins'], [])
+            self.assertEqual(parsed_v1['counts'], (2, 2, 1, 2))
             path.write_bytes(data)
             parsed = harness.parse_sidecar(path)
+            self.assertEqual(parsed['version'], 2)
+            self.assertEqual(parsed['plugins'], plugins)
             self.assertEqual(parsed['menus'], menus)
             self.assertEqual(parsed['keys'], keys)
             self.assertEqual(parsed['controls'], controls)
             self.assertEqual(parsed['mods'], mods)
             self.assertEqual(parsed['counts'], (2, 2, 1, 2))
             self.assertEqual(parsed['key_codes'], [59, 64])
+            dup_plugins = sidecar_bytes(menus=menus, keys=keys, controls=controls,
+                                        mods=mods, version=2,
+                                        plugins=[(5, 'A.esp'), (5, 'B.esp')])
+            ff_plugin = sidecar_bytes(menus=menus, keys=keys, controls=controls,
+                                      mods=mods, version=2,
+                                      plugins=[(0xFF, 'Dyn.esp')])
+            empty_plugin_name = sidecar_bytes(menus=menus, keys=keys,
+                                              controls=controls, mods=mods,
+                                              version=2, plugins=[(1, '')])
+            nul_plugin_name = sidecar_bytes(menus=menus, keys=keys,
+                                            controls=controls, mods=mods,
+                                            version=2, plugins=[(1, 'A\0.esp')])
+            too_many_plugins = (struct.pack('<III', 0x534B4556, 2, 256) +
+                                data[12:])
             malformed = {
                 'empty': b'',
                 'bad magic': b'XXXX' + data[4:],
-                'bad version': data[:4] + struct.pack('<I', 2) + data[8:],
+                'bad version 0': data[:4] + struct.pack('<I', 0) + data[8:],
+                'bad version 3': data[:4] + struct.pack('<I', 3) + data[8:],
                 'truncated': data[:-1],
                 'bad trailer': data[:-4] + struct.pack('<I', 0),
                 'trailing': data + b'!',
+                'duplicate plugin index': dup_plugins,
+                '0xFF plugin index': ff_plugin,
+                'empty plugin name': empty_plugin_name,
+                'nul in plugin name': nul_plugin_name,
+                'plugin count > 255': too_many_plugins,
             }
             for name, bad in malformed.items():
                 path.write_bytes(bad)

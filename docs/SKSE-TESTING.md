@@ -1,6 +1,6 @@
 # SKSE mode for Skyrim Classic
 
-This experimental mode targets [SkyUI 5.1](https://www.nexusmods.com/skyrim/mods/3863) on Skyrim LE 1.9.32. It implements the subset of [SKSE Classic 1.7.3](https://skse.silverlock.org/) used by SkyUI in the native MacBeth host. It does not run the Windows loader or SKSE DLL plugins. Skyrim Special Edition, SKSE64, Windows `.skse` interoperability, and load-order remapping are outside the current scope.
+This experimental mode targets [SkyUI 5.1](https://www.nexusmods.com/skyrim/mods/3863) on Skyrim LE 1.9.32. It implements the subset of [SKSE Classic 1.7.3](https://skse.silverlock.org/) used by SkyUI in the native MacBeth host. It does not run the Windows loader or SKSE DLL plugins. Skyrim Special Edition, SKSE64, and Windows `.skse` interoperability are outside the current scope.
 
 ## Setup
 
@@ -12,7 +12,7 @@ This experimental mode targets [SkyUI 5.1](https://www.nexusmods.com/skyrim/mods
 
 `macos/OptionsSkyrim.m` persists the checkbox as `SkyrimSKSEMode` (default off), lets `SKYRIM_SCRIPT_EXT=0/1` override it for one launch, and preserves an explicit `bGamepadEnable=0` (preferring `[MAIN]` over other sections).
 
-To return to vanilla, disable both SKSE mode and SkyUI and use an unmodified save. Keep each `.macbeth-skse` sidecar file next to its matching `.ess` save. It stores event registrations in a MacBeth-specific format while the game continues to own the `.ess` file. Keep the plugin order stable across reloads.
+To return to vanilla, disable both SKSE mode and SkyUI and use an unmodified save. Keep each `.macbeth-skse` sidecar file next to its matching `.ess` save. Version 2 `.macbeth-skse` sidecars record the active plugin table alongside event registrations and remap mod-index bytes on load (dropping handles from uninstalled plugins while preserving `0xFF` dynamic forms); legacy v1 sidecars remain readable without remapping.
 
 ## Audio muting and isolation
 
@@ -43,7 +43,7 @@ The opt-in GUI check `python3 tests/skse_launcher_test.py` compiles the real `ma
 
 `tests/skse_scripts_test.py` verifies the pinned 60-script manifest consistency between `tools/skse_scripts.py` and `macos/skse_script_manifest.h`, offline reuse of valid caches, rejection of empty/missing/corrupt/symlinked files (including files outside the original 11), archive checksum mismatch, interrupted extraction/copy/swap/post-swap-verification rollback, preservation of unrelated nested trees (including deep, hidden, empty, and temp-like entries), hard-link isolation, unsafe collision refusal, preservation of pre-existing PID-named backups across repeated repairs, and the native C `skse_validate_scripts_dir()` helper.
 
-`tests/skse_test.py` verifies disabled mode, console-table rejection, all 23 hook sites (including missing-site, duplicate-label, and altered-instruction rejection), archive checksum and partial-install rejection, item info / disenchant / magic IDs, duplicate `BaseExtraList` instances, absolute container/gold counts, favorites and equipment helpers (including `Actor.EquipItemById` swapping a worn plain weapon or armor for a tempered/enchanted duplicate of the same base form), case-insensitive mod events, duplicate registration prevention, queued UI calls on destroyed menus, input clamping, `skse_active_effects_reset()`, Crafting Menu key suppression for `SKIFM_groupAdd` subscribers (rebound keys, unrelated listeners, close/reset), and sidecar persistence (valid, truncated, trailing bytes, corrupt magic).
+`tests/skse_test.py` verifies disabled mode, console-table rejection, all 23 hook sites (including missing-site, duplicate-label, and altered-instruction rejection), archive checksum and partial-install rejection, item info / disenchant / magic IDs, duplicate `BaseExtraList` instances, absolute container/gold counts, favorites and equipment helpers (including `Actor.EquipItemById` swapping a worn plain weapon or armor for a tempered/enchanted duplicate of the same base form), case-insensitive mod events, duplicate registration prevention, queued UI calls on destroyed menus, input clamping, `skse_active_effects_reset()`, Crafting Menu key suppression for `SKIFM_groupAdd` subscribers (rebound keys, unrelated listeners, close/reset), and sidecar persistence (v2 load-order remapping across plugin shifts, `0xFF` dynamic form preservation, uninstalled-plugin dropping, legacy v1 compatibility, and malformed sidecar rejection).
 
 `tests/skse_qa_test.py` and `tests/skse_crafting_qa_test.py` verify the harness, `parse_sidecar()`, shared load-segment parsing (`parse_load_segments` / `validate_valid_load_segment`), strict `--expect` / `CAPTURE ONLY` behavior, `check_smoke()`, authoritative `[skse:barter]` / explicit `--vendor-evidence-json` merchant validation (rejecting bare ambiguous logs, `offered` price contradicting the cap dialog across all transaction events, overpayment, underpayment, vendor mismatch, placeholder offers on selected items, and altered cancel balances), end-to-end `SKIFM_groupAdd` → `Actor.EquipItemById` → instance ID binding in `check_enchanted()`, strict sidecar/profile/reload registration checks in `check_sidecars()`, `check_loads()`, and `check_groups(reload=True)` (requiring exactly one valid `loaded_keys` record per valid load segment, rejecting missing/duplicate/contradictory/leaked key lists, enforcing remapped `{60,61,62,64}` semantics on `reload`, and handling explicit zero-key fixtures with `loaded_keys none`), ordered station-specific Crafting Menu interaction checks across all seven stations (including forge cancel, depletion retry, and alchemy recipe-derived `Potion of Fortify Health` verification independently on both the creation modal — parsed separately from `Discovered effects:` — and the newly created dynamic inventory instance, rejecting wrong products, failed brews, stale/duplicate dynamic forms, and missing modal or item-name evidence), `combinations`, `spells`, `hud`, `remap`, `tempered-group` (weapons and armor across restart), and negative-fixture rejection for missing, restrictions, stolen, icons, and synthetic BSA extraction / translation-fallback validation.
 
@@ -113,7 +113,7 @@ All seven crafting stations (`forge`, `grindstone`, `workbench`, `smelter`, `tan
 
 ## Verified limitations
 
-- No load-order remapping and no interchange with Windows `.skse` files.
+- No interchange with Windows `.skse` files (load-order remapping is supported for v2 `.macbeth-skse` sidecars; legacy v1 sidecars load without remapping).
 - No Windows DLL plugins, SKSE64, or Skyrim SE support.
 - `UnequipItemEx` reads `entryData->countDelta`, matching Classic SKSE 1.7.3.
 - `upstream/recomp/host/skse_events.c` tracks Crafting Menu open/close (reset in `skse_events_reset()`) and suppresses key events (including rebound keys) for handles subscribed to `SKIFM_groupAdd` (case-insensitive), while unrelated listeners continue to receive keys.

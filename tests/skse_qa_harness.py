@@ -428,10 +428,10 @@ def parse_sidecar(path: Path) -> dict:
     def one(fmt):
         return take(fmt)[0]
 
-    def take_name():
+    def take_str(limit):
         nonlocal pos
         n = one('<H')
-        if n == 0 or n >= 128 or pos + n > len(data):
+        if n == 0 or n >= limit or pos + n > len(data):
             raise ValueError('invalid sidecar name length')
         raw = data[pos:pos + n]
         pos += n
@@ -442,9 +442,24 @@ def parse_sidecar(path: Path) -> dict:
         except UnicodeDecodeError as exc:
             raise ValueError('invalid sidecar name encoding') from exc
 
+    def take_name():
+        return take_str(128)
+
     magic, version = take('<II')
-    if magic != 0x534B4556 or version != 1:
+    if magic != 0x534B4556 or version not in (1, 2):
         raise ValueError('invalid sidecar header')
+    plugins = []
+    if version == 2:
+        pcount = one('<I')
+        if pcount > 255:
+            raise ValueError('invalid sidecar plugin count')
+        seen_mods = set()
+        for _ in range(pcount):
+            mod_idx = one('<B')
+            if mod_idx >= 255 or mod_idx in seen_mods:
+                raise ValueError('invalid sidecar plugin index')
+            seen_mods.add(mod_idx)
+            plugins.append((mod_idx, take_str(260)))
     menus = []
     for _ in range(one('<I')):
         handle = one('<Q')
@@ -467,6 +482,8 @@ def parse_sidecar(path: Path) -> dict:
     if pos != len(data):
         raise ValueError('trailing bytes after sidecar trailer')
     return {
+        'version': version,
+        'plugins': plugins,
         'menus': menus,
         'keys': keys,
         'controls': controls,
