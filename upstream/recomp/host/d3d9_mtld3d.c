@@ -164,6 +164,13 @@ static int g_scene_camera_capture_needed;
 // user who has both off (GitHub Issue #13 invariant).
 static int g_scene_sun_capture_needed;
 static uint64_t g_present_frames;
+// The input script's waitsteady command uses submitted draws to distinguish
+// the main menu and loading screens from gameplay. Include the UP variants.
+static uint64_t g_script_draws;
+
+static inline void note_script_draw(void) {
+    __atomic_fetch_add(&g_script_draws, 1, __ATOMIC_RELAXED);
+}
 
 static const char *game_tag(void) {
 #if defined(FNV_GAME_SKYRIM)
@@ -1367,6 +1374,7 @@ static void after_present_hooks(uint64_t start) {
     // Weak so standalone bridge tests can link without d3d9.c.
     if (skyrim_havok_tick) skyrim_havok_tick();
 #endif
+    input_frame_draws(__atomic_exchange_n(&g_script_draws, 0, __ATOMIC_RELAXED));
     if (input_script_tick) input_script_tick(g_present_frames);
     if (fnv_wait_active) fnv_wait_active();
 #if !defined(FNV_GAME_SKYRIM) && !defined(FNV_GAME_OBLIVION)
@@ -1966,6 +1974,7 @@ static void M_Dev_SetScissorRect(CPU *c) {           // s_dev[75] "p"
 
 static void M_Dev_DrawPrimitive(CPU *c) {            // s_dev[81] "uuu"
     DEV_FAST(M_Dev_DrawPrimitive, 4)
+    note_script_draw();
     uint32_t prim = ARG(c, 1), start = ARG(c, 2), count = ARG(c, 3);
     typedef int32_t (*Fn)(void *, uint32_t, uint32_t, uint32_t);
     RET(c, (uint32_t)((Fn)host_vtbl(host)[81])(host, prim, start, count), 4);
@@ -1973,6 +1982,7 @@ static void M_Dev_DrawPrimitive(CPU *c) {            // s_dev[81] "uuu"
 
 static void M_Dev_DrawIndexedPrimitive(CPU *c) {     // s_dev[82] "uiuuuu"
     DEV_FAST(M_Dev_DrawIndexedPrimitive, 7)
+    note_script_draw();
     uint32_t prim = ARG(c, 1), base_vertex = ARG(c, 2), min_index = ARG(c, 3);
     uint32_t num_vertices = ARG(c, 4), start_index = ARG(c, 5), prim_count = ARG(c, 6);
     typedef int32_t (*Fn)(void *, uint32_t, int32_t, uint32_t, uint32_t, uint32_t, uint32_t);
@@ -2119,6 +2129,7 @@ static void dispatch_generic(CPU *c, int desc_idx) {
     }
 
     void *fn = host_vtbl(host)[d->slot];
+    if (d->slot == 83 || d->slot == 84) note_script_draw();
     uint32_t r = 0;
     switch (ai) {
     case 0: r = ((uint32_t(*)(void*))fn)(host); break;

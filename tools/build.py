@@ -14,6 +14,7 @@ import sys
 import tempfile
 from state_probes import normalize, instrument
 import script_ext_patches
+import skse_patches
 from native_codecs import validate as validate_codecs
 from app_icon import compile_icon
 
@@ -547,6 +548,7 @@ def main():
     fme_patch_active = bool(
         fme_build and not host_check and exe_sha and script_ext_patches.is_supported(exe_sha, mode='fme')
     )
+    skse_build = args.game == 'skyrim' and (host_check or (args.target == 'game' and exe_sha in skse_patches.SUPPORTED))
     fose_profile = None
     if args.game == 'fallout3' and args.target == 'game':
         fose_profile = script_ext_patches.fose_runtime_define(exe_sha)
@@ -631,6 +633,8 @@ def main():
         if args.game == 'skyrim':
             sources.append(M / 'FNVXAudioMixer.c')
         excluded = {'d3d9_null.c', 'fallback.c'}
+        if not skse_build:
+            excluded.update(f.name for f in H.glob('skse_*.c'))
         if not fose_profile:
             excluded.update({'fose_macbeth.c', 'fose_input.c'})
         excluded.add('shims_xlive.c' if args.game == 'skyrim' else 'xaudio2.c')
@@ -697,6 +701,9 @@ def main():
                 content, patched = cache_fme_index(content)
             if args.game == 'skyrim' and is_generated:
                 content, patched = patch_generated_tu(content)
+                if skse_build:
+                    content, se_matched = skse_patches.patch_tu(content)
+                    patched = patched or bool(se_matched)
             if ext_mode and is_generated:
                 content, se_matched = script_ext_patches.patch_tu(
                     content, exe_sha, mode=ext_mode)
@@ -737,6 +744,8 @@ def main():
                 flags = ['-O2', '-DRT_FIXED_MEM', '-I', str(H), '-I', str(R), '-I', str(M)]
                 if profile['define']:
                     flags.append(profile['define'])
+                if skse_build:
+                    flags.append('-DWITH_SKSE')
                 if fme_build:
                     flags.append('-DWITH_FME')
                 elif fose_profile:
@@ -812,6 +821,11 @@ def main():
             progress.restore_cursor()
         if probes and set(probes) != matched_probes:
             raise ValueError('Requested diagnostic entries absent from generated source')
+        if skse_build and not host_check:
+            missing = skse_patches.EXPECTED - matched_se
+            if missing:
+                raise ValueError(f'Missing SKSE sites: {sorted(map(hex, missing))}')
+            print(f'  SKSE: verified {len(matched_se)} Skyrim hook sites', flush=True)
         if ext_mode:
             expected_se = script_ext_patches.expected_labels(exe_sha, mode=ext_mode)
             label = {'fose': 'FOSE', 'legacy': 'NVSE-lite', 'fme': 'FME'}[ext_mode]

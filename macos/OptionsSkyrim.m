@@ -50,6 +50,9 @@ static NSString *const kPrefFullscreen         = @"SkyrimFullscreen";
 static NSString *const kPrefVSync              = @"SkyrimVSync";
 static NSString *const kPrefMouseAccel         = @"SkyrimMouseAcceleration";
 static NSString *const kPrefSkipLauncher       = @"SkyrimSkipLauncher";
+#ifdef WITH_SKSE
+static NSString *const kPrefSKSEMode           = @"SkyrimSKSEMode";
+#endif
 static NSString *const kPrefSceneFXPreset      = @"SkyrimSceneFXPreset";
 static NSString *const kPrefSceneFXGtao        = @"SkyrimSceneFXGtao";
 static NSString *const kPrefSceneFXTonemap     = @"SkyrimSceneFXTonemap";
@@ -154,6 +157,9 @@ typedef struct {
     BOOL vsync;                  // iPresentInterval (0/1)
     BOOL mouseAcceleration;
     BOOL skipLauncher;
+#ifdef WITH_SKSE
+    BOOL scriptExtMode;
+#endif
 
     // Enhanced Visuals (Metal) -- native Metal SceneFX, persisted independently of the quality preset.
     FNVSceneFXPresetKind sceneFXPreset;  // 0=Off, 1=Subtle, 2=Enhanced, 3=Custom
@@ -386,6 +392,10 @@ static SkyrimOptions loadSkyrimOptions(unsigned nativeW) {
     opts.mouseAcceleration = maObj ? [maObj boolValue] : NO;
     id skObj = [ud objectForKey:kPrefSkipLauncher];
     opts.skipLauncher = skObj ? [skObj boolValue] : NO;
+#ifdef WITH_SKSE
+    id skseObj = [ud objectForKey:kPrefSKSEMode];
+    opts.scriptExtMode = skseObj ? [skseObj boolValue] : NO;
+#endif
 
     // Enhanced Visuals (Metal): the individual toggles are the source of truth, and the stored preset is
     // only a hint re-derived from them so a hand-edited value cannot leave the popup out of sync.
@@ -505,6 +515,9 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     [ud setBool:(opts.displayMode != FNVDisplayModeWindowed) forKey:kPrefFullscreen];
     [ud setBool:opts.mouseAcceleration forKey:kPrefMouseAccel];
     [ud setBool:opts.skipLauncher forKey:kPrefSkipLauncher];
+#ifdef WITH_SKSE
+    [ud setBool:opts.scriptExtMode forKey:kPrefSKSEMode];
+#endif
 
     // Enhanced Visuals (Metal): persist the preset tag and every individual toggle.
     [ud setInteger:(NSInteger)opts.sceneFXPreset forKey:kPrefSceneFXPreset];
@@ -552,6 +565,9 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
 @property (nonatomic, strong) NSTextField *fovTipLabel;
 @property (nonatomic, strong) NSTextField *resPreviewLabel;
 @property (nonatomic, strong) NSButton *mouseAccelCheck;
+#ifdef WITH_SKSE
+@property (nonatomic, strong) NSButton *scriptExtModeCheck;
+#endif
 @property (nonatomic, strong) NSButton *skipLauncherCheck;
 
 // Enhanced Visuals (Metal): SceneFX preset row + Customize… modal sheet.
@@ -1190,6 +1206,11 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     opts.lsfgMode = (int)self.lsfgPopup.selectedItem.tag;
     opts.vsync = (self.vsyncCheck.state == NSControlStateValueOn);
     opts.mouseAcceleration = (self.mouseAccelCheck.state != NSControlStateValueOn);
+#ifdef WITH_SKSE
+    if (self.scriptExtModeCheck) {
+        opts.scriptExtMode = (self.scriptExtModeCheck.state == NSControlStateValueOn);
+    }
+#endif
     opts.skipLauncher = (self.skipLauncherCheck.state == NSControlStateValueOn);
     opts.sceneFX = self.workingSceneFX;
     opts.sceneFXPreset = FNVSceneFXPresetForConfig(opts.sceneFX);
@@ -1602,9 +1623,18 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
     mouseTip.frame = NSMakeRect(42, 93, 414, 28);
     [cv addSubview:mouseTip];
 
-    self.skipLauncherCheck = [NSButton checkboxWithTitle:@"Skip this window on next launch (hold Option ⌥ to reopen)"
+#ifdef WITH_SKSE
+    self.scriptExtModeCheck = [NSButton checkboxWithTitle:@"SKSE mode"
+                                                   target:nil action:nil];
+    self.scriptExtModeCheck.frame = NSMakeRect(338, 68, 118, 18);
+    self.scriptExtModeCheck.state = opts.scriptExtMode ? NSControlStateValueOn : NSControlStateValueOff;
+    self.scriptExtModeCheck.toolTip = @"Experimental native SKSE compatibility for SkyUI 5.1. Windows SKSE plugins are unsupported.";
+    [cv addSubview:self.scriptExtModeCheck];
+#endif
+
+    self.skipLauncherCheck = [NSButton checkboxWithTitle:@"Skip launcher (hold Option ⌥ to reopen)"
                                                   target:nil action:nil];
-    self.skipLauncherCheck.frame = NSMakeRect(24, 68, 432, 18);
+    self.skipLauncherCheck.frame = NSMakeRect(24, 68, 310, 18);
     self.skipLauncherCheck.state = opts.skipLauncher ? NSControlStateValueOn : NSControlStateValueOff;
     [cv addSubview:self.skipLauncherCheck];
 
@@ -1644,6 +1674,12 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
                           outW:(unsigned)outW
                           outH:(unsigned)outH {
     SkyrimOptions opts = self.hasSavedOpts ? self.savedOpts : loadSkyrimOptions(self.nativeW);
+#ifdef WITH_SKSE
+    const char *envExt = getenv("SKYRIM_SCRIPT_EXT");
+    if (!envExt || !envExt[0]) {
+        setenv("SKYRIM_SCRIPT_EXT", opts.scriptExtMode ? "1" : "0", 1);
+    }
+#endif
     NSFileManager *fm = NSFileManager.defaultManager;
 
     // Ensure LocalAppData/Skyrim/plugins.txt exists so official masters/DLCs load without SkyrimLauncher.
@@ -1756,15 +1792,36 @@ static void saveSkyrimOptions(SkyrimOptions opts) {
         displaySettings[@"iblurdeferredshadowmask"] = @[@"iBlurDeferredShadowMask", @3];
         displaySettings[@"fshadowdistance"] = @[@"fShadowDistance", @"8000.0000"];
     }
+    BOOL gamepadDisabled = NO;
+    NSString *section = nil, *mainGamepadValue = nil, *anyGamepadValue = nil;
+    for (NSString *line in lines) {
+        NSString *t = [line stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+        if (t.length >= 2 && [t hasPrefix:@"["] && [t hasSuffix:@"]"]) {
+            section = [[t substringWithRange:NSMakeRange(1, t.length - 2)] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].lowercaseString;
+            continue;
+        }
+        NSRange eq = [t rangeOfString:@"="];
+        if (eq.location == NSNotFound) continue;
+        NSString *k = [[t substringToIndex:eq.location] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet].lowercaseString;
+        if ([k isEqualToString:@"bgamepadenable"]) {
+            NSString *v = [[t substringFromIndex:eq.location + 1] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+            anyGamepadValue = v;
+            if ([section isEqualToString:@"main"]) mainGamepadValue = v;
+        }
+    }
+    NSString *gamepadValue = mainGamepadValue ?: anyGamepadValue;
+    if (gamepadValue) gamepadDisabled = [gamepadValue isEqualToString:@"0"];
     NSMutableDictionary *settings = [@{
         @"display": displaySettings,
-        @"main": @{
-            @"bgamepadenable": @[@"bGamepadEnable", @1],
-        },
         @"controls": @{
             @"bmouseacceleration": @[@"bMouseAcceleration", opts.mouseAcceleration ? @1 : @0],
         },
     } mutableCopy];
+    if (!gamepadDisabled) {
+        settings[@"main"] = @{
+            @"bgamepadenable": @[@"bGamepadEnable", @1],
+        };
+    }
     if (opts.fovPreset != 0) {
         settings[@"general"] = @{
             @"fdefaultfov": @[@"fDefaultFOV", [NSString stringWithFormat:@"%.4f", (double)opts.worldFov]],

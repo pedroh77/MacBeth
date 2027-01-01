@@ -1,8 +1,10 @@
 #import <AVFoundation/AVFoundation.h>
 #import "FNVNativeMedia.h"
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <math.h>
+static int fnv_video_env_muted(void) { const char *v = getenv("FNV_MUTE_AUDIO"); return v && strcmp(v, "1") == 0; }
 @interface FNVNativeMovie:NSObject
 @property(nonatomic,strong) AVURLAsset *asset;
 @property(nonatomic,strong) AVPlayer *player;
@@ -34,6 +36,7 @@ uintptr_t fnv_video_open(const char *path){
         [movie.reader addOutput:movie.output];
         if(![movie.reader startReading]){fprintf(stderr,"[video] native reader failed: %s\n",movie.reader.error.localizedDescription.UTF8String);return 0;}
         movie.player=[AVPlayer playerWithPlayerItem:[AVPlayerItem playerItemWithAsset:movie.asset]];
+        if (fnv_video_env_muted()) { movie.player.muted = YES; movie.player.volume = 0.0f; }
         movie.player.actionAtItemEnd=AVPlayerActionAtItemEndPause;
         fnv_audio_start();
         uintptr_t handle;
@@ -70,8 +73,8 @@ int fnv_video_copy(uintptr_t handle,void *destination,int pitch,unsigned dh,unsi
         CVPixelBufferUnlockBaseAddress(pixels,kCVPixelBufferLock_ReadOnly);return 1;
     }
 }
-void fnv_video_pause(uintptr_t handle,int paused){FNVNativeMovie *movie=movieFor(handle);@synchronized(movie){movie.paused=!!paused;if(paused)[movie.player pause];else if(videosActive)[movie.player play];}}
+void fnv_video_pause(uintptr_t handle,int paused){FNVNativeMovie *movie=movieFor(handle);@synchronized(movie){movie.paused=!!paused;if(paused)[movie.player pause];else if(videosActive){if (fnv_video_env_muted()) { movie.player.muted = YES; movie.player.volume = 0.0f; } [movie.player play];}}}
 void fnv_video_close(uintptr_t handle){FNVNativeMovie *movie=movieFor(handle);if(!movie)return;[movie.player pause];[movie.reader cancelReading];@synchronized(FNVNativeMovie.class){[movies removeObjectForKey:@(handle)];}fprintf(stderr,"[video] closed native movie %llu\n",(unsigned long long)handle);}
 void fnv_video_all_active(int active){
-    @synchronized(FNVNativeMovie.class){videosActive=!!active;for(FNVNativeMovie *movie in movies.allValues){if(!active)[movie.player pause];else if(!movie.paused)[movie.player play];}}
+    @synchronized(FNVNativeMovie.class){videosActive=!!active;for(FNVNativeMovie *movie in movies.allValues){if(!active)[movie.player pause];else if(!movie.paused){if (fnv_video_env_muted()) { movie.player.muted = YES; movie.player.volume = 0.0f; } [movie.player play];}}}
 }

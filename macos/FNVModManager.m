@@ -13,6 +13,9 @@
 
 #include "shims.h"
 #include "fme_macbeth_shim.h"   // in-process FME script-compatibility scanner (FNV FME builds)
+#ifdef WITH_SKSE
+#include "skse_script_manifest.h"
+#endif
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -6589,6 +6592,11 @@ NSString *const FNVModManagerNxmURLNotification = @"FNVModManagerNxmURLNotificat
 }
 
 + (NSURL *)modsStorageRootForGameDir:(NSString *)gameDir {
+#ifdef WITH_SKSE
+    const char *testRoot = getenv("SKYRIM_MODS_ROOT");
+    if (testRoot && testRoot[0] == '/' && FNVIsSkyrim(gameDir))
+        return [NSURL fileURLWithPath:@(testRoot) isDirectory:YES];
+#endif
     NSURL *appSupport = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
                                                              inDomains:NSUserDomainMask].firstObject;
     NSString *base = appSupport.path ?: [@"~/Library/Application Support" stringByExpandingTildeInPath];
@@ -6656,6 +6664,33 @@ NSString *const FNVModManagerNxmURLNotification = @"FNVModManagerNxmURLNotificat
     host_vfs_clear();
     host_vfs_set_overwrite_dir(overwrite.fileSystemRepresentation);
 
+#ifdef WITH_SKSE
+    BOOL skse = FNVIsSkyrim(dir) && getenv("SKYRIM_SCRIPT_EXT") && atoi(getenv("SKYRIM_SCRIPT_EXT"));
+    if (skse) {
+        NSString *root;
+        const char *envDir = getenv("SKYRIM_SKSE_SCRIPTS_DIR");
+        if (envDir && envDir[0] == '/') {
+            root = @(envDir);
+        } else {
+            const char *home = getenv("HOME");
+            if (home && home[0] == '/') {
+                root = [@(home) stringByAppendingPathComponent:@"Library/Application Support/MacBeth/SKSE/1.7.3"];
+            } else {
+                root = [@"~/Library/Application Support/MacBeth/SKSE/1.7.3" stringByExpandingTildeInPath];
+            }
+        }
+        char err[256];
+        if (skse_validate_scripts_dir(root.fileSystemRepresentation, err, sizeof(err))) {
+            size_t count = sizeof(kSKSEScriptManifest) / sizeof(kSKSEScriptManifest[0]);
+            host_vfs_add_mod_dir(root.fileSystemRepresentation);
+            fprintf(stderr, "[skse] mounted verified Papyrus scripts (%zu/%zu) from %s\n",
+                    count, count, root.fileSystemRepresentation);
+        } else {
+            fprintf(stderr, "[skse] Invalid or incomplete Papyrus scripts at %s (%s). Run python3 tools/skse_scripts.py\n",
+                    root.fileSystemRepresentation, err);
+        }
+    }
+#endif
     int modCount = 0;
     for (NSDictionary *item in FNVJSONModArray(json)) {
         if (item[@"separator"] && [item[@"separator"] boolValue]) continue;   // cosmetic only
@@ -6688,6 +6723,10 @@ NSString *const FNVModManagerNxmURLNotification = @"FNVModManagerNxmURLNotificat
         [keepAlive addObject:plugin];
         names[nameCount++] = plugin.UTF8String;
     }
+#ifdef WITH_SKSE
+    if (!skse && FNVArrayContainsCaseInsensitive(plugins, @"SkyUI.esp"))
+        fprintf(stderr, "[skse] SkyUI.esp is active. Enable SKSE mode in the launcher.\n");
+#endif
     host_vfs_set_plugin_order((const char *const *)names, nameCount);
     host_vfs_set_loose_newer(looseNewer ? 1 : 0);
 

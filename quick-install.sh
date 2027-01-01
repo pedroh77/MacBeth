@@ -2779,6 +2779,11 @@ APP="$BUILD_OUT/$APP_NAME.app"
 [ -d "$APP" ] || die "Expected built bundle not found at $APP"
 ok "Compiled $APP_NAME.app"
 
+if [ "$GAME_ID" = skyrim ]; then
+    python3 "$SCRIPT_DIR/tools/skse_scripts.py" ||
+        warn "SKSE scripts unavailable. For SkyUI, retry python3 tools/skse_scripts.py."
+fi
+
 # ---------------------------------------------------------------------------
 # Step 6: Move game files into bundle & convert Bink movies
 # ---------------------------------------------------------------------------

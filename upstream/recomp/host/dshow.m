@@ -3,6 +3,8 @@
 // native decoding; never depend on the private source object's memory layout.
 #import <AVFoundation/AVFoundation.h>
 #include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
 #include "com.h"
 #include <math.h>
 extern int host_run_guest(CPU *, uint32_t);
@@ -30,6 +32,7 @@ extern int host_run_guest(CPU *, uint32_t);
 static NSMutableDictionary<NSNumber *, DSGraph *> *graphs;
 static uint32_t next_gid = 1;
 static BOOL audioActive=YES;
+static int fnv_dshow_muted(void) { const char *v = getenv("FNV_MUTE_AUDIO"); return v && strcmp(v, "1") == 0; }
 void fnv_dshow_all_active(int active){
     @synchronized(DSGraph.class){audioActive=!!active;for(DSGraph *g in graphs.allValues){if(!active)[g.player pause];else if(g.running)[g.player play];}}
 }
@@ -124,7 +127,7 @@ static void GB_RemoveFilter(CPU *c){DSGraph *g=G(c);uint32_t filter=ARG(c,1),res
 static int prepare_player(DSGraph *g,AVAudioPlayer *player){
     if(!player || ![player prepareToPlay])return 0;
     g.player.delegate=nil;[g.player stop];g.player=player;player.delegate=g;
-    player.volume=(float)pow(10.0,g.volume/2000.0);player.pan=(float)g.balance/10000.0f;
+    player.volume=fnv_dshow_muted()?0.0f:(float)pow(10.0,g.volume/2000.0);player.pan=(float)g.balance/10000.0f;
     g.running=NO;g.state=0;g.complete=NO;g.completed_reported=NO;return 1;
 }
 static void GB_Render(CPU *c){
@@ -173,7 +176,7 @@ static void GB_RenderFile(CPU *c) {
     RET(c, 0, 3);
 }
 // IMediaControl
-static void MC_Run(CPU *c) { DSGraph *g = G(c);uint32_t result=0x80040209u;@synchronized(DSGraph.class){if(g.player){g.complete=NO;g.completed_reported=NO;result=(!audioActive||[g.player play])?0:0x80004005u;g.running=!result;g.state=result?0:2;}}RET(c,result,1); }
+static void MC_Run(CPU *c) { DSGraph *g = G(c);uint32_t result=0x80040209u;@synchronized(DSGraph.class){if(g.player){g.complete=NO;g.completed_reported=NO;if (fnv_dshow_muted()) g.player.volume = 0.0f;result=(!audioActive||[g.player play])?0:0x80004005u;g.running=!result;g.state=result?0:2;}}RET(c,result,1); }
 static void MC_Pause(CPU *c) { DSGraph *g = G(c); [g.player pause]; g.running = NO;g.state=1;RET(c, 0, 1); }
 static void MC_Stop(CPU *c) { DSGraph *g = G(c); [g.player stop]; g.running = NO;g.state=0;g.complete=NO;g.completed_reported=NO;RET(c, 0, 1); }
 static void MC_GetState(CPU *c) { DSGraph *g = G(c); P32(ARG(c, 2), g.state); RET(c, 0, 3); }
@@ -192,7 +195,7 @@ static void ME_GetEvent(CPU *c) {
 static void ME_GetEventHandle(CPU *c) { P32(ARG(c, 1), 0); RET(c, 0, 2); }
 static void ME_WaitForCompletion(CPU *c) { DSGraph *g = G(c); P32(ARG(c, 2), g.complete ? 1 : 0); RET(c, g.complete ? 0 : 0x80040213u /* VFW_E_TIMEOUT */, 3); }
 // IBasicAudio: volume in 1/100 dB, -10000..0
-static void BA_put_Volume(CPU *c) { DSGraph *g = G(c);long value=(int32_t)ARG(c,1);if(value>0||value< -10000){RET(c,0x80070057u,2);return;}g.volume=value;g.player.volume=(float)pow(10.0,value/2000.0);RET(c,0,2); }
+static void BA_put_Volume(CPU *c) { DSGraph *g = G(c);long value=(int32_t)ARG(c,1);if(value>0||value< -10000){RET(c,0x80070057u,2);return;}g.volume=value;g.player.volume=fnv_dshow_muted()?0.0f:(float)pow(10.0,value/2000.0);RET(c,0,2); }
 static void BA_get_Volume(CPU *c) { P32(ARG(c, 1), (uint32_t)G(c).volume); RET(c, 0, 2); }
 static void BA_put_Balance(CPU *c) { DSGraph *g=G(c);long value=(int32_t)ARG(c,1);if(value< -10000||value>10000){RET(c,0x80070057u,2);return;}g.balance=value;g.player.pan=(float)value/10000.0f;RET(c,0,2); }
 static void BA_get_Balance(CPU *c) { P32(ARG(c, 1), (uint32_t)G(c).balance); RET(c, 0, 2); }

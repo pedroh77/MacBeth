@@ -15,6 +15,11 @@ jobs:
       - run: python3 tests/guest_diagnostics_test.py
       - run: python3 tests/file_shims_case_test.py
       - run: python3 tests/tickfix_discover_test.py
+      - run: python3 tests/skse_scripts_test.py
+      - run: python3 tests/skse_test.py
+      - run: python3 tests/audio_mute_test.py
+      - run: python3 tests/skse_qa_test.py
+      - run: python3 tests/skse_crafting_qa_test.py
       - run: python3 tests/fose_test.py
       - run: python3 tests/fose_install_test.py
       - run: python3 tests/fme_compat_bridge_test.py

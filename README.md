@@ -359,6 +359,8 @@ The native mode can increase input latency. With effects active, MacBeth schedul
 
 ### Skyrim (`OptionsSkyrim.m`)
 
+* **SKSE mode (experimental)** implements a native subset of SKSE Classic 1.7.3 for SkyUI 5.1 on Skyrim LE 1.9.32. Enable it in the launcher or set `SKYRIM_SCRIPT_EXT=1` (`0` to disable). It defaults to off. The Skyrim installer prepares the official Papyrus scripts locally. For an existing build, rebuild the app and run `python3 tools/skse_scripts.py`. Install SkyUI 5.1 with **Mods…** and enable `SkyUI.esp`. Windows SKSE DLLs are unsupported. See [setup, validation and limitations](docs/SKSE-TESTING.md).
+
 * **Quality & Shadows:** `Keep SkyrimPrefs.ini`, `Low`, `Medium`, `High`, `Ultra`, plus Texture Quality, Anisotropy, Water Reflections, and Shadow Quality (`Keep`/`Low`/`Medium`/`High`/`Ultra`).
 * **Upscaler / Anti-Aliasing / Render Scale / Sharpening / Enhanced Visuals / ReShade:** **`MetalFX Temporal`** (`mtld3d`, native-resolution HUD + integrated AA), `MetalFX Spatial`, or `Bilinear`; `Off`, `SMAA`, `FXAA`, or **`MSAA 2x / 4x / 8x (Hardware)`** (`mtld3d`); `50–100 %` render scale; **Sharpness (CAS)** `Off`, `Light`, `Balanced`, or `Strong` (`SKYRIM_SHARPNESS=0..3`); **Enhanced Visuals (Metal)** (`Off`, `Subtle`, `Enhanced (SE Style)`, or `Custom…` — pre-HUD GTAO, Warm SE-Style Tone Mapping, Bloom, real-sun God Rays & Contact Shadows, optional Subtle DoF); **ReShade** profile-synced preset selector + `Manage…` button.
 * **Frame Rate Limit & Dynamic Havok Fix:** `60 FPS (Default)`, `80 FPS (ProMotion)`, `90 FPS`, `120 FPS`, or `Unlocked`, backed by a dynamic per-frame Havok physics fix (`fMaxTime` and `fMaxTimeComplex` adjusted automatically above 60 FPS).

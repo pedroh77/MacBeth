@@ -255,6 +255,10 @@ int fnv_run_game(int argc, char **argv) {
     static CPU cpu;
     CPU *c = &cpu;
     host_thread_init(c, 1 << 20);
+#ifdef WITH_SKSE
+    extern void skse_init(void);
+    skse_init();
+#endif
 #if !defined(WITH_FME) || defined(FNV_GAME_SKYRIM) || defined(FNV_GAME_FALLOUT3) || defined(FNV_GAME_OBLIVION)
     // script_ext.c is initialised above, before the main thread exists (its own long-standing order).
 #else
