@@ -10,6 +10,7 @@
 #include <assert.h>
 uint8_t *MEM;uint32_t host_image_base=0x400000;
 static uint32_t allocate(uint32_t at,uint32_t bytes,uint32_t type){CPU c={0};SETREG(&c,R_ESP,0x1000);P32(0x1000,0x123456);P32(0x1004,at);P32(0x1008,bytes);P32(0x100c,type);P32(0x1010,4);VirtualAlloc_(&c);assert(REG(&c,R_ESP)==0x1014);return REG(&c,R_EAX);}
+static uint32_t vfree(uint32_t at,uint32_t bytes,uint32_t type){CPU c={0};SETREG(&c,R_ESP,0x1000);P32(0x1000,0x123456);P32(0x1004,at);P32(0x1008,bytes);P32(0x100c,type);P32(0x1010,4);VirtualFree_(&c);assert(REG(&c,R_ESP)==0x1010);return REG(&c,R_EAX);}
 int main(int argc,char **argv){
     assert(argc==2);MEM=fnv_reserve_guest();assert(MEM!=MAP_FAILED);P32(host_image_base+0x3c,0x80);P32(host_image_base+0x80+24+56,0x1000000);
     int ok=0;const char *mode=argv[1];
@@ -38,6 +39,53 @@ int main(int argc,char **argv){
         uint32_t r_pe=allocate(0x00400000u,0x100000u,0x2000);
         uint32_t r_ok=allocate(0x22000000u,0x100000u,0x2000);
         ok=(r_fme==0 && r_pe==0 && r_ok==0x22000000u);
+    }
+    else if(!strcmp(mode,"free-reuse")){
+        const uint32_t sz=64u<<20;
+        ok=1;
+        for(int it=0;it<60&&ok;it++){
+            uint32_t p=allocate(0,sz,0x3000);
+            if(!p){ok=0;break;}
+            MEM[p]=0x5a;MEM[p+sz-1]=0x5a;
+            assert(vfree(p,0,0x8000)==1);
+            uint32_t p2=allocate(0,sz,0x3000);
+            if(p2!=p||MEM[p2]!=0||MEM[p2+sz-1]!=0)ok=0;
+            assert(vfree(p2,0,0x8000)==1);
+        }
+    }
+    else if(!strcmp(mode,"free-coalesce")){
+        const uint32_t sz=32u<<20;
+        uint32_t p1=allocate(0,sz,0x3000);
+        uint32_t p2=allocate(0,sz,0x3000);
+        if(!p1||p2!=p1+sz)ok=0;
+        else{
+            MEM[p1]=0x5a;MEM[p2]=0x5a;
+            assert(vfree(p1,0,0x8000)==1);
+            assert(vfree(p2,0,0x8000)==1);
+            uint32_t p3=allocate(0,64u<<20,0x3000);
+            ok=(p3==p1&&MEM[p3]==0);
+        }
+    }
+    else if(!strcmp(mode,"oom-returns-null")){
+        const uint32_t sz=256u<<20;
+        uint32_t handles[64];int count=0;
+        uint32_t p=0;
+        while(count<64){p=allocate(0,sz,0x3000);if(!p)break;handles[count++]=p;}
+        ok=(count>0&&p==0&&last_error==8);
+        if(ok){
+            assert(vfree(handles[0],0,0x8000)==1);
+            uint32_t again=allocate(0,sz,0x3000);
+            ok=(again==handles[0]&&again!=0);
+        }
+    }
+    else if(!strcmp(mode,"fixed-free-reacquire")){
+        assert(allocate(0x31000000,65536,0x2000)==0x31000000);
+        assert(vfree(0x31000000,0,0x8000)==1);
+        ok=allocate(0x31000000,4096,0x1000)==0&&last_error==487;
+        assert(allocate(0x31000000,65536,0x2000)==0x31000000);
+        assert(allocate(0x41000000,4<<20,0x2000)==0x41000000);
+        assert(vfree(0x41000000,0,0x8000)==1);
+        ok=ok&&allocate(0x41000000,4<<20,0x2000)==0x41000000;
     }
 #endif
     printf("%s: %s\n",ok?"PASS":"FAIL",mode);return ok?0:1;

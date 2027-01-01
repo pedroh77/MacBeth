@@ -53,7 +53,9 @@ uint32_t gmalloc_uninit(uint32_t size);   // same, but recycled bytes are not cl
 void gfree(uint32_t p);
 uint32_t gsize(uint32_t p);
 uint32_t grealloc(uint32_t p, uint32_t size);
-uint32_t gpages(uint32_t size);          // page-aligned, zeroed (VirtualAlloc)
+uint32_t gpages(uint32_t size);          // page-aligned, zeroed (VirtualAlloc); returns 0 on OOM
+void gpages_free(uint32_t addr, uint32_t size);
+void gheap_unreserve_fixed(uint32_t lo, uint32_t hi);
 // Top-down host-aligned reservation inside [HEAP_LO, HEAP_HI) for mtld3d Lock memory.
 // Never freed back; mtld3d manages pages internally with madvise(MADV_FREE_REUSABLE).
 void *gheap_reserve_host_aligned(size_t len, size_t align);

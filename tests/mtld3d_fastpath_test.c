@@ -56,6 +56,9 @@ int macbeth_scene_camera_query(Mtld3dSceneCamera *out) {
 void macbeth_scene_camera_note_clear(uint32_t flags) { (void)flags; }
 void macbeth_scene_camera_capture_present(void) {}
 void macbeth_scene_sun_capture_present(void) {}
+#ifdef FNV_GAME_SKYRIM
+void skyrim_havok_tick(void) {}
+#endif
 
 static void *(*g_mock_lock_reserve)(void *, size_t, size_t);
 static void *g_mock_lock_user;
@@ -889,7 +892,11 @@ int main(void) {
     // ---- Zero-copy Lock memory source (mtld3d_set_lock_memory_source) --------------------------
     {
         const char *zc_env = getenv("FNV_MTLD3D_ZERO_COPY");
+#ifdef FNV_GAME_SKYRIM
+        int expect_zc = (zc_env && strcmp(zc_env, "1") == 0);
+#else
         int expect_zc = !(zc_env && strcmp(zc_env, "0") == 0);
+#endif
         if (expect_zc) {
             check(g_mock_lock_source_calls == 1 && g_mock_lock_reserve != NULL,
                   "bridge registered mtld3d_set_lock_memory_source before Direct3DCreate9");

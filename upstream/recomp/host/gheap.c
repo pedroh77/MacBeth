@@ -3,6 +3,9 @@
 #include <stdio.h>
 #include <pthread.h>
 #include <stdlib.h>
+#if defined(__APPLE__)
+#include <sys/mman.h>
+#endif
 #include "host.h"
 
 // one lock for the whole guest heap: the game allocates from many threads
@@ -32,8 +35,19 @@ int gheap_reserve_fixed(uint32_t lo,uint32_t hi){
     }
     UL;return ok;
 }
+void gheap_unreserve_fixed(uint32_t lo,uint32_t hi){
+    L;
+    for(unsigned i=0;i<fixed_count;i++)if(fixed_ranges[i].lo==lo&&fixed_ranges[i].hi==hi){
+        fixed_ranges[i]=fixed_ranges[--fixed_count];break;
+    }
+    UL;
+}
 // accounting (bytes taken from the bump pointer, by kind; live bytes handed out by gmalloc)
 static uint64_t st_bump_class, st_bump_huge, st_bump_pages, st_huge_freed, st_live, st_lock_reserved;
+#define MAX_FREE_PAGES 4096
+static struct { uint32_t lo, hi; } free_pages[MAX_FREE_PAGES];
+static unsigned nfree_pages;
+static uint64_t st_pages_freed;
 static uint32_t freelist[NCLASS];
 static uint32_t hugelist;            // freed huge blocks: [size:4][-1:4][next:4][capacity:4]
 
@@ -106,18 +120,24 @@ static void free_block_check(uint32_t p,uint32_t kind){
 static int cls(uint32_t n) { int c = 0; uint32_t s = 16; while (s < n && c < NCLASS - 1) { s <<= 1; c++; } return c; }
 static uint32_t csize(int c) { return 16u << c; }
 
-static uint32_t bump(uint32_t n) {
-    uint64_t p=((uint64_t)brk_+15)&~15ull;
+static uint32_t bump_try(uint64_t n, uint64_t align) {
+    uint64_t p=((uint64_t)brk_+(align-1))&~(align-1);
     for(;;){
         int moved=0;
         for(unsigned i=0;i<fixed_count;i++)if(p<fixed_ranges[i].hi&&fixed_ranges[i].lo<p+n){
-            fprintf(stderr,"[address-map] heap skips reserved %#x..%#x request=%u\n",fixed_ranges[i].lo,fixed_ranges[i].hi,n);
-            p=((uint64_t)fixed_ranges[i].hi+0xFFFFull)&~0xFFFFull;moved=1;break;
+            fprintf(stderr,"[address-map] heap skips reserved %#x..%#x request=%llu\n",fixed_ranges[i].lo,fixed_ranges[i].hi,(unsigned long long)n);
+            p=((uint64_t)fixed_ranges[i].hi+0xFFFFull)&~0xFFFFull;
+            p=(p+(align-1))&~(align-1);moved=1;break;
         }
         if(!moved)break;
     }
-    if(p+n>top_){fprintf(stderr,"[gheap] out of guest memory after address reservations\n");abort();}
+    if(n==0||p+n>(uint64_t)top_)return 0;
     brk_=(uint32_t)(p+n);return (uint32_t)p;
+}
+static uint32_t bump(uint32_t n) {
+    uint32_t p=bump_try(n,16ull);
+    if(!p){fprintf(stderr,"[gheap] out of guest memory after address reservations\n");abort();}
+    return p;
 }
 
 void *gheap_reserve_host_aligned(size_t len, size_t align) {
@@ -247,11 +267,72 @@ static uint32_t grealloc_u(uint32_t q, uint32_t size) {
 }
 
 static uint32_t gpages_u(uint32_t size) {
-    brk_ = (brk_ + 0xFFFFu) & ~0xFFFFu;
-    uint32_t p = bump((size + 0xFFF) & ~0xFFFu);
-    st_bump_pages += (size + 0xFFF) & ~0xFFFu;
+    if (size == 0) return 0;
+    uint64_t need = ((uint64_t)size + 0xFFFFull) & ~0xFFFFull;
+    if (need > (uint64_t)(HEAP_HI - HEAP_LO)) return 0;
+    int best = -1;
+    for (unsigned i = 0; i < nfree_pages; i++) {
+        uint64_t cap = (uint64_t)(free_pages[i].hi - free_pages[i].lo);
+        if (cap >= need && (best < 0 || cap < (uint64_t)(free_pages[best].hi - free_pages[best].lo))) best = (int)i;
+    }
+    if (best >= 0) {
+        uint32_t p = free_pages[best].lo;
+        if ((uint64_t)(free_pages[best].hi - free_pages[best].lo) == need) {
+            memmove(&free_pages[best], &free_pages[best + 1], (nfree_pages - (unsigned)best - 1) * sizeof free_pages[0]);
+            nfree_pages--;
+        } else {
+            free_pages[best].lo += (uint32_t)need;
+        }
+        st_pages_freed -= need;
+#if defined(__APPLE__)
+        madvise(MEM + p, (size_t)need, MADV_FREE_REUSE);
+#endif
+        memset(MEM + p, 0, (size_t)need);
+        return p;
+    }
+    uint32_t p = bump_try(need, 0x10000ull);
+    if (!p) {
+        fprintf(stderr, "[gheap] gpages out of guest memory (request=%u, brk=%#x, top=%#x, free_pages=%llu MB)\n",
+                size, brk_, top_, (unsigned long long)(st_pages_freed >> 20));
+        return 0;
+    }
+    st_bump_pages += need;
     memset(MEM + p, 0, size);
     return p;
+}
+
+void gpages_free(uint32_t addr, uint32_t size) {
+    if (!addr || !size) return;
+    uint64_t span = ((uint64_t)size + 0xFFFFull) & ~0xFFFFull;
+    if ((addr & 0xFFFFu) != 0 || addr < HEAP_LO) return;
+    L;
+    if ((uint64_t)addr + span > brk_) { UL; return; }
+    uint32_t lo = addr, hi = (uint32_t)(addr + span);
+    unsigned pos = 0;
+    while (pos < nfree_pages && free_pages[pos].lo < lo) pos++;
+    if (pos > 0 && free_pages[pos - 1].hi > lo) { UL; return; }
+    if (pos < nfree_pages && hi > free_pages[pos].lo) { UL; return; }
+    int merge_left = (pos > 0 && free_pages[pos - 1].hi == lo);
+    int merge_right = (pos < nfree_pages && hi == free_pages[pos].lo);
+    if (!merge_left && !merge_right && nfree_pages >= MAX_FREE_PAGES) { UL; return; }
+#if defined(__APPLE__)
+    madvise(MEM + lo, (size_t)span, MADV_FREE_REUSABLE);
+#endif
+    if (merge_left && merge_right) {
+        free_pages[pos - 1].hi = free_pages[pos].hi;
+        memmove(&free_pages[pos], &free_pages[pos + 1], (nfree_pages - pos - 1) * sizeof free_pages[0]);
+        nfree_pages--;
+    } else if (merge_left) {
+        free_pages[pos - 1].hi = hi;
+    } else if (merge_right) {
+        free_pages[pos].lo = lo;
+    } else {
+        memmove(&free_pages[pos + 1], &free_pages[pos], (nfree_pages - pos) * sizeof free_pages[0]);
+        free_pages[pos].lo = lo; free_pages[pos].hi = hi;
+        nfree_pages++;
+    }
+    st_pages_freed += span;
+    UL;
 }
 
 // gmalloc() keeps its Win32-HeapAlloc-like contract (zero-filled); gmalloc_uninit() skips the memset
@@ -264,10 +345,10 @@ uint32_t gpages(uint32_t size) { L; uint32_t r = gpages_u(size); UL; return r; }
 
 void gheap_report(void) {
     L;
-    fprintf(stderr, "[gheap] used %u MB of %u: class %llu MB, huge %llu MB (freed-not-reused %llu MB), pages %llu MB, live %llu MB, lock_mem %llu MB\n",
+    fprintf(stderr, "[gheap] used %u MB of %u: class %llu MB, huge %llu MB (freed-not-reused %llu MB), pages %llu MB (pages_freed %llu MB), live %llu MB, lock_mem %llu MB\n",
             (brk_ - HEAP_LO) >> 20, (HEAP_HI - HEAP_LO) >> 20, (unsigned long long)(st_bump_class >> 20),
             (unsigned long long)(st_bump_huge >> 20), (unsigned long long)(st_huge_freed >> 20),
-            (unsigned long long)(st_bump_pages >> 20), (unsigned long long)(st_live >> 20),
-            (unsigned long long)(st_lock_reserved >> 20));
+            (unsigned long long)(st_bump_pages >> 20), (unsigned long long)(st_pages_freed >> 20),
+            (unsigned long long)(st_live >> 20), (unsigned long long)(st_lock_reserved >> 20));
     UL;
 }

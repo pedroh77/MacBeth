@@ -13,6 +13,7 @@ with tempfile.TemporaryDirectory() as temp:
     failures=[]
     modes=['occupied','future-heap','future-pages','unreserved-commit','partial-commit','rounding','valid-commit','overflow','zero','spanning-future','spanning-occupied','adjacent']
     if not args.reference: modes.append('host-fixed-pre-pe')
+    if not args.reference: modes.extend(['free-reuse','free-coalesce','oom-returns-null','fixed-free-reacquire'])
     for mode in modes:
         result=subprocess.run([str(binary),mode],timeout=15)
         if result.returncode:failures.append(mode)

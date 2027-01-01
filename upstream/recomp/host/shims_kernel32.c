@@ -4,6 +4,9 @@
 #include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#if defined(__APPLE__)
+#include <sys/mman.h>
+#endif
 #include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
@@ -81,6 +84,11 @@ static void tls_register_teb(uint32_t teb) {
 void host_thread_init(CPU *c, uint32_t stack_size) {
     uint32_t stack = gpages(stack_size);
     uint32_t teb = gpages(0x2000);
+    uint32_t peb = gpages(0x1000);
+    if (!stack || !teb || !peb) {
+        fprintf(stderr, "[thread] out of guest memory initializing thread\n");
+        abort();
+    }
     P32(teb + 0x00, 0xFFFFFFFFu);              // SEH chain end
     P32(teb + 0x04, stack + stack_size);       // stack top
     P32(teb + 0x08, stack);                    // stack limit
@@ -94,7 +102,7 @@ void host_thread_init(CPU *c, uint32_t stack_size) {
         memcpy(MEM + blk, host_tls_template, host_tls_template_size);
         P32(teb + 0x1000, blk);
     }
-    P32(teb + 0x30, gpages(0x1000));           // PEB
+    P32(teb + 0x30, peb);                      // PEB
     SETREG(c, 272, teb);                       // FS_OFFSET
     SETREG(c, R_ESP, stack + stack_size - 64);
     { uint16_t fcw = 0x037Fu; uint32_t mxcsr = 0x1F80u; memcpy(c->r + 4256, &fcw, 2); memcpy(c->r + 4244, &mxcsr, 4); }
@@ -299,14 +307,18 @@ SHIM(HeapSize_) { RET(c, gsize(ARG(c, 2)), 3); }
 // image or an earlier reservation fails (ERROR_INVALID_ADDRESS) exactly like on Windows; the game's
 // allocator probes fixed addresses and falls back when they are taken.
 #define MAXRES 4096
-static struct { uint32_t lo, hi; } res[MAXRES];
+enum { RES_PINNED = 0, RES_FIXED = 1, RES_GPAGES = 2 };
+static struct { uint32_t lo, hi; uint8_t kind; } res[MAXRES];
 static int nres;
 static int base_reserved;
 static int overlaps(uint32_t lo, uint32_t hi) {
     for (int i = 0; i < nres; i++) if (lo < res[i].hi && res[i].lo < hi) return i;
     return -1;
 }
-static void reserve(uint32_t lo, uint32_t hi) { if (nres < MAXRES) { res[nres].lo = lo; res[nres].hi = hi; nres++; } }
+static void reserve_kind(uint32_t lo, uint32_t hi, uint8_t kind) {
+    if (nres < MAXRES) { res[nres].lo = lo; res[nres].hi = hi; res[nres].kind = kind; nres++; }
+}
+static void reserve(uint32_t lo, uint32_t hi) { reserve_kind(lo, hi, RES_PINNED); }
 static void ensure_base_reserved(void) {
     if (!base_reserved && host_image_base) {
         base_reserved = 1;
@@ -334,14 +346,23 @@ static void VirtualAlloc_locked(CPU *c) {
     ensure_base_reserved();
     uint64_t end=((uint64_t)a+n+4095)&~4095ull;
     if(end>0xffffffffu || n>0xeffff000u){last_error=87;RET(c,0,4);return;}
-    if (!a) { if(nres==MAXRES){last_error=8;RET(c,0,4);return;}uint32_t p = gpages(n); reserve(p, p + ((n + 0xFFF) & ~0xFFFu)); RET(c, p, 4); return; }
+    if (!a) {
+        if (nres == MAXRES) { last_error = 8; RET(c, 0, 4); return; }
+        uint64_t span = ((uint64_t)n + 0xFFFFull) & ~0xFFFFull;
+        if (span > 0xEFFF0000ull) { last_error = 87; RET(c, 0, 4); return; }
+        uint32_t p = gpages(n);
+        if (!p) { last_error = 8; RET(c, 0, 4); return; }
+        reserve_kind(p, p + (uint32_t)span, RES_GPAGES);
+        RET(c, p, 4);
+        return;
+    }
     uint32_t lo = a & ((type&0x2000)?~0xffffu:~0xfffu), hi = (uint32_t)end;
     int i = overlaps(lo, hi);
     if (type & 0x2000) {                        // MEM_RESERVE at a fixed address
         int ok=i<0&&nres<MAXRES&&gheap_reserve_fixed(lo,hi);
         fprintf(stderr,"[address-map] fixed request=%#x bytes=%#x span=%#x..%#x result=%#x caller=%#x\n",a,n,lo,hi,ok?lo:0,G32(REG(c,R_ESP)));
         if (!ok) { last_error = 487; RET(c, 0, 4); return; }
-        reserve(lo, hi); RET(c, lo, 4); return;
+        reserve_kind(lo, hi, RES_FIXED); RET(c, lo, 4); return;
     }
     // A commit must be wholly inside an existing reservation, including already committed pages.
     if(i<0 || lo<res[i].lo || hi>res[i].hi){
@@ -350,9 +371,31 @@ static void VirtualAlloc_locked(CPU *c) {
     }
     RET(c, lo, 4);
 }
-SHIM(VirtualFree_) {
+static void VirtualFree_locked(CPU *c);
+SHIM(VirtualFree_) { pthread_mutex_lock(&va_lk); VirtualFree_locked(c); pthread_mutex_unlock(&va_lk); }
+static void VirtualFree_locked(CPU *c) {
     uint32_t a = ARG(c, 0), n = ARG(c, 1), type = ARG(c, 2);
-    if ((type & 0x4000) && a && n && (uint64_t)a + n <= 0x100000000ull) memset(MEM + a, 0, n);
+    if (type & 0x8000) {                        // MEM_RELEASE
+        for (int i = 0; i < nres; i++) {
+            if (res[i].lo == a && res[i].kind != RES_PINNED) {
+                uint32_t lo = res[i].lo, hi = res[i].hi;
+                uint8_t kind = res[i].kind;
+                res[i] = res[--nres];
+                if (kind == RES_GPAGES) gpages_free(lo, hi - lo);
+                else if (kind == RES_FIXED) gheap_unreserve_fixed(lo, hi);
+                break;
+            }
+        }
+        RET(c, 1, 3);
+        return;
+    } else if ((type & 0x4000) && a && n && (uint64_t)a + n <= 0x100000000ull) {
+        memset(MEM + a, 0, n);
+#if defined(__APPLE__)
+        uint64_t p_lo = ((uint64_t)a + 0x3FFFull) & ~0x3FFFull;
+        uint64_t p_hi = ((uint64_t)a + n) & ~0x3FFFull;
+        if (p_hi > p_lo) madvise(MEM + p_lo, (size_t)(p_hi - p_lo), MADV_FREE_REUSABLE);
+#endif
+    }
     RET(c, 1, 3);
 }
 SHIM(VirtualQuery_) { RET(c, 0, 3); }

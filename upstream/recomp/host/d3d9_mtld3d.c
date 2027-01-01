@@ -359,8 +359,13 @@ static int ensure_loaded(void) {
         fprintf(stderr, "[mtld3d-bridge] registered post-process present hook\n");
     }
     const char *zc_env = getenv("FNV_MTLD3D_ZERO_COPY");
+#ifdef FNV_GAME_SKYRIM
+    int want_zc = (zc_env && (strcmp(zc_env, "1") == 0 || strcasecmp(zc_env, "true") == 0 ||
+                              strcasecmp(zc_env, "on") == 0));
+#else
     int want_zc = !(zc_env && (strcmp(zc_env, "0") == 0 || strcasecmp(zc_env, "false") == 0 ||
                                strcasecmp(zc_env, "off") == 0));
+#endif
     MtlD3DSetLockMemorySourceFn set_lock_mem =
         (MtlD3DSetLockMemorySourceFn)dlsym(g_dylib, "mtld3d_set_lock_memory_source");
     if (want_zc && set_lock_mem) {
@@ -368,6 +373,8 @@ static int ensure_loaded(void) {
             g_zero_copy_enabled = 1;
             fprintf(stderr, "[mtld3d-bridge] registered zero-copy guest Lock memory source\n");
         }
+    } else if (set_lock_mem) {
+        fprintf(stderr, "[mtld3d-bridge] using host 64-bit Lock memory (guest VA preserved)\n");
     }
     g_host_set_depth_capture = (MtlD3DSetDepthCaptureFn)dlsym(g_dylib, "mtld3d_set_depth_capture_enabled");
     g_host_get_present_depth = (MtlD3DGetPresentDepthFn)dlsym(g_dylib, "mtld3d_get_present_depth");

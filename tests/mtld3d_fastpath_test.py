@@ -54,16 +54,17 @@ SOURCES = [
 ]
 
 
-def build(work: Path) -> tuple[Path, Path]:
+def build(work: Path, extra_flags: tuple = (), name: str = "mtld3d-fastpath-test") -> tuple[Path, Path]:
     dylib = work / "libmtld3d.dylib"
     dylib_src = work / "mock_libmtld3d.c"
     dylib_src.write_text(MOCK_SOURCE)
     subprocess.run([*COMPILER, *PLATFORM_FLAGS, "-O1", "-dynamiclib", str(dylib_src), "-o", str(dylib)],
                    check=True)
 
-    binary = work / "mtld3d-fastpath-test"
+    binary = work / name
     subprocess.run(
         [*COMPILER, *PLATFORM_FLAGS, "-O1", "-Wall", "-Wextra",
+         *extra_flags,
          f'-DMOCK_DYLIB_PATH="{dylib}"', f'-DMOCK_WORK_DIR="{work}"',
          "-I", str(ROOT / "macos"), "-I", str(HOST), "-I", str(ROOT / "upstream/recomp"),
          *[str(s) for s in SOURCES],
@@ -93,3 +94,24 @@ with tempfile.TemporaryDirectory(prefix="fnv-mtld3d-fastpath-") as temp:
         print(result.stdout + result.stderr, flush=True)
         assert result.returncode == 0, f"mtld3d fast path test failed (zc={zc_mode}, exit {result.returncode})"
         assert "all fast-path checks passed" in result.stdout, f"missing success line (zc={zc_mode})"
+
+    sky_dylib, sky_binary = build(work, extra_flags=("-DFNV_GAME_SKYRIM",),
+                                  name="mtld3d-fastpath-test-skyrim")
+    for zc_mode in (None, "1"):
+        env = dict(os.environ)
+        env["FNV_MTLD3D_DYLIB"] = str(sky_dylib)
+        env["FNV_MTLD3D_CACHE_DIR"] = str(work / "cache-skyrim")
+        env["FNV_MTLD3D_LOG_DIR"] = str(work / "logs-skyrim")
+        env.pop("FNV_MTLD3D_ZERO_COPY", None)
+        if zc_mode is not None:
+            env["FNV_MTLD3D_ZERO_COPY"] = zc_mode
+        env.pop("FNV_RENDERER", None)
+        result = subprocess.run([str(sky_binary)], cwd=work, env=env, timeout=180,
+                                capture_output=True, text=True)
+        label = "unset" if zc_mode is None else zc_mode
+        print(f"--- FNV_GAME_SKYRIM FNV_MTLD3D_ZERO_COPY={label} ---", flush=True)
+        print(result.stdout + result.stderr, flush=True)
+        assert result.returncode == 0, (
+            f"mtld3d fast path Skyrim test failed (zc={label}, exit {result.returncode})"
+        )
+        assert "all fast-path checks passed" in result.stdout, f"missing Skyrim success line (zc={label})"
