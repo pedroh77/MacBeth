@@ -12,6 +12,7 @@
 #import "FNVFomodInstaller.h"
 #import "FNVModlistIO.h"
 #import "FNVNexusClient.h"
+#import "FNVWabbajack.h"
 #import "FNVWabbajackInstall.h"
 #import "FNVWabbajackProfile.h"
 
@@ -978,6 +979,188 @@ static void FNVTestWabbajackDownloadEntries(void) {
              @"settings-only archives and verifiable patch sources are eligible for download");
 }
 
+static void FNVTestModlistBatchDownloadQueue(void) {
+    NSString *payload = @"verified archive bytes";
+    NSString *payloadPath = FNVWorkPath(@"batch-payload.zip");
+    FNVWriteText(payloadPath, payload);
+    NSString *sha256 = [FNVModlistIO sha256ForFileAtPath:payloadPath];
+
+    FNVModlistEntry *verified = [FNVModlistEntry new];
+    verified.identifier = @"verified-mod";
+    verified.name = @"Verified Mod";
+    verified.archive = @"archives/verified.zip";
+    verified.archiveSha256 = sha256;
+    verified.nexusModId = 101;
+    verified.nexusFileId = 202;
+
+    FNVModlistEntry *placeholder = [FNVModlistEntry new];
+    placeholder.identifier = @"dll-mod";
+    placeholder.name = @"DLL Mod";
+    placeholder.archive = @"";
+    placeholder.nexusModId = 303;
+    placeholder.nexusFileId = 404;
+    placeholder.hasX86Dll = YES;
+
+    FNVModlistEntry *modOnly = [FNVModlistEntry new];
+    modOnly.identifier = @"mod-only";
+    modOnly.name = @"Mod Only";
+    modOnly.archive = @"mod-only.zip";
+    modOnly.nexusModId = 505;
+
+    FNVModlistEntry *manual = [FNVModlistEntry new];
+    manual.identifier = @"manual-id";
+    manual.name = @"Manual";
+    manual.archive = @"";
+
+    FNVModlistDocument *doc = [FNVModlistDocument new];
+    doc.profileName = @"Fixture List";
+    doc.gameDir = @"FalloutNewVegas";
+    NSArray<FNVModlistEntry *> *input = @[verified, placeholder, modOnly, manual, verified];
+    NSArray<NSDictionary *> *queue = [FNVWabbajack queueEntriesForModlistDocument:doc entries:input
+                                                                           gameDir:@"FalloutNV"];
+    FNVCheck(queue.count == 4, @"batch queue deduplicates identical Nexus mod/file entries");
+    NSDictionary *shaEntry = queue[0];
+    NSDictionary *placeholderEntry = queue[1];
+    NSDictionary *modEntry = queue[2];
+    NSDictionary *manualEntry = queue[3];
+    FNVCheck([shaEntry[@"verifyMode"] isEqual:@"sha256"] &&
+             [shaEntry[@"sha256"] isEqual:sha256] && [shaEntry[@"file"] isEqual:@"verified.zip"] &&
+             [shaEntry[@"source"] isEqual:@"nexus"], @"Nexus mod/file entries carry SHA-256 verification");
+    FNVCheck([placeholderEntry[@"filePlaceholder"] boolValue] &&
+             [placeholderEntry[@"file"] isEqual:@"nexus-303-404.archive"] &&
+             [placeholderEntry[@"support"] isEqual:@"Review (DLL)"] &&
+             ![placeholderEntry[@"compatible"] boolValue],
+             @"missing filenames get safe placeholders and preserve the DLL review flag");
+    FNVCheck([modEntry[@"nexusFile"] integerValue] == 0 &&
+             [modEntry[@"support"] isEqual:@"Pick file on Nexus"] &&
+             [modEntry[@"verifyMode"] isEqual:@"none"], @"mod-only Nexus entries require a file choice");
+    FNVCheck([manualEntry[@"source"] isEqual:@"manual"] &&
+             [manualEntry[@"file"] isEqual:@"manual-id.archive"], @"manual entries receive safe placeholders");
+
+    NSURL *page = [FNVWabbajack pageForEntry:shaEntry];
+    FNVCheck([page.absoluteString containsString:@"/mods/101?tab=files&file_id=202"],
+             @"Nexus page link selects the recorded file");
+    page = [FNVWabbajack pageForEntry:modEntry];
+    FNVCheck([page.absoluteString containsString:@"/mods/505?tab=files"],
+             @"mod-only Nexus page link opens the files tab");
+    FNVCheck([FNVWabbajack pageForEntry:manualEntry] == nil, @"manual queue entries have no Nexus page");
+
+    FNVNxmLink *link = [FNVNexusClient parseNxmURLString:
+        @"nxm://newvegas/mods/101/files/202?key=x&expires=42"];
+    FNVCheck([FNVWabbajack entry:shaEntry matchesNxmLink:link], @"NXM exact file ID matches the queue entry");
+    link.fileId++;
+    FNVCheck(![FNVWabbajack entry:shaEntry matchesNxmLink:link], @"NXM mismatched file ID is rejected");
+    link = [FNVNexusClient parseNxmURLString:@"nxm://newvegas/mods/505/files/606?key=x&expires=42"];
+    FNVCheck([FNVWabbajack entry:modEntry matchesNxmLink:link],
+             @"a mod-only queue entry accepts the selected Nexus file");
+    link.modId++;
+    FNVCheck(![FNVWabbajack entry:modEntry matchesNxmLink:link],
+             @"a mod-only queue entry rejects links for another mod");
+    link = [FNVNexusClient parseNxmURLString:
+        @"https://www.nexusmods.com/newvegas/mods/505?file_id=606"];
+    FNVCheck(![FNVWabbajack entry:modEntry matchesNxmLink:link],
+             @"web URLs cannot fulfill a waiting NXM queue entry");
+
+    NSString *cacheDir = FNVWorkPath(@"batch-cache");
+    FNVEnsureDirectory(cacheDir);
+    setenv("MACBETH_WABBAJACK_CACHE_DIR", cacheDir.UTF8String, 1);
+    NSProgress *progress = [NSProgress progressWithTotalUnitCount:1];
+    FNVCheck(![FNVWabbajack isEntryCached:shaEntry progress:progress],
+             @"SHA-256 archive is initially uncached");
+    NSString *wrongPath = FNVWorkPath(@"wrong.zip");
+    FNVWriteText(wrongPath, @"wrong bytes");
+    NSURL *saved = nil;
+    NSError *error = nil;
+    FNVCheck(![FNVWabbajack cacheEntry:shaEntry nexusLink:nil
+                             localFile:[NSURL fileURLWithPath:wrongPath] progress:progress
+                               outPath:&saved error:&error] && saved == nil &&
+             ![[NSFileManager.defaultManager contentsOfDirectoryAtPath:cacheDir error:NULL]
+                 containsObject:@"verified.zip"],
+             @"a mismatched SHA-256 archive is rejected and staging is removed");
+    error = nil;
+    FNVCheck([FNVWabbajack cacheEntry:shaEntry nexusLink:nil
+                            localFile:[NSURL fileURLWithPath:payloadPath] progress:progress
+                              outPath:&saved error:&error] &&
+             [saved.lastPathComponent isEqual:@"verified.zip"] &&
+             [FNVWabbajack isEntryCached:shaEntry progress:progress],
+             @"matching SHA-256 file is cached and its destination is returned");
+    NSString *renamed = [cacheDir stringByAppendingPathComponent:@"renamed.7z"];
+    [[NSFileManager defaultManager] moveItemAtPath:saved.path toPath:renamed error:NULL];
+    FNVCheck([[FNVWabbajack verifiedArchive:shaEntry progress:progress].path isEqual:renamed],
+             @"renamed archive is located by SHA-256");
+
+    NSString *otherPath = FNVWorkPath(@"other-payload.zip");
+    FNVWriteText(otherPath, @"a different valid archive");
+    NSString *otherSha = [FNVModlistIO sha256ForFileAtPath:otherPath];
+    FNVModlistEntry *collisionEntryModel = [FNVModlistEntry new];
+    collisionEntryModel.identifier = @"collision";
+    collisionEntryModel.name = @"Collision";
+    collisionEntryModel.archive = @"verified.zip";
+    collisionEntryModel.archiveSha256 = otherSha;
+    collisionEntryModel.nexusModId = 707;
+    collisionEntryModel.nexusFileId = 808;
+    NSDictionary *collisionEntry = [FNVWabbajack queueEntriesForModlistDocument:doc
+        entries:@[collisionEntryModel] gameDir:@"FalloutNV"].firstObject;
+    NSString *occupied = [cacheDir stringByAppendingPathComponent:@"verified.zip"];
+    FNVWriteText(occupied, @"unrelated");
+    saved = nil;
+    NSString *alternateLeaf = [[otherSha substringToIndex:16].lowercaseString
+        stringByAppendingPathExtension:@"zip"];
+    FNVCheck([FNVWabbajack cacheEntry:collisionEntry nexusLink:nil
+                            localFile:[NSURL fileURLWithPath:otherPath] progress:progress
+                              outPath:&saved error:&error] &&
+             [saved.lastPathComponent isEqual:alternateLeaf] &&
+             [[NSString stringWithContentsOfFile:occupied encoding:NSUTF8StringEncoding error:NULL]
+                 isEqual:@"unrelated"] &&
+             [[FNVWabbajack verifiedArchive:collisionEntry progress:progress].path isEqual:saved.path],
+             @"SHA-256 collisions use the digest filename without overwriting and remain discoverable");
+
+    NSDictionary *noneEntry = @{
+        @"game": @"FalloutNV", @"file": @"nexus-909.archive", @"filePlaceholder": @YES,
+        @"verifyMode": @"none", @"sha256": @"", @"hash": @"", @"size": @(-1),
+        @"source": @"nexus", @"mod": @909, @"nexusFile": @910,
+    };
+    NSString *emptyPath = FNVWorkPath(@"empty.zip");
+    FNVWriteData(emptyPath, [NSData data]);
+    saved = nil;
+    FNVCheck(![FNVWabbajack cacheEntry:noneEntry nexusLink:nil
+                              localFile:[NSURL fileURLWithPath:emptyPath] progress:progress
+                                outPath:&saved error:&error] && saved == nil,
+             @"unverified mode rejects empty archive files");
+    NSString *realPath = FNVWorkPath(@"Real Archive.zip");
+    FNVWriteText(realPath, @"non-empty archive");
+    error = nil;
+    BOOL acceptedNone = [FNVWabbajack cacheEntry:noneEntry nexusLink:nil
+                                        localFile:[NSURL fileURLWithPath:realPath] progress:progress
+                                          outPath:&saved error:&error];
+    NSMutableDictionary *savedNoneEntry = [noneEntry mutableCopy];
+    savedNoneEntry[@"savedFile"] = saved.lastPathComponent ?: @"";
+    savedNoneEntry[@"file"] = saved.lastPathComponent ?: @"";
+    savedNoneEntry[@"filePlaceholder"] = @NO;
+    FNVCheck(acceptedNone && [saved.lastPathComponent isEqual:@"Real Archive.zip"] &&
+             [[FNVWabbajack verifiedArchive:savedNoneEntry progress:progress].path isEqual:saved.path],
+             @"unverified mode accepts a nonempty file and adopts its real filename");
+
+    NSDictionary *collisionNone = @{
+        @"game": @"FalloutNV", @"file": @"Collision Real.zip", @"filePlaceholder": @YES,
+        @"verifyMode": @"none", @"sha256": @"", @"hash": @"", @"size": @(-1),
+        @"source": @"nexus", @"mod": @911, @"nexusFile": @912,
+    };
+    NSString *collisionReal = FNVWorkPath(@"Collision Real.zip");
+    FNVWriteText(collisionReal, @"another archive");
+    NSString *noneOccupied = [cacheDir stringByAppendingPathComponent:@"Collision Real.zip"];
+    FNVWriteText(noneOccupied, @"unrelated none");
+    saved = nil;
+    FNVCheck([FNVWabbajack cacheEntry:collisionNone nexusLink:nil
+                            localFile:[NSURL fileURLWithPath:collisionReal] progress:progress
+                              outPath:&saved error:&error] &&
+             ![saved.lastPathComponent isEqual:@"Collision Real.zip"] &&
+             [[NSString stringWithContentsOfFile:noneOccupied encoding:NSUTF8StringEncoding error:NULL]
+                 isEqual:@"unrelated none"],
+             @"unverified filename collisions use a unique path without overwriting");
+    unsetenv("MACBETH_WABBAJACK_CACHE_DIR");
+}
+
 static void FNVTestWabbajackMixedInspectionQueue(void) {
     NSString *ini = @"mQl3rfUsvEQ=", *dll = @"AQIDBAUGBwg=", *patch = @"AgMEBQYHCAk=";
     NSMutableArray *archives = [NSMutableArray array];
@@ -1681,6 +1864,7 @@ int main(int argc, const char *argv[]) {
         FNVTestNexusCollection();
         FNVTestWabbajack();
         FNVTestWabbajackDownloadEntries();
+        FNVTestModlistBatchDownloadQueue();
         FNVTestWabbajackMixedInspectionQueue();
         FNVTestWabbajackProfile();
         FNVTestWabbajackMixedStaging();

@@ -39,9 +39,14 @@
 + (NSString *)nexusDomainForStateGame:(NSString *)game;
 + (NSArray<NSDictionary *> *)queueEntriesForReport:(FNVExternalModlistReport *)report
                                          gameDir:(NSString *)gameDir compatibleOnly:(BOOL)compatibleOnly;
++ (NSArray<NSDictionary *> *)queueEntriesForModlistDocument:(FNVModlistDocument *)doc
+                                                    entries:(NSArray<FNVModlistEntry *> *)entries
+                                                    gameDir:(NSString *)gameDir;
 + (NSURL *)pageForEntry:(NSDictionary *)entry;
 + (BOOL)entry:(NSDictionary *)entry matchesNxmLink:(FNVNxmLink *)link;
 + (BOOL)isEntryCached:(NSDictionary *)entry progress:(NSProgress *)progress;
 + (BOOL)cacheEntry:(NSDictionary *)entry nexusLink:(FNVNxmLink *)link localFile:(NSURL *)localFile
           progress:(NSProgress *)progress error:(NSError **)error;
++ (BOOL)cacheEntry:(NSDictionary *)entry nexusLink:(FNVNxmLink *)link localFile:(NSURL *)localFile
+          progress:(NSProgress *)progress outPath:(NSURL **)outPath error:(NSError **)error;
 @end

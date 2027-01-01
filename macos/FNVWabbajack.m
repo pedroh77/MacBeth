@@ -55,6 +55,13 @@ static BOOL WJValidHash(NSString *value) {
     return [[[NSData alloc] initWithBase64EncodedString:value ?: @"" options:0] length] == 8;
 }
 
+static BOOL WJValidSha256(NSString *value) {
+    if (value.length != 64) return NO;
+    NSCharacterSet *hex = [NSCharacterSet characterSetWithCharactersInString:
+        @"0123456789abcdefABCDEF"];
+    return [value rangeOfCharacterFromSet:hex.invertedSet].location == NSNotFound;
+}
+
 // xxHash64 with seed zero. Wabbajack stores the little-endian digest as Base64.
 static const uint64_t WJP1 = 11400714785074694791ULL, WJP2 = 14029467366897019727ULL;
 static const uint64_t WJP3 = 1609587929392839161ULL, WJP4 = 9650029242287828579ULL;
@@ -182,7 +189,11 @@ static NSData *WJFetch(NSURL *url, NSURL *destination, NSUInteger limit, NSProgr
     [task resume];
     while (dispatch_semaphore_wait(finished, dispatch_time(DISPATCH_TIME_NOW, 150 * NSEC_PER_MSEC))) {
         if (progress.cancelled) [task cancel];
-        if (destination && progress) progress.completedUnitCount = task.countOfBytesReceived;
+        if (destination && progress) {
+            if (task.countOfBytesExpectedToReceive > 0 && progress.totalUnitCount <= 1)
+                progress.totalUnitCount = task.countOfBytesExpectedToReceive;
+            progress.completedUnitCount = task.countOfBytesReceived;
+        }
     }
     if (error) *error = failure;
     return result;
@@ -342,6 +353,71 @@ static NSURL *WJAlternateDestination(NSURL *destination, NSString *hash) {
     if (destination.pathExtension.length < 24 && destination.pathExtension.length)
         [leaf appendFormat:@".%@", destination.pathExtension];
     return [destination.URLByDeletingLastPathComponent URLByAppendingPathComponent:leaf];
+}
+
+static NSURL *WJAlternateSha256Destination(NSURL *destination, NSString *sha256) {
+    NSString *leaf = [sha256 substringToIndex:16].lowercaseString;
+    if (destination.pathExtension.length && destination.pathExtension.length < 24)
+        leaf = [leaf stringByAppendingPathExtension:destination.pathExtension];
+    return [destination.URLByDeletingLastPathComponent URLByAppendingPathComponent:leaf];
+}
+
+static NSURL *WJUniqueDestination(NSURL *destination) {
+    NSString *suffix = [NSString stringWithFormat:@"-%@", [NSUUID.UUID.UUIDString substringToIndex:8]];
+    NSString *extension = destination.pathExtension;
+    NSUInteger extensionBytes = [extension lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    NSUInteger suffixBytes = [suffix lengthOfBytesUsingEncoding:NSUTF8StringEncoding];
+    NSUInteger stemLimit = extension.length && extensionBytes + suffixBytes + 1 < 255
+        ? 255 - extensionBytes - suffixBytes - 1 : 255 - suffixBytes;
+    NSString *stem = destination.lastPathComponent.stringByDeletingPathExtension;
+    while (stem.length &&
+           [stem lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > stemLimit)
+        stem = [stem substringToIndex:stem.length - 1];
+    NSString *leaf = [NSString stringWithFormat:@"%@%@", stem.length ? stem : @"archive", suffix];
+    if (extension.length && extensionBytes + suffixBytes + 1 < 255)
+        leaf = [leaf stringByAppendingPathExtension:extension];
+    return [destination.URLByDeletingLastPathComponent URLByAppendingPathComponent:leaf];
+}
+
+static NSString *WJFilenameFromURL(NSURL *url) {
+    NSString *leaf = url.lastPathComponent.stringByRemovingPercentEncoding;
+    NSRange query = [leaf rangeOfString:@"?"];
+    if (query.location != NSNotFound) leaf = [leaf substringToIndex:query.location];
+    NSString *extension = leaf.pathExtension.lowercaseString;
+    NSSet *extensions = [NSSet setWithArray:@[@"zip", @"7z", @"rar", @"tar", @"gz", @"bz2",
+                                               @"xz", @"fomod", @"omod"]];
+    return WJSafeFilename(leaf) && leaf.length > extension.length + 1 &&
+        [extensions containsObject:extension] ? leaf : nil;
+}
+
+static BOOL WJVerifyEntryFile(NSURL *file, NSDictionary *entry, NSProgress *progress, NSError **error) {
+    NSString *mode = WJString(entry[@"verifyMode"]);
+    if ([mode isEqualToString:@"sha256"]) {
+        NSNumber *regular = nil;
+        NSString *sha256 = WJString(entry[@"sha256"]);
+        if (![file getResourceValue:&regular forKey:NSURLIsRegularFileKey error:error] ||
+            !regular.boolValue || progress.cancelled || !WJValidSha256(sha256)) {
+            if (error && !*error && !progress.cancelled)
+                *error = WJError(@"File SHA-256 differs from the modlist.");
+            return NO;
+        }
+        NSString *actual = [FNVModlistIO sha256ForFileAtPath:file.path];
+        if ([actual caseInsensitiveCompare:sha256] == NSOrderedSame) return YES;
+        if (error) *error = WJError(@"File SHA-256 differs from the modlist.");
+        return NO;
+    }
+    if ([mode isEqualToString:@"none"]) {
+        NSNumber *regular = nil;
+        NSNumber *size = nil;
+        BOOL readable = [file getResourceValue:&regular forKey:NSURLIsRegularFileKey error:NULL] &&
+                        [file getResourceValue:&size forKey:NSURLFileSizeKey error:NULL];
+        if (!readable || !regular.boolValue || progress.cancelled || size.longLongValue <= 0) {
+            if (error) *error = WJError(@"The archive file is empty or unreadable.");
+            return NO;
+        }
+        return YES;
+    }
+    return WJVerifyFile(file, WJNumber(entry[@"size"]), WJString(entry[@"hash"]), progress, error);
 }
 
 @implementation FNVWabbajack
@@ -592,19 +668,102 @@ static NSURL *WJAlternateDestination(NSURL *destination, NSString *hash) {
     return entries;
 }
 
++ (NSArray<NSDictionary *> *)queueEntriesForModlistDocument:(FNVModlistDocument *)doc
+                                                    entries:(NSArray<FNVModlistEntry *> *)entries
+                                                    gameDir:(NSString *)gameDir {
+    NSString *requestedGame = gameDir.length ? gameDir : doc.gameDir;
+    NSString *resolvedGame = [self gameDirForListGame:requestedGame] ?:
+        (gameDir.length ? gameDir : (doc.gameDir.length ? doc.gameDir : @"FalloutNV"));
+    NSString *domain = [FNVNexusClient nexusDomainForGameDir:resolvedGame] ?: @"";
+    NSArray<FNVModlistEntry *> *sourceList = entries ?: doc.mods;
+    NSMutableArray<NSDictionary *> *result = [NSMutableArray array];
+    NSMutableSet<NSArray *> *seen = [NSMutableSet set];
+    for (FNVModlistEntry *item in sourceList) {
+        NSString *sha256 = WJValidSha256(item.archiveSha256) ? item.archiveSha256.lowercaseString : @"";
+        NSArray *key = nil;
+        if (item.nexusModId > 0 && item.nexusFileId > 0) {
+            key = @[domain, @(item.nexusModId), @(item.nexusFileId)];
+        } else if (sha256.length == 64) {
+            key = @[@"sha256", sha256];
+        } else {
+            key = @[item.identifier ?: @"", item.archive ?: @"", @(item.nexusModId)];
+        }
+        if ([seen containsObject:key]) continue;
+        [seen addObject:key];
+
+        NSString *name = item.name.length ? item.name :
+            (item.identifier.length ? item.identifier : (item.archive.length ? item.archive : @"Mod"));
+        NSString *rawFile = item.archive.lastPathComponent ?: @"";
+        BOOL filePlaceholder = !WJSafeFilename(rawFile);
+        NSString *filename = rawFile;
+        if (filePlaceholder) {
+            if (item.nexusModId > 0 && item.nexusFileId > 0)
+                filename = [NSString stringWithFormat:@"nexus-%ld-%ld.archive",
+                            (long)item.nexusModId, (long)item.nexusFileId];
+            else if (item.nexusModId > 0)
+                filename = [NSString stringWithFormat:@"nexus-%ld.archive", (long)item.nexusModId];
+            else {
+                NSString *prefix = item.identifier.length ? item.identifier : name;
+                NSMutableString *safe = [NSMutableString string];
+                NSCharacterSet *allowed = [NSCharacterSet characterSetWithCharactersInString:
+                    @"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-"];
+                for (NSUInteger i = 0; i < prefix.length && safe.length < 48; i++) {
+                    unichar character = [prefix characterAtIndex:i];
+                    if ([allowed characterIsMember:character]) [safe appendFormat:@"%C", character];
+                }
+                filename = [NSString stringWithFormat:@"%@.archive", safe.length ? safe : @"mod"];
+            }
+        }
+        BOOL nexusDomain = item.nexusModId > 0 && WJSafeSegment(domain);
+        NSString *source = nexusDomain ? @"nexus" : @"manual";
+        NSString *support;
+        NSString *reason;
+        if (nexusDomain && item.nexusFileId > 0) {
+            support = item.hasX86Dll ? @"Review (DLL)" : @"Nexus";
+            reason = sha256.length == 64 ? @"Downloads from Nexus and verifies SHA-256."
+                                         : @"Downloads from Nexus into Downloads/.";
+        } else if (nexusDomain) {
+            support = @"Pick file on Nexus";
+            reason = @"No Nexus file ID was recorded. Open the mod page and click Mod Manager Download on the desired file, or use Choose File…";
+        } else {
+            support = @"Manual";
+            reason = @"No Nexus mod ID was recorded in this modlist. Acquire the archive manually and use Choose File…";
+        }
+        [result addObject:@{@"support": support, @"id": NSUUID.UUID.UUIDString,
+            @"list": doc.profileName.length ? doc.profileName : @"Modlist", @"name": name,
+            @"modlistId": item.identifier ?: @"", @"file": filename, @"filePlaceholder": @(filePlaceholder),
+            @"game": resolvedGame, @"hash": @"", @"sha256": sha256,
+            @"verifyMode": sha256.length == 64 ? @"sha256" : @"none", @"size": @(-1),
+            @"source": source, @"url": @"", @"domain": domain, @"mod": @(MAX(item.nexusModId, 0)),
+            @"nexusFile": @(MAX(item.nexusFileId, 0)), @"reason": reason,
+            @"compatible": @(!item.hasX86Dll), @"status": @"queued"}];
+    }
+    return result;
+}
+
 + (NSURL *)pageForEntry:(NSDictionary *)entry {
     if ([entry[@"source"] isEqualToString:@"nexus"]) {
+        NSInteger modId = [entry[@"mod"] integerValue];
+        NSString *domain = WJString(entry[@"domain"]);
+        if (modId <= 0 || !WJSafeSegment(domain)) return nil;
+        NSString *query = [entry[@"nexusFile"] integerValue] > 0
+            ? [NSString stringWithFormat:@"?tab=files&file_id=%ld", (long)[entry[@"nexusFile"] integerValue]]
+            : @"?tab=files";
         return [NSURL URLWithString:[NSString stringWithFormat:
-                 @"https://www.nexusmods.com/%@/mods/%@?tab=files&file_id=%@", entry[@"domain"],
-                 entry[@"mod"], entry[@"nexusFile"]]];
+                 @"https://www.nexusmods.com/%@/mods/%ld%@", domain, (long)modId, query]];
     }
     return WJWebURL(entry[@"url"]);
 }
 
 + (BOOL)entry:(NSDictionary *)entry matchesNxmLink:(FNVNxmLink *)link {
-    return [entry[@"source"] isEqualToString:@"nexus"] && !link.isWebURL && link.key.length &&
-           link.expires.length && [entry[@"domain"] isEqualToString:[self nexusDomainForStateGame:link.domain]] &&
-           [entry[@"mod"] integerValue] == link.modId && [entry[@"nexusFile"] integerValue] == link.fileId;
+    if (![entry[@"source"] isEqualToString:@"nexus"] || !link || link.isWebURL || !link.key.length ||
+        !link.expires.length ||
+        ![entry[@"domain"] isEqualToString:[self nexusDomainForStateGame:link.domain]] ||
+        [entry[@"mod"] integerValue] != link.modId) return NO;
+    NSInteger expectedFile = [entry[@"nexusFile"] integerValue];
+    if (expectedFile > 0) return expectedFile == link.fileId;
+    NSString *mode = WJString(entry[@"verifyMode"]);
+    return ([mode isEqualToString:@"sha256"] || [mode isEqualToString:@"none"]) && link.fileId > 0;
 }
 
 + (BOOL)isEntryCached:(NSDictionary *)entry progress:(NSProgress *)progress {
@@ -613,6 +772,40 @@ static NSURL *WJAlternateDestination(NSURL *destination, NSString *hash) {
 
 + (NSURL *)verifiedArchive:(NSDictionary *)entry progress:(NSProgress *)progress {
     NSURL *destination = WJCacheDestination(entry);
+    NSString *mode = WJString(entry[@"verifyMode"]);
+    if ([mode isEqualToString:@"sha256"]) {
+        NSString *sha256 = WJString(entry[@"sha256"]);
+        if (!destination || !WJValidSha256(sha256)) return nil;
+        if (WJVerifyEntryFile(destination, entry, progress, NULL)) return destination;
+        NSURL *alternate = WJAlternateSha256Destination(destination, sha256);
+        if (WJVerifyEntryFile(alternate, entry, progress, NULL)) return alternate;
+        FNVModlistEntry *probe = [FNVModlistEntry new];
+        probe.archive = WJString(entry[@"file"]);
+        probe.archiveSha256 = sha256;
+        NSString *found = [FNVModlistIO locateLocalArchiveForEntry:probe
+                                                       downloadsDir:destination.URLByDeletingLastPathComponent];
+        NSURL *candidate = found.length ? [NSURL fileURLWithPath:found] : nil;
+        return candidate && WJVerifyEntryFile(candidate, entry, progress, NULL) ? candidate : nil;
+    }
+    if ([mode isEqualToString:@"none"]) {
+        NSURL *downloads = destination.URLByDeletingLastPathComponent;
+        if (![entry[@"filePlaceholder"] boolValue]) {
+            if (destination && WJVerifyEntryFile(destination, entry, progress, NULL)) return destination;
+            FNVModlistEntry *probe = [FNVModlistEntry new];
+            probe.archive = WJString(entry[@"file"]);
+            probe.archiveSha256 = @"";
+            NSString *found = [FNVModlistIO locateLocalArchiveForEntry:probe downloadsDir:downloads];
+            NSURL *candidate = found.length ? [NSURL fileURLWithPath:found] : nil;
+            if (candidate && WJVerifyEntryFile(candidate, entry, progress, NULL)) return candidate;
+        } else {
+            NSString *savedFile = WJString(entry[@"savedFile"]);
+            if (WJSafeFilename(savedFile)) {
+                NSURL *saved = [downloads URLByAppendingPathComponent:savedFile];
+                if (WJVerifyEntryFile(saved, entry, progress, NULL)) return saved;
+            }
+        }
+        return nil;
+    }
     NSString *hash = WJString(entry[@"hash"]);
     if (!destination || !WJValidHash(hash)) return nil;
     long long size = WJNumber(entry[@"size"]);
@@ -623,31 +816,57 @@ static NSURL *WJAlternateDestination(NSURL *destination, NSString *hash) {
 
 + (BOOL)cacheEntry:(NSDictionary *)entry nexusLink:(FNVNxmLink *)link localFile:(NSURL *)localFile
           progress:(NSProgress *)progress error:(NSError **)error {
+    return [self cacheEntry:entry nexusLink:link localFile:localFile progress:progress outPath:NULL error:error];
+}
+
++ (BOOL)cacheEntry:(NSDictionary *)entry nexusLink:(FNVNxmLink *)link localFile:(NSURL *)localFile
+          progress:(NSProgress *)progress outPath:(NSURL **)outPath error:(NSError **)error {
+    if (outPath) *outPath = nil;
+    NSURL *existing = [self verifiedArchive:entry progress:progress];
+    if (existing) {
+        if (outPath) *outPath = existing;
+        return YES;
+    }
+    NSString *mode = WJString(entry[@"verifyMode"]);
     NSString *name = WJString(entry[@"file"]);
     NSString *hash = WJString(entry[@"hash"]);
+    NSString *sha256 = WJString(entry[@"sha256"]);
     long long size = WJNumber(entry[@"size"]);
-    NSURL *destination = WJCacheDestination(entry);
-    if (!destination || !WJValidHash(hash) || size < 0) {
+    if (![mode isEqualToString:@"sha256"] && ![mode isEqualToString:@"none"]) mode = @"wabbajack";
+    if (([mode isEqualToString:@"wabbajack"] && (!WJValidHash(hash) || size < 0)) ||
+        ([mode isEqualToString:@"sha256"] && !WJValidSha256(sha256))) {
         if (error) *error = WJError(@"This entry cannot be verified.");
         return NO;
     }
 
-    NSURL *downloads = destination.URLByDeletingLastPathComponent;
     NSFileManager *fm = NSFileManager.defaultManager;
-    if ([self isEntryCached:entry progress:progress]) return YES;
-    if ([fm fileExistsAtPath:destination.path] || [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 255) {
-        destination = WJAlternateDestination(destination, hash);
-    }
-    if (progress.cancelled) return NO;
-
     NSURL *url = WJWebURL(WJString(entry[@"url"]));
+    if ([entry[@"filePlaceholder"] boolValue]) {
+        NSString *leaf = WJSafeFilename(localFile.lastPathComponent) ? localFile.lastPathComponent :
+            WJFilenameFromURL(url);
+        if (leaf.length) name = leaf;
+    }
+    NSMutableDictionary *destinationEntry = [entry mutableCopy];
+    destinationEntry[@"file"] = name;
+    NSURL *destination = WJCacheDestination(destinationEntry);
+    if (!destination) {
+        if (error) *error = WJError(@"Choose a valid archive filename.");
+        return NO;
+    }
+    NSURL *downloads = destination.URLByDeletingLastPathComponent;
     if (!localFile && [entry[@"source"] isEqualToString:@"nexus"]) {
+        NSInteger fileId = [entry[@"nexusFile"] integerValue];
+        if (fileId <= 0 && link.fileId > 0) fileId = link.fileId;
+        if (fileId <= 0) {
+            if (error) *error = WJError(@"Pick a file on Nexus before downloading this mod.");
+            return NO;
+        }
         FNVNxmLink *request = [[FNVNxmLink alloc] init];
         request.domain = entry[@"domain"];
         request.modId = [entry[@"mod"] integerValue];
-        request.fileId = [entry[@"nexusFile"] integerValue];
-        request.key = link.key;
-        request.expires = link.expires;
+        request.fileId = fileId;
+        request.key = link.key ?: @"";
+        request.expires = link.expires ?: @"";
         NSArray<FNVNexusDownloadLink *> *mirrors;
         if (![FNVNexusClient fetchDownloadLinksForLink:request outLinks:&mirrors outError:error]) return NO;
         url = WJWebURL(mirrors.firstObject.uri.absoluteString);
@@ -657,13 +876,33 @@ static NSURL *WJAlternateDestination(NSURL *destination, NSString *hash) {
         return NO;
     }
 
+    if ([entry[@"filePlaceholder"] boolValue] && !localFile) {
+        NSString *leaf = WJFilenameFromURL(url);
+        if (leaf.length) {
+            name = leaf;
+            destinationEntry[@"file"] = leaf;
+            destination = WJCacheDestination(destinationEntry);
+            downloads = destination.URLByDeletingLastPathComponent;
+        }
+    }
+    if ([fm fileExistsAtPath:destination.path] ||
+        [name lengthOfBytesUsingEncoding:NSUTF8StringEncoding] > 255) {
+        if ([mode isEqualToString:@"wabbajack"]) destination = WJAlternateDestination(destination, hash);
+        else if ([mode isEqualToString:@"sha256"])
+            destination = WJAlternateSha256Destination(destination, sha256);
+        else destination = WJUniqueDestination(destination);
+    }
+    if (progress.cancelled) return NO;
     NSURL *staging = [downloads URLByAppendingPathComponent:
                       [@"." stringByAppendingString:NSUUID.UUID.UUIDString]];
     BOOL ready = localFile ? [fm copyItemAtURL:localFile toURL:staging error:error]
-                           : WJDownload(url, staging, size, hash, progress, error);
-    BOOL ok = ready && WJVerifyFile(staging, size, hash, progress, error) &&
+                           : ([mode isEqualToString:@"wabbajack"]
+                              ? WJDownload(url, staging, size, hash, progress, error)
+                              : WJFetch(url, staging, 0, progress, error) != nil);
+    BOOL ok = ready && WJVerifyEntryFile(staging, entry, progress, error) &&
               !progress.cancelled && [fm moveItemAtURL:staging toURL:destination error:error];
     if (!ok) [fm removeItemAtURL:staging error:NULL];
+    else if (outPath) *outPath = destination;
     return ok;
 }
 

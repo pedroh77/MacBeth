@@ -1,5 +1,6 @@
 #import "FNVWabbajackWindow.h"
 #import "FNVWabbajackInstall.h"
+#import "FNVWabbajack.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import "FNVNexusClient.h"
 #include <fcntl.h>
@@ -21,6 +22,15 @@ static void WJAlert(NSString *title, NSString *message) {
 
 static NSString *WJSize(long long bytes) {
     return [NSByteCountFormatter stringFromByteCount:bytes countStyle:NSByteCountFormatterCountStyleFile];
+}
+
+static NSArray *WJQueueDedupeKey(NSDictionary *entry) {
+    id rawHash = entry[@"hash"];
+    NSString *hash = [rawHash isKindOfClass:NSString.class] ? rawHash : @"";
+    if (hash.length)
+        return @[entry[@"game"] ?: @"", hash, entry[@"file"] ?: @""];
+    return @[entry[@"game"] ?: @"", entry[@"verifyMode"] ?: @"", entry[@"sha256"] ?: @"",
+             entry[@"mod"] ?: @0, entry[@"nexusFile"] ?: @0, entry[@"file"] ?: @""];
 }
 
 static NSURL *WJQueueFolder(void) {
@@ -219,7 +229,8 @@ static BOOL WJWriteQueue(NSArray<NSDictionary *> *entries, NSError **error) {
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSError *error = nil;
         FNVNexusUser *account = currentAccount;
-        BOOL ok = [FNVWabbajack isEntryCached:entry progress:progress];
+        __block NSURL *savedURL = [FNVWabbajack verifiedArchive:entry progress:progress];
+        BOOL ok = savedURL != nil;
         BOOL needsBrowser = NO;
         BOOL needsSettings = NO;
         NSString *source = entry[@"source"];
@@ -230,14 +241,16 @@ static BOOL WJWriteQueue(NSArray<NSDictionary *> *entries, NSError **error) {
                 else if (![FNVNexusClient validateApiKey:key outUser:&account outError:&error])
                     needsSettings = YES;
             }
-            needsBrowser = account && !account.isPremium;
+            needsBrowser = !needsSettings &&
+                ((account && !account.isPremium) || [entry[@"nexusFile"] integerValue] <= 0);
         }
         BOOL automatic = [source isEqualToString:@"direct"] || [source isEqualToString:@"nexus"];
         if (!ok && !progress.cancelled && !needsBrowser && !needsSettings && (automatic || file || link)) {
             WJOnMain(^{
                 self.message = [NSString stringWithFormat:@"Downloading and verifying %@…", entry[@"file"]];
             });
-            ok = [FNVWabbajack cacheEntry:entry nexusLink:link localFile:file progress:progress error:&error];
+            ok = [FNVWabbajack cacheEntry:entry nexusLink:link localFile:file progress:progress
+                                  outPath:&savedURL error:&error];
         }
 
         WJOnMain(^{
@@ -262,6 +275,23 @@ static BOOL WJWriteQueue(NSArray<NSDictionary *> *entries, NSError **error) {
             else if ([source isEqualToString:@"game"]) status = @"game";
             else if ([source isEqualToString:@"unverified"]) status = @"unverified";
             [self updateEntry:entry status:status message:failure];
+            if (ok && savedURL.lastPathComponent.length) {
+                NSUInteger index = [self.entries indexOfObjectPassingTest:
+                    ^BOOL(NSDictionary *row, NSUInteger idx, BOOL *stop) {
+                        (void)idx;
+                        (void)stop;
+                        return [row[@"id"] isEqual:entry[@"id"]];
+                    }];
+                if (index != NSNotFound) {
+                    NSMutableDictionary *updated = [self.entries[index] mutableCopy];
+                    updated[@"savedFile"] = savedURL.lastPathComponent;
+                    if ([updated[@"filePlaceholder"] boolValue]) {
+                        updated[@"file"] = savedURL.lastPathComponent;
+                        updated[@"filePlaceholder"] = @NO;
+                    }
+                    self.entries[index] = updated;
+                }
+            }
             BOOL saved = [self save];
             // A missing archive can be reviewed after the rest of the list. Stop asking Nexus
             // for links when it has explicitly rejected the key or rate-limited the client.
@@ -401,6 +431,9 @@ static NSScrollView *WJDetails(NSTextView **output) {
 @property (nonatomic, strong) NSButton *pauseButton;
 @property (nonatomic, strong) NSButton *installButton;
 @property (nonatomic, copy) NSString *batch;
+@property (nonatomic, copy) NSString *windowTitle;
+@property (nonatomic, copy) NSString *actionTitle;
+@property (nonatomic, copy) NSString *backTitle;
 @property (nonatomic) BOOL installRequested;
 @end
 
@@ -408,6 +441,9 @@ static NSScrollView *WJDetails(NSTextView **output) {
 
 - (void)presentForGame:(NSString *)gameDir {
     self.gameDir = gameDir;
+    if (!self.windowTitle) self.windowTitle = @"Download Queue";
+    if (!self.actionTitle) self.actionTitle = @"Install in New Profile…";
+    if (!self.backTitle) self.backTitle = @"Close";
     self.table = [[NSTableView alloc] init];
     self.table.delegate = self;
     self.table.dataSource = self;
@@ -441,14 +477,14 @@ static NSScrollView *WJDetails(NSTextView **output) {
     NSStackView *buttons = WJRow([controls arrayByAddingObjectsFromArray:@[
         WJButton(@"Downloads Folder", self, @selector(reveal:)),
         WJButton(@"Nexus Settings…", self, @selector(settings:))]]);
-    NSButton *back = WJButton(@"Back to Lists", self, @selector(back:));
-    self.installButton = WJButton(@"Install in New Profile…", self, @selector(install:));
+    NSButton *back = WJButton(self.backTitle, self, @selector(back:));
+    self.installButton = WJButton(self.actionTitle, self, @selector(install:));
     self.installButton.bezelColor = NSColor.controlAccentColor;
     self.installButton.hidden = !self.batch;
     NSStackView *heading = WJRow(@[back,self.summary,self.installButton]);
     [self.summary setContentHuggingPriority:100 forOrientation:NSLayoutConstraintOrientationHorizontal];
-    [self buildPanel:@"Wabbajack Downloads" views:@[heading, WJTableScroll(self.table),
-                                                    statusRow, self.bar, buttons]];
+    [self buildPanel:self.windowTitle views:@[heading, WJTableScroll(self.table),
+                                              statusRow, self.bar, buttons]];
     self.window.contentMinSize = NSMakeSize(920, 480);
     [self.window setContentSize:NSMakeSize(980, 620)];
     NSTimer *timer = [NSTimer timerWithTimeInterval:0.6 target:self selector:@selector(refresh:)
@@ -515,7 +551,14 @@ static NSScrollView *WJDetails(NSTextView **output) {
         (entry[@"error"] ?: entry[@"reason"] ?: queue.message)) ?: @"Choose Start / Continue to process queued archives.";
     if (queue.activeID != nil || queue.progress != nil) [self.spinner startAnimation:nil];
     else [self.spinner stopAnimation:nil];
-    self.bar.doubleValue = queue.progress.fractionCompleted;
+    if (queue.activeID != nil && queue.progress.totalUnitCount <= 1) {
+        self.bar.indeterminate = YES;
+        [self.bar startAnimation:nil];
+    } else {
+        [self.bar stopAnimation:nil];
+        self.bar.indeterminate = NO;
+        self.bar.doubleValue = queue.progress.fractionCompleted;
+    }
     self.installButton.enabled = batchReady && !batchPending && queue.lock < 0;
     self.pauseButton.enabled = queue.progress != nil || browserPending;
     self.startButton.enabled = queue.lock < 0 && (queued > 0 || browserPending);
@@ -533,7 +576,8 @@ static NSScrollView *WJDetails(NSTextView **output) {
     NSDictionary *entry = self.rows[row];
     NSString *key = column.identifier;
     NSString *value = entry[key];
-    if ([key isEqualToString:@"size"]) value = WJSize([entry[key] longLongValue]);
+    if ([key isEqualToString:@"size"])
+        value = [entry[key] longLongValue] < 0 ? @"—" : WJSize([entry[key] longLongValue]);
     if ([key isEqualToString:@"state"]) {
         NSDictionary *labels = @{@"queued": @"Queued", @"waiting": @"Confirm on Nexus",
             @"manual": @"Manual download", @"game": @"Original game file", @"complete": @"Verified",
@@ -1383,6 +1427,13 @@ static NSScrollView *WJDetails(NSTextView **output) {
 }
 
 + (BOOL)downloadEntries:(NSArray<NSDictionary *> *)entries gameDir:(NSString *)gameDir {
+    return [self downloadEntries:entries gameDir:gameDir title:@"Wabbajack Downloads"
+                     actionTitle:@"Install in New Profile…" backTitle:@"Back to Lists"];
+}
+
++ (BOOL)downloadEntries:(NSArray<NSDictionary *> *)entries gameDir:(NSString *)gameDir
+                  title:(NSString *)windowTitle actionTitle:(NSString *)actionTitle
+              backTitle:(NSString *)backTitle {
     if (!entries.count) {
         WJAlert(@"No matching archives", @"There are no archives for this selection.");
         return NO;
@@ -1395,10 +1446,10 @@ static NSScrollView *WJDetails(NSTextView **output) {
     NSMutableDictionary *indices = [NSMutableDictionary dictionary];
     for (NSUInteger i = 0; i < queue.entries.count; i++) {
         NSDictionary *entry = queue.entries[i];
-        indices[@[entry[@"game"], entry[@"hash"] ?: @"", entry[@"file"]]] = @(i);
+        indices[WJQueueDedupeKey(entry)] = @(i);
     }
     for (NSDictionary *entry in entries) {
-        NSArray *key = @[entry[@"game"], entry[@"hash"], entry[@"file"]];
+        NSArray *key = WJQueueDedupeKey(entry);
         NSMutableDictionary *row = [entry mutableCopy];
         row[@"batch"] = batch;
         NSNumber *existing = indices[key];
@@ -1414,11 +1465,59 @@ static NSScrollView *WJDetails(NSTextView **output) {
         [queue startGame:gameDir batch:batch];
         FNVWabbajackQueuePanel *panel = [FNVWabbajackQueuePanel new];
         panel.batch = batch;
+        panel.windowTitle = windowTitle;
+        panel.actionTitle = actionTitle;
+        panel.backTitle = backTitle;
         [panel presentForGame:gameDir];
         return panel.installRequested;
     }
     WJAlert(@"Could not save the queue", queue.message);
     return NO;
+}
+
++ (void)applyCompletedFilesToModlistEntries:(NSArray<FNVModlistEntry *> *)modlistEntries
+                               queueEntries:(NSArray<NSDictionary *> *)queueEntries {
+    NSArray<NSDictionary *> *savedRows = WJReadQueue(NULL);
+    NSMutableDictionary<NSString *, NSDictionary *> *byID = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSArray *, NSDictionary *> *byKey = [NSMutableDictionary dictionary];
+    for (NSDictionary *row in savedRows) {
+        if (![row[@"status"] isEqualToString:@"complete"]) continue;
+        NSString *identifier = row[@"id"];
+        if (identifier.length) byID[identifier] = row;
+        byKey[WJQueueDedupeKey(row)] = row;
+    }
+    NSMutableDictionary<NSString *, NSDictionary *> *completed = [NSMutableDictionary dictionary];
+    NSMutableDictionary<NSArray *, NSDictionary *> *completedByKey = [NSMutableDictionary dictionary];
+    for (NSDictionary *entry in queueEntries) {
+        NSDictionary *row = byID[entry[@"id"]] ?: byKey[WJQueueDedupeKey(entry)];
+        if (![row[@"status"] isEqualToString:@"complete"]) continue;
+        NSString *identifier = entry[@"id"];
+        if (identifier.length) completed[identifier] = row;
+        completedByKey[WJQueueDedupeKey(entry)] = row;
+    }
+    for (FNVModlistEntry *mod in modlistEntries) {
+        if (mod.archive.length && mod.archiveSha256.length == 64) continue;
+        NSDictionary *entry = nil;
+        for (NSDictionary *candidate in queueEntries) {
+            BOOL identifierMatch = mod.identifier.length > 0 &&
+                [candidate[@"modlistId"] isEqualToString:mod.identifier];
+            BOOL nexusMatch = mod.nexusModId > 0 &&
+                [candidate[@"mod"] integerValue] == mod.nexusModId &&
+                [candidate[@"nexusFile"] integerValue] == mod.nexusFileId;
+            BOOL shaMatch = mod.archiveSha256.length == 64 &&
+                [candidate[@"sha256"] caseInsensitiveCompare:mod.archiveSha256] == NSOrderedSame;
+            if (identifierMatch || nexusMatch || shaMatch) {
+                entry = candidate;
+                break;
+            }
+        }
+        if (!entry) continue;
+        NSDictionary *row = completed[entry[@"id"]] ?: completedByKey[WJQueueDedupeKey(entry)];
+        NSString *file = [row[@"savedFile"] isKindOfClass:NSString.class] ? row[@"savedFile"] : nil;
+        if (!file.length && ![row[@"filePlaceholder"] boolValue] &&
+            [row[@"file"] isKindOfClass:NSString.class]) file = row[@"file"];
+        if (file.length) mod.archive = file;
+    }
 }
 
 + (BOOL)acceptNxmURL:(NSURL *)url {
@@ -1435,7 +1534,7 @@ static NSScrollView *WJDetails(NSTextView **output) {
     FNVWabbajackQueue *queue = FNVWabbajackQueue.shared;
     if ([match[@"id"] isEqual:queue.activeID]) return YES;
     if (![queue lockQueue:NO]) {
-        WJOnMain(^{ WJAlert(@"Wabbajack queue is busy",
+        WJOnMain(^{ WJAlert(@"Download queue is busy",
                             @"Open the file link again once the current download finishes."); });
         return YES;
     }

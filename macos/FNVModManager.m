@@ -8,6 +8,7 @@
 #import "FNVWabbajackInstall.h"
 #import "FNVWabbajackProfile.h"
 #import "FNVWabbajackWindow.h"
+#import "FNVWabbajack.h"
 #import "FNVReShade.h"
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 
@@ -1300,6 +1301,9 @@ static FNVTes4Info *FNVReadPluginInfo(NSString *path, BOOL oblivionHeader) {
     NSMenuItem *inspectModlistItem =
         [profilesMenu addItemWithTitle:@"Inspect Nexus Collection…" action:NULL keyEquivalent:@""];
     inspectModlistItem.tag = 12;
+    NSMenuItem *downloadQueueItem =
+        [profilesMenu addItemWithTitle:@"Download Queue…" action:NULL keyEquivalent:@""];
+    downloadQueueItem.tag = 13;
     // Phase 3C: per-profile save-game and INI isolation.
     [profilesMenu addItem:[NSMenuItem separatorItem]];
     NSMenuItem *profileSettingsItem =
@@ -3771,6 +3775,7 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
         case 10: [self exportModlistClicked:sender]; break;
         case 11: [self importModlistClicked:sender]; break;
         case 12: [self inspectExternalModlistClicked:sender]; break;
+        case 13: [FNVWabbajackWindow showQueueForGame:self.gameDir]; break;
         default: break;
     }
     [self refreshProfilePopup];
@@ -4205,79 +4210,119 @@ static NSDictionary *FNVScanPluginCompat(NSString *path, NSString *name, NSStrin
     NSMutableArray<NSString *> *readyLines = [NSMutableArray array];
     NSMutableArray<NSString *> *missingLines = [NSMutableArray array];
     NSMutableArray<FNVModlistEntry *> *readyEntries = [NSMutableArray array];
-
-    for (FNVModlistEntry *entry in doc.mods) {
-        FNVModEntry *existing = self.modsById[entry.identifier.lowercaseString];
-        if (!existing) {
-            for (FNVModEntry *candidate in self.mods) {
-                if ([candidate.name caseInsensitiveCompare:entry.name] == NSOrderedSame) {
-                    existing = candidate;
-                    break;
+    BOOL autoProceedAfterDownload = NO;
+    while (YES) {
+        [installedLines removeAllObjects];
+        [readyLines removeAllObjects];
+        [missingLines removeAllObjects];
+        [readyEntries removeAllObjects];
+        NSMutableArray<FNVModlistEntry *> *missingEntries = [NSMutableArray array];
+        NSUInteger downloadableCount = 0;
+        for (FNVModlistEntry *entry in doc.mods) {
+            FNVModEntry *existing = self.modsById[entry.identifier.lowercaseString];
+            if (!existing) {
+                for (FNVModEntry *candidate in self.mods) {
+                    if ([candidate.name caseInsensitiveCompare:entry.name] == NSOrderedSame) {
+                        existing = candidate;
+                        break;
+                    }
                 }
             }
+            if (existing) {
+                [installedLines addObject:[NSString stringWithFormat:@"  %@%@", existing.name,
+                    entry.enabled ? @" (will be enabled)" : @""]];
+                continue;
+            }
+            NSString *cached = [FNVModlistIO locateLocalArchiveForEntry:entry downloadsDir:downloads];
+            if (cached.length) {
+                [readyEntries addObject:entry];
+                [readyLines addObject:[NSString stringWithFormat:@"  %@  ←  %@", entry.name,
+                                       cached.lastPathComponent]];
+                continue;
+            }
+            [missingEntries addObject:entry];
+            if (entry.nexusModId > 0) {
+                downloadableCount++;
+                NSString *domain = [FNVNexusClient nexusDomainForGameDir:self.gameDir];
+                NSString *fileInfo = entry.nexusFileId > 0
+                    ? [NSString stringWithFormat:@"nexusmods.com/%@/mods/%ld · file %ld", domain,
+                       (long)entry.nexusModId, (long)entry.nexusFileId]
+                    : [NSString stringWithFormat:@"nexusmods.com/%@/mods/%ld · pick file on Nexus",
+                       domain, (long)entry.nexusModId];
+                [missingLines addObject:[NSString stringWithFormat:@"  %@  (%@)", entry.name, fileInfo]];
+            } else {
+                [missingLines addObject:[NSString stringWithFormat:@"  %@  (no cached archive, no Nexus id)",
+                                         entry.name]];
+            }
         }
-        if (existing) {
-            [installedLines addObject:[NSString stringWithFormat:@"  %@%@", existing.name,
-                entry.enabled ? @" (will be enabled)" : @""]];
-            continue;
-        }
-        NSString *cached = [FNVModlistIO locateLocalArchiveForEntry:entry downloadsDir:downloads];
-        if (cached.length) {
-            [readyEntries addObject:entry];
-            [readyLines addObject:[NSString stringWithFormat:@"  %@  ←  %@", entry.name,
-                                   cached.lastPathComponent]];
-            continue;
-        }
-        if (entry.nexusModId > 0) {
-            [missingLines addObject:[NSString stringWithFormat:@"  %@  (nexusmods.com/%@/mods/%ld)",
-                                     entry.name, [FNVNexusClient nexusDomainForGameDir:self.gameDir],
-                                     (long)entry.nexusModId]];
-        } else {
-            [missingLines addObject:[NSString stringWithFormat:@"  %@  (no cached archive, no Nexus id)",
-                                     entry.name]];
-        }
-    }
 
-    NSMutableString *preview = [NSMutableString string];
-    [preview appendFormat:@"Profile “%@” · exported %@\n", doc.profileName ?: @"(unnamed)",
-                            doc.exportedAt.length ? doc.exportedAt : @"unknown"];
-    if (installedLines.count) {
-        [preview appendFormat:@"\nAlready installed (%lu):\n", (unsigned long)installedLines.count];
-        for (NSString *line in installedLines) [preview appendFormat:@"%@\n", line];
-    }
-    if (readyLines.count) {
-        [preview appendFormat:@"\nReady to install from Downloads/ (%lu):\n", (unsigned long)readyLines.count];
-        for (NSString *line in readyLines) [preview appendFormat:@"%@\n", line];
-    }
-    if (missingLines.count) {
-        [preview appendFormat:@"\nMissing / not cached (%lu):\n", (unsigned long)missingLines.count];
-        for (NSString *line in missingLines) [preview appendFormat:@"%@\n", line];
-    }
-    if (doc.mods.count == 0) [preview appendString:@"\nThe document lists no mods (load order only).\n"];
-    [preview appendFormat:@"\n%lu enabled plugins · %lu manual plugins · archive invalidation %@\n",
-        (unsigned long)doc.plugins.count, (unsigned long)doc.manualPlugins.count,
-        doc.archiveInvalidation ? @"on" : @"off"];
+        if (autoProceedAfterDownload && missingEntries.count == 0) break;
 
-    NSTextView *textView = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 560, 320)];
-    textView.editable = NO;
-    textView.selectable = YES;
-    textView.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
-    textView.string = preview;
-    textView.verticallyResizable = YES;
-    textView.textContainerInset = NSMakeSize(4, 4);
-    NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 560, 320)];
-    scroll.hasVerticalScroller = YES;
-    scroll.documentView = textView;
-    scroll.borderType = NSBezelBorder;
+        NSMutableString *preview = [NSMutableString string];
+        [preview appendFormat:@"Profile “%@” · exported %@\n", doc.profileName ?: @"(unnamed)",
+                                doc.exportedAt.length ? doc.exportedAt : @"unknown"];
+        if (installedLines.count) {
+            [preview appendFormat:@"\nAlready installed (%lu):\n", (unsigned long)installedLines.count];
+            for (NSString *line in installedLines) [preview appendFormat:@"%@\n", line];
+        }
+        if (readyLines.count) {
+            [preview appendFormat:@"\nReady to install from Downloads/ (%lu):\n", (unsigned long)readyLines.count];
+            for (NSString *line in readyLines) [preview appendFormat:@"%@\n", line];
+        }
+        if (missingLines.count) {
+            [preview appendFormat:@"\nMissing / not cached (%lu):\n", (unsigned long)missingLines.count];
+            for (NSString *line in missingLines) [preview appendFormat:@"%@\n", line];
+        }
+        if (doc.mods.count == 0) [preview appendString:@"\nThe document lists no mods (load order only).\n"];
+        [preview appendFormat:@"\n%lu enabled plugins · %lu manual plugins · archive invalidation %@\n",
+            (unsigned long)doc.plugins.count, (unsigned long)doc.manualPlugins.count,
+            doc.archiveInvalidation ? @"on" : @"off"];
 
-    NSAlert *alert = [[NSAlert alloc] init];
-    alert.messageText = @"Import this modlist into a new profile?";
-    alert.informativeText = @"Profiles share the mods folder, so nothing is downloaded or duplicated "
-                            @"here: cached archives are extracted and the load order is restored.";
-    alert.accessoryView = scroll;
-    [alert addButtonWithTitle:@"Import"];
-    [alert addButtonWithTitle:@"Cancel"];
-    if ([alert runModal] != NSAlertFirstButtonReturn) return;
+        NSTextView *textView = [[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 560, 320)];
+        textView.editable = NO;
+        textView.selectable = YES;
+        textView.font = [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular];
+        textView.string = preview;
+        textView.verticallyResizable = YES;
+        textView.textContainerInset = NSMakeSize(4, 4);
+        NSScrollView *scroll = [[NSScrollView alloc] initWithFrame:NSMakeRect(0, 0, 560, 320)];
+        scroll.hasVerticalScroller = YES;
+        scroll.documentView = textView;
+        scroll.borderType = NSBezelBorder;
+
+        NSAlert *alert = [[NSAlert alloc] init];
+        alert.messageText = @"Import this modlist into a new profile?";
+        alert.accessoryView = scroll;
+        if (downloadableCount > 0) {
+            alert.informativeText = @"Missing Nexus archives can be batch downloaded (automatic with Nexus Premium, "
+                @"or a guided browser flow for free accounts). You can also import the available mods now.";
+            [alert addButtonWithTitle:[NSString stringWithFormat:@"Download Missing (%lu)…",
+                                        (unsigned long)downloadableCount]];
+            [alert addButtonWithTitle:(readyEntries.count || installedLines.count)
+                ? @"Import Available" : @"Import Load Order Only"];
+            [alert addButtonWithTitle:@"Cancel"];
+            NSModalResponse response = [alert runModal];
+            if (response == NSAlertFirstButtonReturn) {
+                NSArray<NSDictionary *> *queueEntries =
+                    [FNVWabbajack queueEntriesForModlistDocument:doc entries:missingEntries
+                                                          gameDir:self.gameDir];
+                BOOL continueImport = [FNVWabbajackWindow downloadEntries:queueEntries gameDir:self.gameDir
+                    title:@"Modlist Batch Downloads" actionTitle:@"Continue Import…" backTitle:@"Back to Import"];
+                [FNVWabbajackWindow applyCompletedFilesToModlistEntries:missingEntries
+                                                            queueEntries:queueEntries];
+                autoProceedAfterDownload = continueImport;
+                continue;
+            }
+            if (response == NSAlertSecondButtonReturn) break;
+            return;
+        }
+        alert.informativeText = @"Profiles share the mods folder, so nothing is downloaded or duplicated "
+                                @"here: cached archives are extracted and the load order is restored.";
+        [alert addButtonWithTitle:@"Import"];
+        [alert addButtonWithTitle:@"Cancel"];
+        if ([alert runModal] != NSAlertFirstButtonReturn) return;
+        break;
+    }
 
     NSString *suggested = doc.profileName.length ? doc.profileName : @"Imported";
     NSString *profileName = [self promptForNewProfileNameWithTitle:@"Import into a new profile"
