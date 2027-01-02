@@ -2,10 +2,11 @@
 // Native Papyrus functions for SkyUI. Signatures use the VM's literal types,
 // 'o' for Form references, 'e' for EquipSlot and uppercase for arrays.
 #include "skse.h"
+#include <ctype.h>
 #include <math.h>
 
 uint32_t skse_registry;
-static uint32_t form_class, equip_class;
+static uint32_t form_class, spell_class, equip_class;
 typedef struct { const char *owner, *name, *signature; } Native;
 #define UI_TYPE(T,t,a) {"UI","Get" T,t "ss"}, {"UI","Set" T,"vss" t}, \
     {"UI","Invoke" T,"vss" t}, {"UI","Invoke" T "A","vss" a}
@@ -24,7 +25,8 @@ static const Native functions[] = {
     {"Form","UnregisterForAllModEvents","v"}, {"Form","SendModEvent","vssf"},
     {"Utility","GetINIInt","is"}, {"Utility","GetINIFloat","fs"},
     {"Utility","GetINIBool","bs"}, {"Utility","GetINIString","ss"},
-    {"StringUtil","Substring","ssii"}, {"StringUtil","GetLength","is"},
+    {"StringUtil","Substring","ssii"}, {"StringUtil","Find","issi"},
+    {"StringUtil","GetLength","is"},
     {"Input","GetMappedKey","isi"}, {"Input","GetMappedControl","si"},
     {"UI","IsMenuOpen","bs"}, UI_TYPE("Int","i","I"), UI_TYPE("String","s","S"),
     UI_TYPE("Float","f","F"), UI_TYPE("Bool","b","B"),
@@ -34,6 +36,8 @@ static const Native functions[] = {
     {"Actor","UnequipItemEx","voib"}, {"Game","IsObjectFavorited","bo"},
     {"Armor","GetSlotMask","i"}, {"Weapon","GetWeaponType","i"},
     {"Weapon","GetEquipType","e"}, {"Spell","GetEquipType","e"},
+    {"Book","GetSkill","i"}, {"Book","GetSpell","p"},
+    {"Book","IsRead","b"}, {"Book","IsTakeable","b"},
     {"Game","GetModByName","is"},
 };
 #define COUNT (sizeof functions / sizeof functions[0])
@@ -52,6 +56,7 @@ static uint32_t vmtype(char type) {
     case 's': return 2; case 'i': return 3; case 'f': return 4; case 'b': return 5;
     case 'S': return 12; case 'I': return 13; case 'F': return 14; case 'B': return 15;
     case 'o': return form_class; case 'e': return equip_class;
+    case 'p': return spell_class;
     default: return 0;
     }
 }
@@ -158,6 +163,19 @@ static uint32_t dispatch(CPU *c,const Native *n,uint64_t handle,const uint32_t *
         free(copy);
         return result;
     }
+    if (IS("Find")) {
+        const char *ndl = a[1] ? GSTR(a[1]) : "";
+        size_t hlen = strlen(str), nlen = strlen(ndl);
+        int32_t start = (int32_t)a[2];
+        if (start < 0) start = 0;
+        if ((size_t)start >= hlen || nlen > hlen - (size_t)start) return UINT32_MAX;
+        for (size_t i = (size_t)start; i + nlen <= hlen; i++) {
+            size_t j = 0;
+            while (j < nlen && tolower((unsigned char)str[i + j]) == tolower((unsigned char)ndl[j])) j++;
+            if (j == nlen) return (uint32_t)i;
+        }
+        return UINT32_MAX;
+    }
     if (IS("GetMappedKey")) return skse_mapped_key(c,str,(int)a[1],0);
     if (IS("GetMappedControl")) return skse_intern(c,skse_mapped_control(c,(int)a[0]));
     if (!strcmp(n->owner,"Utility")) {
@@ -172,6 +190,15 @@ static uint32_t dispatch(CPU *c,const Native *n,uint64_t handle,const uint32_t *
         return 0;
     }
     uint32_t self=resolve(c,handle,!strcmp(n->owner,"Actor") ? 62 : 0);
+    if (!strcmp(n->owner,"Book")) {
+        if (!self || MEM[self+0x12u]!=27) return 0;
+        uint8_t flags=MEM[self+0x94u];
+        if (IS("IsRead")) return (flags&0x08u)!=0;
+        if (IS("IsTakeable")) return (flags&0x02u)==0;
+        if (IS("GetSpell")) return (flags&0x04u) ? G32(self+0x98u) : 0;
+        if (IS("GetSkill")) return (!(flags&0x04u) && (flags&0x01u)) ? G32(self+0x98u) : 0;
+        return 0;
+    }
     if (IS("SendModEvent")) {
         float num; memcpy(&num,a+2,4);
         skse_send_mod(c,str,a[1]?GSTR(a[1]):"",num,self); return 0;
@@ -207,6 +234,7 @@ static void run(CPU *c) {
     char t=n->signature[0];
     if (t=='o') skse_pack_form(c,out,result);
     else if (t=='e') pack_object(c,out,result,equip_class,120);
+    else if (t=='p') pack_object(c,out,result,spell_class,22);
     else { P32(out,vmtype(t)); P32(out+4,result); }
     RET(c,1,5);
 }
@@ -215,6 +243,7 @@ void skse_papyrus(CPU *c,uint32_t reg) {
     if (!reg || reg==skse_registry) return;
     skse_registry=reg;
     form_class=lookup_class(c,0);
+    spell_class=lookup_class(c,22);
     uint32_t equip_name=skse_string("EquipSlot");
     skse_virtual(c,reg,8,2,(uint32_t[]){120,equip_name});
     gfree(equip_name);
@@ -229,7 +258,8 @@ void skse_papyrus(CPU *c,uint32_t reg) {
         uint32_t obj=guest_call_thiscall(c,0xa48d60,0x1b418b0,3,(uint32_t[]){48,0,0});
         uint32_t name=skse_string(n->name), owner=skse_string(n->owner);
         int global=strcmp(n->owner,"Form") && strcmp(n->owner,"Actor") &&
-                   strcmp(n->owner,"Armor") && strcmp(n->owner,"Weapon") && strcmp(n->owner,"Spell");
+                   strcmp(n->owner,"Armor") && strcmp(n->owner,"Weapon") &&
+                   strcmp(n->owner,"Spell") && strcmp(n->owner,"Book");
         guest_call_thiscall(c,0xc46c00,obj,4,(uint32_t[]){name,owner,global,len});
         P32(obj,vt); P32(obj+0x2c,i); P32(obj+0x14,vmtype(n->signature[0]));
         for (unsigned j=0; j<len; j++) P32(G32(obj+0x18)+8*j+4,vmtype(n->signature[j+1]));
@@ -237,7 +267,7 @@ void skse_papyrus(CPU *c,uint32_t reg) {
         skse_virtual(c,reg,0x19,3,(uint32_t[]){owner,name,1});
         gfree(name); gfree(owner);
     }
-    fprintf(stderr,"[skse] registered %zu Papyrus functions (registry %x, Form %x, EquipSlot %x)\n",
-            COUNT,reg,form_class,equip_class);
+    fprintf(stderr,"[skse] registered %zu Papyrus functions (registry %x, Form %x, Spell %x, EquipSlot %x)\n",
+            COUNT,reg,form_class,spell_class,equip_class);
 }
 #endif // WITH_SKSE

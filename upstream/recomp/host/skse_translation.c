@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include "script_bridge.h"
 
 extern int skse_trace;
@@ -35,8 +36,18 @@ enum {
 
     SKSE_TR_INSERT_DUP = -1,
     SKSE_TR_INSERT_FULL = 0,
-    SKSE_TR_INSERT_OK = 1
+    SKSE_TR_INSERT_OK = 1,
+
+    SKSE_TR_DATA_HANDLER_PTR = 0x012E2CB8u,
+    SKSE_TR_DATA_HANDLER_MOD_COUNT = 0x69Cu,
+    SKSE_TR_DATA_HANDLER_MODS = 0x6A0u,
+    SKSE_TR_MODINFO_NAME = 0x20u,
+    SKSE_TR_MAX_PLUGINS = 255u,
+    SKSE_TR_MAX_PLUGIN_NAME = 260u
 };
+
+static uint32_t g_tr_translator;
+static int g_tr_mods_loaded;
 
 // Optional dispatcher query: tests and the production runtime can publish a guest function
 // table without placing executable bytes at the guest address.
@@ -47,6 +58,24 @@ static int tr_fn_ready(uint32_t fn) {
     if (!fn) return 0;
     if (MEM[fn] != 0) return 1;
     return rt_has_fn ? rt_has_fn(fn) : 0;
+}
+
+static int tr_guest_ok(uint32_t addr, uint32_t size) {
+    return addr >= 0x1000u && size != 0u &&
+           (uint64_t)addr + (uint64_t)size <= 0xfff00000ULL;
+}
+
+static int tr_guest_cstr_copy(uint32_t addr, char *dst, size_t cap) {
+    if (!MEM || !addr || !dst || cap == 0u || !tr_guest_ok(addr, 1u)) return 0;
+    for (size_t i = 0; i < cap; ++i) {
+        uint32_t p = addr + (uint32_t)i;
+        if (!tr_guest_ok(p, 1u)) return 0;
+        char ch = (char)MEM[p];
+        dst[i] = ch;
+        if (ch == '\0') return 1;
+    }
+    dst[cap - 1u] = '\0';
+    return 0;
 }
 
 static uint32_t tr_guest_bytes(const char *s) {
@@ -66,6 +95,8 @@ static uint32_t tr_guest_wide(const uint16_t *s, size_t count) {
         MEM[p + 2u * i] = (uint8_t)(s[i] & 0xFFu);
         MEM[p + 2u * i + 1u] = (uint8_t)(s[i] >> 8);
     }
+    MEM[p + 2u * count] = 0;
+    MEM[p + 2u * count + 1u] = 0;
     return p;
 }
 
@@ -474,19 +505,117 @@ static int tr_parse_and_add(CPU *c, uint32_t translator, const uint8_t *data, si
         if (end > start && text[end - 1u] == 0x000Du) --end;
         size_t count = end - start;
         if (count < 4u || text[start] != 0x0024u) continue; // '$'
-        size_t delimiter = SIZE_MAX;
+        size_t key_end = SIZE_MAX;
         for (size_t i = start + 1u; i < end; ++i)
-            if (text[i] == 0x0009u) delimiter = i;
-        if (delimiter == SIZE_MAX || delimiter < start + 2u) continue;
+            if (text[i] == 0x0009u) { key_end = i; break; }
+        if (key_end == SIZE_MAX || key_end < start + 2u) continue;
+        size_t val_start = key_end;
+        while (val_start < end && text[val_start] == 0x0009u) ++val_start;
+        if (val_start >= end) continue;
 
-        uint32_t key = tr_cache_wide(c, text + start, delimiter - start);
+        uint32_t key = tr_cache_wide(c, text + start, key_end - start);
         if (!key) continue;
-        uint32_t translation = tr_cache_wide(c, text + delimiter + 1u, end - delimiter - 1u);
+        uint32_t translation = tr_cache_wide(c, text + val_start, end - val_start);
         if (!translation) continue;
         if (tr_table_add(c, table, key, translation, use_game_heap, use_game_crc)) ++added;
     }
     free(text);
     return added;
+}
+
+static int tr_valid_stem(const char *stem) {
+    if (!stem) return 0;
+    size_t len = strlen(stem);
+    if (len == 0u || len >= 200u) return 0;
+    for (size_t i = 0; i < len; ++i) {
+        char ch = stem[i];
+        if (ch == '/' || ch == '\\' || ch == ':') return 0;
+    }
+    if (strstr(stem, "..")) return 0;
+    return 1;
+}
+
+static int tr_read_language(CPU *c, const char *stem, const char *language,
+                            uint8_t **out, size_t *out_len) {
+    char resource_path[256];
+    char loose_path[256];
+    int rn = snprintf(resource_path, sizeof resource_path,
+                      "Interface\\Translations\\%s_%s.txt", stem, language);
+    int ln = snprintf(loose_path, sizeof loose_path,
+                      "Interface/Translations/%s_%s.txt", stem, language);
+    if (rn <= 0 || (size_t)rn >= sizeof resource_path ||
+        ln <= 0 || (size_t)ln >= sizeof loose_path)
+        return 0;
+    if (tr_read_resource(c, resource_path, out, out_len)) return 1;
+    return tr_read_loose(loose_path, out, out_len);
+}
+
+static void tr_load_mod(CPU *c, uint32_t translator, const char *stem, const char *language) {
+    if (!tr_valid_stem(stem) || !language || !language[0]) return;
+    const char *loaded_language = language;
+    uint8_t *data = NULL;
+    size_t len = 0;
+    int have = tr_read_language(c, stem, language, &data, &len);
+    if (!have && strcasecmp(language, "ENGLISH") != 0) {
+        have = tr_read_language(c, stem, "ENGLISH", &data, &len);
+        if (have) loaded_language = "ENGLISH";
+    }
+    if (!have) return;
+    int added = tr_parse_and_add(c, translator, data, len);
+    free(data);
+    if (skse_trace && added > 0)
+        fprintf(stderr, "[skse] %s_%s: %d translations\n", stem, loaded_language, added);
+}
+
+static void tr_strip_plugin_ext(const char *name, char *stem, size_t cap) {
+    if (!stem || cap == 0u) return;
+    stem[0] = '\0';
+    if (!name) return;
+    size_t n = strlen(name);
+    if (n >= cap) n = cap - 1u;
+    memcpy(stem, name, n);
+    stem[n] = '\0';
+    if (n >= 4u) {
+        const char *ext = stem + n - 4u;
+        if (!strcasecmp(ext, ".esp") || !strcasecmp(ext, ".esm") || !strcasecmp(ext, ".esl"))
+            stem[n - 4u] = '\0';
+    }
+}
+
+static int tr_active_table_ready(uint32_t *mods, uint32_t *count) {
+    if (!MEM) return 0;
+    uint32_t dh = G32(SKSE_TR_DATA_HANDLER_PTR);
+    if (!tr_guest_ok(dh, SKSE_TR_DATA_HANDLER_MOD_COUNT + 4u)) return 0;
+    uint32_t n = G32(dh + SKSE_TR_DATA_HANDLER_MOD_COUNT);
+    if (n == 0u || n > SKSE_TR_MAX_PLUGINS) return 0;
+    uint32_t table = dh + SKSE_TR_DATA_HANDLER_MODS;
+    if (!tr_guest_ok(table, n * 4u)) return 0;
+    if (mods) *mods = table;
+    if (count) *count = n;
+    return 1;
+}
+
+static void tr_load_active_mods(CPU *c, uint32_t translator, const char *language) {
+    uint32_t mods = 0, count = 0;
+    if (tr_active_table_ready(&mods, &count)) {
+        int saw_skyui = 0;
+        for (uint32_t i = 0; i < count; ++i) {
+            uint32_t mod = G32(mods + i * 4u);
+            char name[SKSE_TR_MAX_PLUGIN_NAME];
+            if (!tr_guest_ok(mod, SKSE_TR_MODINFO_NAME + 1u)) continue;
+            if (!tr_guest_cstr_copy(mod + SKSE_TR_MODINFO_NAME, name, sizeof name) || !name[0])
+                continue;
+            char stem[SKSE_TR_MAX_PLUGIN_NAME];
+            tr_strip_plugin_ext(name, stem, sizeof stem);
+            if (!stem[0]) continue;
+            tr_load_mod(c, translator, stem, language);
+            if (!strcasecmp(stem, "SkyUI")) saw_skyui = 1;
+        }
+        if (!saw_skyui) tr_load_mod(c, translator, "SkyUI", language);
+        g_tr_mods_loaded = 1;
+    } else {
+        tr_load_mod(c, translator, "SkyUI", language);
+    }
 }
 
 void skse_translate(CPU *c, uint32_t loader) {
@@ -501,27 +630,21 @@ void skse_translate(CPU *c, uint32_t loader) {
     uint32_t translator = guest_call_thiscall(c, get_state, state_bag, 1, &type);
     if (!translator) return;
     if (!tr_fn_ready(SKSE_TR_CACHED_WIDE)) return;
-
+    if (translator != g_tr_translator) {
+        g_tr_translator = translator;
+        g_tr_mods_loaded = 0;
+    }
     char language[64];
     if (!tr_language(c, language, sizeof language)) return;
+    tr_load_active_mods(c, translator, language);
+}
 
-    char resource_path[256];
-    char loose_path[256];
-    int rn = snprintf(resource_path, sizeof resource_path,
-                      "Interface\\Translations\\SkyUI_%s.txt", language);
-    int ln = snprintf(loose_path, sizeof loose_path,
-                      "Interface/Translations/SkyUI_%s.txt", language);
-    if (rn <= 0 || (size_t)rn >= sizeof resource_path ||
-        ln <= 0 || (size_t)ln >= sizeof loose_path)
-        return;
-
-    uint8_t *data = NULL;
-    size_t len = 0;
-    int have = tr_read_resource(c, resource_path, &data, &len);
-    if (!have) have = tr_read_loose(loose_path, &data, &len);
-    if (!have) return;
-    int added = tr_parse_and_add(c, translator, data, len);
-    if (skse_trace) fprintf(stderr,"[skse] %s: %d translations\n", language, added);
-    free(data);
+void skse_translate_deferred(CPU *c) {
+    if (!c || !g_tr_translator || g_tr_mods_loaded || !tr_fn_ready(SKSE_TR_CACHED_WIDE)) return;
+    uint32_t mods = 0, count = 0;
+    if (!tr_active_table_ready(&mods, &count)) return;
+    char language[64];
+    if (!tr_language(c, language, sizeof language)) return;
+    tr_load_active_mods(c, g_tr_translator, language);
 }
 #endif

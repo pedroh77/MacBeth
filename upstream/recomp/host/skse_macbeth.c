@@ -367,8 +367,8 @@ void skse_hook(CPU *c,uint32_t site,uint32_t view,uint32_t esp) {
     if (!skse_active) return;
     uint32_t sp = REG(c,R_ESP), obj = REG(c,R_EAX);
     switch (site) {
-    case 0x8d83cb: skse_papyrus(c,G32(G32(sp))); break;
-    case 0x69c82f: skse_events_init(c); break;
+    case 0x8d83cb: skse_papyrus(c,G32(G32(sp))); skse_translate_deferred(c); break;
+    case 0x69c82f: skse_events_init(c); skse_translate_deferred(c); break;
     case 0xa5db78: skse_ui_flush(c); break;
     case 0x69d9a7: if (obj) skse_translate(c,obj); break;
     case 0x84fc93: {

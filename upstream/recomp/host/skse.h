@@ -12,6 +12,7 @@ int skse_papyrus_is_implemented(const char *owner, const char *name);
 uint32_t skse_get_mod_by_name(uint32_t guest_name);
 void skse_movie(CPU *, uint32_t);
 void skse_translate(CPU *, uint32_t);
+void skse_translate_deferred(CPU *);
 void skse_extend_item(CPU *, uint32_t, uint32_t, uint32_t);
 enum { SKSE_EXT_KEYWORDS=1, SKSE_EXT_ITEM_INFO=2, SKSE_EXT_DISENCHANT=4, SKSE_EXT_ITEM_ID=8, SKSE_EXT_MAGIC_ID=16 };
 uint32_t skse_find_menu(const char *name);

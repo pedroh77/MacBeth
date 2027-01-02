@@ -2,6 +2,7 @@
 #include "skse.h"
 #include <assert.h>
 #include <math.h>
+#include <strings.h>
 #include <unistd.h>
 
 void skse_input_event(uint32_t code, const char *control, int down);
@@ -19,6 +20,10 @@ static int test_stream_valid;
 static const char *test_loose_path;
 static char test_loose_rel[256];
 static char test_resource_path[256];
+static char test_vfs_rel[8][256];
+static char test_vfs_path[8][256];
+static int test_vfs_count;
+static int test_vfs_calls;
 uint32_t gmalloc(uint32_t size) {
     uint32_t addr = top;
     top += (size + 15) & ~15u;
@@ -27,7 +32,18 @@ uint32_t gmalloc(uint32_t size) {
 }
 void gfree(uint32_t addr) { (void)addr; }
 void host_vfs_resolve_read(const char *rel, char *out, size_t n) {
+    test_vfs_calls++;
     if (rel) snprintf(test_loose_rel, sizeof test_loose_rel, "%s", rel);
+    if (rel && test_vfs_count > 0) {
+        if (n) out[0] = 0;
+        for (int i = 0; i < test_vfs_count; i++) {
+            if (!strcmp(test_vfs_rel[i], rel)) {
+                if (n) snprintf(out, n, "%s", test_vfs_path[i]);
+                return;
+            }
+        }
+        return;
+    }
     if (test_loose_path && rel && n) snprintf(out, n, "%s", test_loose_path);
     else if (n) out[0] = 0;
 }
@@ -51,6 +67,111 @@ static void translation_cached_wide(CPU *c) {
     text[n] = '\0';
     P32(out, skse_string(text));
     RET(c, 0, 2);
+}
+
+// (m) Minimal Papyrus VM mocks for skse_papyrus registration and invocation.
+typedef struct {
+    char owner[32], name[32];
+    uint32_t global, return_type, obj;
+} TestVmFn;
+static TestVmFn test_vm_fns[80];
+static int test_vm_fn_count;
+static uint32_t test_class_by_type[256];
+static uint32_t test_form_class, test_spell_class, test_equip_class;
+typedef struct { uint32_t lo, hi, form; } TestHandle;
+static TestHandle test_handles[16];
+static int test_handle_count;
+static uint32_t test_arg_vars[5];
+static uint32_t test_language_setting;
+
+static uint32_t test_find_handle_form(uint32_t lo, uint32_t hi) {
+    for (int i = 0; i < test_handle_count; i++)
+        if (test_handles[i].lo == lo && test_handles[i].hi == hi) return test_handles[i].form;
+    return 0;
+}
+static void test_vm_register_class(CPU *c) { RET(c, 0, 2); }
+static void test_vm_class_lookup(CPU *c) {
+    uint32_t type = ARG(c, 0), out = ARG(c, 1);
+    uint32_t info = (type < 256u) ? test_class_by_type[type] : 0;
+    if (!info) {
+        info = gmalloc(16);
+        if (type < 256u) test_class_by_type[type] = info;
+        P32(info + 4u, 0x900u + type);
+    }
+    if (type == 0u) test_form_class = info;
+    else if (type == 22u) test_spell_class = info;
+    else if (type == 120u) test_equip_class = info;
+    P32(out, info);
+    RET(c, 1, 2);
+}
+static void test_vm_alloc_fn(CPU *c) { RET(c, gmalloc(48), 3); }
+static void test_vm_create_fn(CPU *c) {
+    uint32_t obj = REG(c, R_ECX);
+    uint32_t name = ARG(c, 0), owner = ARG(c, 1), global = ARG(c, 2), len = ARG(c, 3);
+    P32(obj + 4u, name);
+    P32(obj + 8u, owner);
+    P32(obj + 0x0cu, global);
+    P32(obj + 0x10u, len);
+    P32(obj + 0x18u, gmalloc(len ? len * 8u : 8u));
+    RET(c, 0, 4);
+}
+static void test_vm_register_fn(CPU *c) {
+    uint32_t obj = ARG(c, 0);
+    if (test_vm_fn_count < (int)(sizeof test_vm_fns / sizeof test_vm_fns[0])) {
+        TestVmFn *f = &test_vm_fns[test_vm_fn_count++];
+        memset(f, 0, sizeof *f);
+        uint32_t name = G32(obj + 4u), owner = G32(obj + 8u);
+        snprintf(f->name, sizeof f->name, "%s", name ? GSTR(name) : "");
+        snprintf(f->owner, sizeof f->owner, "%s", owner ? GSTR(owner) : "");
+        f->global = G32(obj + 0x0cu);
+        f->return_type = G32(obj + 0x14u);
+        f->obj = obj;
+    }
+    RET(c, 0, 1);
+}
+static void test_vm_registered_fn(CPU *c) { RET(c, 0, 3); }
+static void test_vm_class_fallback(CPU *c) {
+    P32(ARG(c, 1), ARG(c, 0) ? ARG(c, 0) : 1u);
+    RET(c, 1, 2);
+}
+static void test_vm_handle_id(CPU *c) {
+    P32(ARG(c, 3), ARG(c, 0) ? ARG(c, 0) : 1u);
+    RET(c, 1, 4);
+}
+static void test_vm_bind(CPU *c) { RET(c, gmalloc(4), 0); }
+static void test_vm_bind_handle(CPU *c) { RET(c, 0, 3); }
+static void test_vm_arg_offset(CPU *c) { RET(c, 0, 1); }
+static void test_vm_arg_value(CPU *c) {
+    uint32_t i = ARG(c, 1);
+    RET(c, i < 5u ? test_arg_vars[i] : 0u, 3);
+}
+static void test_vm_clear_out(CPU *c) {
+    uint32_t out = REG(c, R_ECX);
+    P32(out, 0);
+    P32(out + 4u, 0);
+    RET(c, 0, 0);
+}
+static void test_policy_valid(CPU *c) {
+    uint32_t ok = test_find_handle_form(ARG(c, 1), ARG(c, 2)) != 0u;
+    RET(c, ok, 3);
+}
+static void test_policy_make(CPU *c) {
+    uint32_t type = ARG(c, 0), obj = ARG(c, 1);
+    SETREG(c, R_EAX, obj);
+    SETREG(c, R_EDX, type);
+}
+static void test_policy_resolve(CPU *c) {
+    RET(c, test_find_handle_form(ARG(c, 1), ARG(c, 2)), 3);
+}
+static void test_language_setting_get(CPU *c) {
+    uint32_t name = ARG(c, 0), out = ARG(c, 1);
+    if (test_language_setting && name && !strcmp(GSTR(name), "sLanguage:General")) {
+        P32(out, test_language_setting);
+        RET(c, 1, 2);
+    } else {
+        P32(out, 0);
+        RET(c, 0, 2);
+    }
 }
 
 static int equip_calls, unequip_calls;
@@ -226,6 +347,20 @@ void rt_call(CPU *c, uint32_t addr) {
         RET(c,0,0);
     } else if (addr==0xa51800) {
         translation_cached_wide(c);
+    } else if (addr==0xa48d60) {
+        test_vm_alloc_fn(c);
+    } else if (addr==0xc46c00) {
+        test_vm_create_fn(c);
+    } else if (addr==0xc2bcd0) {
+        test_vm_bind_handle(c);
+    } else if (addr==0xc3a620) {
+        test_vm_arg_offset(c);
+    } else if (addr==0xc3ac40) {
+        test_vm_arg_value(c);
+    } else if (addr==0xc328e0) {
+        test_vm_clear_out(c);
+    } else if (addr==0x5263e0) {
+        test_language_setting_get(c);
     } else assert(0 && "unexpected call");
 }
 
@@ -291,6 +426,95 @@ static void gfx_slot17(CPU *c) {
     uint32_t dst=ARG(c,0);
     P32(dst,0x100); P32(dst+4,0); P32(dst+8,0x200); P32(dst+12,0);
     RET(c,1,2);
+}
+
+static TestVmFn *test_vm_find(const char *owner, const char *name) {
+    for (int i = 0; i < test_vm_fn_count; i++)
+        if (!strcasecmp(test_vm_fns[i].owner, owner) &&
+            !strcasecmp(test_vm_fns[i].name, name))
+            return &test_vm_fns[i];
+    return NULL;
+}
+static void test_add_handle(uint32_t form, uint32_t *lo_out, uint32_t *hi_out) {
+    assert(test_handle_count < (int)(sizeof test_handles / sizeof test_handles[0]));
+    uint32_t lo = 0x10000u + (uint32_t)test_handle_count;
+    uint32_t hi = 1u;
+    test_handles[test_handle_count].lo = lo;
+    test_handles[test_handle_count].hi = hi;
+    test_handles[test_handle_count].form = form;
+    test_handle_count++;
+    if (lo_out) *lo_out = lo;
+    if (hi_out) *hi_out = hi;
+}
+static uint32_t test_make_book(uint8_t flags, uint32_t teaches, uint8_t form_type) {
+    uint32_t b = gmalloc(0x100);
+    MEM[b + 0x12u] = form_type;
+    MEM[b + 0x94u] = flags;
+    P32(b + 0x98u, teaches);
+    return b;
+}
+static uint32_t test_run_fn(CPU *c, const TestVmFn *fn, int have_self,
+                            uint32_t lo, uint32_t hi, const uint32_t *params,
+                            int nparams, uint32_t *out_type) {
+    uint32_t run = G32(G32(fn->obj) + 88u);
+    uint32_t state = gmalloc(16);
+    P32(state, state + 8u);
+    uint32_t self = 0;
+    if (have_self) {
+        self = gmalloc(0x40);
+        P32(self, 16u);
+        P32(self + 4u, self + 0x10u);
+        uint64_t h = ((uint64_t)hi << 32) | (uint64_t)lo;
+        memcpy(MEM + self + 0x20u, &h, 8);
+    }
+    for (int i = 0; i < nparams && i < 5; i++) {
+        test_arg_vars[i] = gmalloc(8);
+        P32(test_arg_vars[i] + 4u, params ? params[i] : 0u);
+    }
+    uint32_t out = gmalloc(16);
+    P32(out, 0);
+    P32(out + 4u, 0);
+    uint32_t args[5] = { self, 0u, 0u, out, state };
+    guest_call_thiscall(c, run, fn->obj, 5, args);
+    uint32_t val = G32(out + 4u);
+    if (out_type) *out_type = G32(out);
+    return val;
+}
+static void write_utf16_fp(FILE *fp, const char *content) {
+    fputc(0xFF, fp);
+    fputc(0xFE, fp);
+    for (const unsigned char *p = (const unsigned char *)content; *p; ++p) {
+        fputc(*p, fp);
+        fputc(0, fp);
+    }
+}
+static void test_vfs_add(const char *rel, const char *path) {
+    assert(test_vfs_count < (int)(sizeof test_vfs_rel / sizeof test_vfs_rel[0]));
+    snprintf(test_vfs_rel[test_vfs_count], sizeof test_vfs_rel[0], "%s", rel);
+    snprintf(test_vfs_path[test_vfs_count], sizeof test_vfs_path[0], "%s", path);
+    test_vfs_count++;
+}
+static uint32_t test_init_translator(uint32_t translator, uint32_t size) {
+    uint32_t table = translator + 0x14u;
+    uint32_t entries = gmalloc(size * 12u);
+    uint32_t sentinel = gmalloc(12u);
+    memset(MEM + entries, 0, size * 12u);
+    memset(MEM + sentinel, 0, 12u);
+    P32(table + 0x04u, size);
+    P32(table + 0x08u, size);
+    P32(table + 0x0cu, 0u);
+    P32(table + 0x10u, sentinel);
+    P32(table + 0x18u, entries);
+    return table;
+}
+static const char *test_translation_value(uint32_t table, const char *key) {
+    uint32_t size = G32(table + 0x04u), entries = G32(table + 0x18u);
+    for (uint32_t i = 0; i < size; i++) {
+        uint32_t e = entries + 12u * i;
+        if (!G32(e) || !G32(e + 8u)) continue;
+        if (!strcmp(GSTR(G32(e)), key)) return GSTR(G32(e + 4u));
+    }
+    return NULL;
 }
 
 int main(void) {
@@ -1212,6 +1436,260 @@ int main(void) {
 
         fclose(v2fp);
         P32(0x012E2CB8u, 0u);
+    }
+
+    // (m) Native Papyrus StringUtil.Find and Book.* methods.
+    {
+        assert(skse_papyrus_is_implemented("StringUtil", "Find"));
+        assert(skse_papyrus_is_implemented("stringutil", "FIND"));
+        assert(skse_papyrus_is_implemented("Book", "GetSkill"));
+        assert(skse_papyrus_is_implemented("BOOK", "GetSpell"));
+        assert(skse_papyrus_is_implemented("book", "IsRead"));
+        assert(skse_papyrus_is_implemented("Book", "IsTakeable"));
+
+        uint32_t saved_registry = skse_registry;
+        uint32_t saved_policy = G32(0x1ba7008u);
+        uint32_t m_policy = gmalloc(0x40), m_policy_vt = gmalloc(0x40);
+        P32(m_policy, m_policy_vt);
+        P32(m_policy_vt + 1 * 4, script_thunk_alloc("m_policy_valid", test_policy_valid));
+        P32(m_policy_vt + 4 * 4, script_thunk_alloc("m_policy_make", test_policy_make));
+        P32(m_policy_vt + 8 * 4, script_thunk_alloc("m_policy_resolve", test_policy_resolve));
+        P32(0x1ba7008u, m_policy);
+
+        uint32_t m_reg = gmalloc(0x40), m_reg_vt = gmalloc(0x100);
+        P32(m_reg, m_reg_vt);
+        P32(m_reg_vt + 8 * 4, script_thunk_alloc("m_reg_class", test_vm_register_class));
+        P32(m_reg_vt + 10 * 4, script_thunk_alloc("m_class_lookup", test_vm_class_lookup));
+        P32(m_reg_vt + 0x14 * 4, script_thunk_alloc("m_class_fallback", test_vm_class_fallback));
+        P32(m_reg_vt + 0x17 * 4, script_thunk_alloc("m_register_fn", test_vm_register_fn));
+        P32(m_reg_vt + 0x19 * 4, script_thunk_alloc("m_registered_fn", test_vm_registered_fn));
+        P32(m_reg_vt + 0x1b * 4, script_thunk_alloc("m_handle_id", test_vm_handle_id));
+        P32(m_reg_vt + 0x2e * 4, script_thunk_alloc("m_bind", test_vm_bind));
+
+        test_vm_fn_count = 0;
+        test_handle_count = 0;
+        memset(test_class_by_type, 0, sizeof test_class_by_type);
+        memset(test_arg_vars, 0, sizeof test_arg_vars);
+        test_form_class = test_spell_class = test_equip_class = 0;
+        skse_papyrus(c, m_reg);
+        assert(skse_registry == m_reg);
+        assert(test_vm_fn_count == 67);
+        assert(test_form_class && test_spell_class && test_equip_class);
+        assert(test_spell_class != test_form_class);
+
+        TestVmFn *m_find = test_vm_find("StringUtil", "Find");
+        TestVmFn *m_skill = test_vm_find("Book", "GetSkill");
+        TestVmFn *m_spell = test_vm_find("Book", "GetSpell");
+        TestVmFn *m_read = test_vm_find("Book", "IsRead");
+        TestVmFn *m_take = test_vm_find("Book", "IsTakeable");
+        assert(m_find && m_skill && m_spell && m_read && m_take);
+        assert(m_find->global == 1);
+        assert(m_skill->global == 0 && m_spell->global == 0);
+        assert(m_read->global == 0 && m_take->global == 0);
+        assert(m_spell->return_type == test_spell_class);
+        assert(m_spell->return_type != test_form_class);
+
+        uint32_t m_type = 0;
+        uint32_t m_args[3];
+        m_args[0] = skse_string("12.500000"); m_args[1] = skse_string("."); m_args[2] = 0;
+        assert(test_run_fn(c, m_find, 0, 0, 0, m_args, 3, &m_type) == 2);
+        assert(m_type == 3);
+        m_args[0] = skse_string("LoreFriendly1"); m_args[1] = skse_string("lorefriendly"); m_args[2] = 0;
+        assert(test_run_fn(c, m_find, 0, 0, 0, m_args, 3, &m_type) == 0);
+        m_args[0] = skse_string("abcabc"); m_args[1] = skse_string("abc"); m_args[2] = 1;
+        assert(test_run_fn(c, m_find, 0, 0, 0, m_args, 3, &m_type) == 3);
+        m_args[0] = skse_string("abc"); m_args[1] = skse_string("b");
+        m_args[2] = (uint32_t)(int32_t)-5;
+        assert(test_run_fn(c, m_find, 0, 0, 0, m_args, 3, &m_type) == 1);
+        m_args[2] = 5;
+        assert(test_run_fn(c, m_find, 0, 0, 0, m_args, 3, &m_type) == UINT32_MAX);
+        m_args[0] = skse_string("abc"); m_args[1] = skse_string("z"); m_args[2] = 0;
+        assert(test_run_fn(c, m_find, 0, 0, 0, m_args, 3, &m_type) == UINT32_MAX);
+        m_args[0] = skse_string(""); m_args[1] = skse_string(""); m_args[2] = 0;
+        assert(test_run_fn(c, m_find, 0, 0, 0, m_args, 3, &m_type) == UINT32_MAX);
+        m_args[0] = skse_string("abc"); m_args[1] = skse_string(""); m_args[2] = 1;
+        assert(test_run_fn(c, m_find, 0, 0, 0, m_args, 3, &m_type) == 1);
+        m_args[0] = 0; m_args[1] = 0; m_args[2] = 0;
+        assert(test_run_fn(c, m_find, 0, 0, 0, m_args, 3, &m_type) == UINT32_MAX);
+
+        uint32_t m_lo = 0, m_hi = 0, m_val = 0;
+        uint32_t m_plain = test_make_book(0u, 77u, 27u);
+        test_add_handle(m_plain, &m_lo, &m_hi);
+        m_val = test_run_fn(c, m_read, 1, m_lo, m_hi, NULL, 0, &m_type);
+        assert(m_val == 0 && m_type == 5);
+        m_val = test_run_fn(c, m_take, 1, m_lo, m_hi, NULL, 0, &m_type);
+        assert(m_val == 1 && m_type == 5);
+        m_val = test_run_fn(c, m_skill, 1, m_lo, m_hi, NULL, 0, &m_type);
+        assert(m_val == 0 && m_type == 3);
+        m_val = test_run_fn(c, m_spell, 1, m_lo, m_hi, NULL, 0, &m_type);
+        assert(m_val == 0 && m_type == 0);
+
+        uint32_t m_readun = test_make_book(0x0Au, 77u, 27u);
+        test_add_handle(m_readun, &m_lo, &m_hi);
+        assert(test_run_fn(c, m_read, 1, m_lo, m_hi, NULL, 0, &m_type) == 1);
+        assert(test_run_fn(c, m_take, 1, m_lo, m_hi, NULL, 0, &m_type) == 0);
+        assert(test_run_fn(c, m_skill, 1, m_lo, m_hi, NULL, 0, &m_type) == 0);
+        m_val = test_run_fn(c, m_spell, 1, m_lo, m_hi, NULL, 0, &m_type);
+        assert(m_val == 0 && m_type == 0);
+
+        uint32_t m_skillbook = test_make_book(0x01u, 18u, 27u);
+        test_add_handle(m_skillbook, &m_lo, &m_hi);
+        assert(test_run_fn(c, m_read, 1, m_lo, m_hi, NULL, 0, &m_type) == 0);
+        assert(test_run_fn(c, m_take, 1, m_lo, m_hi, NULL, 0, &m_type) == 1);
+        assert(test_run_fn(c, m_skill, 1, m_lo, m_hi, NULL, 0, &m_type) == 18);
+        m_val = test_run_fn(c, m_spell, 1, m_lo, m_hi, NULL, 0, &m_type);
+        assert(m_val == 0 && m_type == 0);
+
+        uint32_t m_readskill = test_make_book(0x08u, 18u, 27u);
+        test_add_handle(m_readskill, &m_lo, &m_hi);
+        assert(test_run_fn(c, m_read, 1, m_lo, m_hi, NULL, 0, &m_type) == 1);
+        assert(test_run_fn(c, m_skill, 1, m_lo, m_hi, NULL, 0, &m_type) == 0);
+
+        uint32_t m_tome_spell = gmalloc(0x100);
+        MEM[m_tome_spell + 0x12u] = 22u;
+        uint32_t m_tome = test_make_book(0x04u, m_tome_spell, 27u);
+        test_add_handle(m_tome, &m_lo, &m_hi);
+        m_val = test_run_fn(c, m_spell, 1, m_lo, m_hi, NULL, 0, &m_type);
+        assert(m_val == m_tome_spell && m_type == test_spell_class);
+        assert(test_run_fn(c, m_skill, 1, m_lo, m_hi, NULL, 0, &m_type) == 0);
+        assert(test_run_fn(c, m_read, 1, m_lo, m_hi, NULL, 0, &m_type) == 0);
+
+        uint32_t m_both = test_make_book(0x05u, m_tome_spell, 27u);
+        test_add_handle(m_both, &m_lo, &m_hi);
+        m_val = test_run_fn(c, m_spell, 1, m_lo, m_hi, NULL, 0, &m_type);
+        assert(m_val == m_tome_spell && m_type == test_spell_class);
+        assert(test_run_fn(c, m_skill, 1, m_lo, m_hi, NULL, 0, &m_type) == 0);
+
+        uint32_t m_notbook = test_make_book(0x04u, m_tome_spell, 41u);
+        test_add_handle(m_notbook, &m_lo, &m_hi);
+        assert(test_run_fn(c, m_read, 1, m_lo, m_hi, NULL, 0, &m_type) == 0);
+        assert(test_run_fn(c, m_take, 1, m_lo, m_hi, NULL, 0, &m_type) == 0);
+        assert(test_run_fn(c, m_skill, 1, m_lo, m_hi, NULL, 0, &m_type) == 0);
+        m_val = test_run_fn(c, m_spell, 1, m_lo, m_hi, NULL, 0, &m_type);
+        assert(m_val == 0 && m_type == 0);
+
+        assert(test_run_fn(c, m_read, 0, 0, 0, NULL, 0, &m_type) == 0);
+        assert(test_run_fn(c, m_take, 0, 0, 0, NULL, 0, &m_type) == 0);
+        assert(test_run_fn(c, m_skill, 0, 0, 0, NULL, 0, &m_type) == 0);
+        m_val = test_run_fn(c, m_spell, 0, 0, 0, NULL, 0, &m_type);
+        assert(m_val == 0 && m_type == 0);
+
+        skse_registry = saved_registry;
+        P32(0x1ba7008u, saved_policy);
+        test_vm_fn_count = 0;
+        test_handle_count = 0;
+    }
+
+    // (n) Multi-mod translation loading, deferred loading, ENGLISH fallback and multi-tab lines.
+    {
+        char n_skyui_path[] = "/tmp/skse_trn_skyui_XXXXXX";
+        char n_unread_path[] = "/tmp/skse_trn_unread_XXXXXX";
+        char n_amot_path[] = "/tmp/skse_trn_amot_XXXXXX";
+        int n_fd = mkstemp(n_skyui_path);
+        assert(n_fd >= 0);
+        FILE *n_fp = fdopen(n_fd, "wb");
+        assert(n_fp);
+        write_utf16_fp(n_fp, "$SKYUI_KEY\tSkyUI Value\n$MULTI_TAB\t\tValue\n");
+        assert(fclose(n_fp) == 0);
+        n_fd = mkstemp(n_unread_path);
+        assert(n_fd >= 0);
+        n_fp = fdopen(n_fd, "wb");
+        assert(n_fp);
+        write_utf16_fp(n_fp, "$UNREAD_KEY\tUnread Value\n");
+        assert(fclose(n_fp) == 0);
+        n_fd = mkstemp(n_amot_path);
+        assert(n_fd >= 0);
+        n_fp = fdopen(n_fd, "wb");
+        assert(n_fp);
+        write_utf16_fp(n_fp, "$AMOT_KEY\tTime Value\n");
+        assert(fclose(n_fp) == 0);
+
+        uint32_t n_setting = gmalloc(16);
+        P32(n_setting + 4u, skse_string("PORTUGUESE"));
+        P32(n_setting + 8u, skse_string("sLanguage:General"));
+        test_language_setting = n_setting;
+        MEM[0x5263e0] = 1;
+        uint32_t n_saved_ini = G32(0x1B97F14u);
+        P32(0x1B97F14u, gmalloc(16));
+
+        test_vfs_count = 0;
+        test_vfs_calls = 0;
+        test_vfs_add("Interface/Translations/SkyUI_ENGLISH.txt", n_skyui_path);
+        test_vfs_add("Interface/Translations/UnreadBooksGlow_ENGLISH.txt", n_unread_path);
+        test_vfs_add("Interface/Translations/AMatterOfTime_ENGLISH.txt", n_amot_path);
+
+        uint32_t n_dh = gmalloc(0xAA0);
+        const char *n_names[4] = {
+            "Skyrim.esm", "SkyUI.esp", "UnreadBooksGlow.esp", "AMatterOfTime.esp"
+        };
+        P32(n_dh + 0x69Cu, 4u);
+        for (uint32_t i = 0; i < 4u; i++) {
+            uint32_t mi = gmalloc(0x140);
+            strcpy(GSTR(mi + 0x20u), n_names[i]);
+            P32(n_dh + 0x6A0u + i * 4u, mi);
+        }
+        P32(0x012E2CB8u, n_dh);
+
+        uint32_t n_tr1 = gmalloc(0x40);
+        uint32_t n_table1 = test_init_translator(n_tr1, 16u);
+        test_translator = n_tr1;
+        test_loose_path = NULL;
+        test_resource_path[0] = test_loose_rel[0] = '\0';
+        skse_translate(c, loader);
+
+        const char *n_val = test_translation_value(n_table1, "$SKYUI_KEY");
+        assert(n_val && !strcmp(n_val, "SkyUI Value"));
+        n_val = test_translation_value(n_table1, "$MULTI_TAB");
+        assert(n_val && !strcmp(n_val, "Value") && !strchr(n_val, '\t'));
+        n_val = test_translation_value(n_table1, "$UNREAD_KEY");
+        assert(n_val && !strcmp(n_val, "Unread Value"));
+        n_val = test_translation_value(n_table1, "$AMOT_KEY");
+        assert(n_val && !strcmp(n_val, "Time Value"));
+        assert(!strcmp(test_loose_rel, "Interface/Translations/AMatterOfTime_ENGLISH.txt"));
+        assert(!strcmp(test_resource_path,
+                       "Interface\\Translations\\AMatterOfTime_ENGLISH.txt"));
+
+        uint32_t n_tr2 = gmalloc(0x40);
+        uint32_t n_table2 = test_init_translator(n_tr2, 16u);
+        P32(0x012E2CB8u, 0u);
+        test_translator = n_tr2;
+        skse_translate(c, loader);
+        assert(test_translation_value(n_table2, "$SKYUI_KEY") != NULL);
+        assert(test_translation_value(n_table2, "$MULTI_TAB") != NULL);
+        assert(test_translation_value(n_table2, "$UNREAD_KEY") == NULL);
+        assert(test_translation_value(n_table2, "$AMOT_KEY") == NULL);
+
+        P32(0x012E2CB8u, n_dh);
+        int n_reads = test_vfs_calls;
+        skse_translate_deferred(c);
+        assert(test_vfs_calls > n_reads);
+        n_val = test_translation_value(n_table2, "$UNREAD_KEY");
+        assert(n_val && !strcmp(n_val, "Unread Value"));
+        n_val = test_translation_value(n_table2, "$AMOT_KEY");
+        assert(n_val && !strcmp(n_val, "Time Value"));
+
+        int n_after = test_vfs_calls;
+        uint32_t n_free = G32(n_table2 + 0x08u);
+        snprintf(test_resource_path, sizeof test_resource_path, "%s", "SENTINEL");
+        snprintf(test_loose_rel, sizeof test_loose_rel, "%s", "SENTINEL");
+        skse_translate_deferred(c);
+        assert(test_vfs_calls == n_after);
+        assert(!strcmp(test_resource_path, "SENTINEL"));
+        assert(!strcmp(test_loose_rel, "SENTINEL"));
+        assert(G32(n_table2 + 0x08u) == n_free);
+
+        unlink(n_skyui_path);
+        unlink(n_unread_path);
+        unlink(n_amot_path);
+        test_vfs_count = 0;
+        test_vfs_calls = 0;
+        test_language_setting = 0;
+        P32(0x012E2CB8u, 0u);
+        MEM[0x5263e0] = 0;
+        P32(0x1B97F14u, n_saved_ini);
+        test_loose_path = NULL;
+        test_resource_path[0] = test_loose_rel[0] = '\0';
+        test_translator = 0;
     }
 
     skse_active_effects_reset();

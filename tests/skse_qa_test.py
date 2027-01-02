@@ -20,7 +20,7 @@ import skse_skyui_extended as extended
 
 VALID_LOG = (
     '[skse] Skyrim Classic, experimental SkyUI 5.1 compatibility enabled\n'
-    '[skse] registered 62 Papyrus functions (registry 1, Form 2, EquipSlot 3)\n'
+    '[skse] registered 67 Papyrus functions (registry 1, Form 2, EquipSlot 3)\n'
     '[input] script quit at frame 500\n'
 )
 
@@ -524,8 +524,8 @@ class HarnessTest(unittest.TestCase):
         self.assertTrue(any('script quit' in i for i in issues))
         disabled_issues = harness.check_log_health('', expect_skse=False)
         self.assertTrue(any('script quit' in i for i in disabled_issues))
-        for count in (0, 1, 53, 60, 61):
-            partial = VALID_LOG.replace('registered 62', f'registered {count}')
+        for count in (0, 1, 53, 60, 62, 66):
+            partial = VALID_LOG.replace('registered 67', f'registered {count}')
             self.assertTrue(harness.check_log_health(partial))
             self.assertTrue(harness.check_log_health(VALID_LOG + partial))
 

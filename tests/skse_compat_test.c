@@ -223,6 +223,20 @@ int main(void) {
     assert(out.status == FME_MACBETH_COMPAT_NO);
     assert(strstr(out.report, "RaceMenu.dll") != NULL);
 
-    printf("PASS: skse_compat_test (4/4 cases)\n");
+    // 5. SkyUI base class inheritance (SKI_WidgetBase -> SKI_QuestBase -> Quest -> Form).
+    snprintf(p, sizeof p, "%s/mod_skyui_base", root);
+    mkdir(p, 0755);
+    snprintf(sdir, sizeof sdir, "%s/Scripts", p);
+    mkdir(sdir, 0755);
+    snprintf(esp, sizeof esp, "%s/SKYIWidgetBase.esp", p);
+    touch_file(esp);
+    snprintf(pex, sizeof pex, "%s/WidgetScript.pex", sdir);
+    SynthCall widget_calls[] = { {0, NULL, "RegisterForMenu"} };
+    write_synth_pex(pex, "WidgetScript", "SKI_WidgetBase", widget_calls, 1);
+    assert(skse_compat_scan_plugin(esp, &out) == 1);
+    assert(out.status == FME_MACBETH_COMPAT_OK);
+    assert(out.scripts == 1 && out.commands == 1 && out.calls == 1 && out.missing == 0);
+
+    printf("PASS: skse_compat_test (5/5 cases)\n");
     return 0;
 }
